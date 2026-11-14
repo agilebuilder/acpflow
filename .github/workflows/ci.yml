@@ -1,0 +1,29 @@
+name: Engine CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - run: cargo +stable fmt --check
+      - run: python -m unittest discover -s scripts -p 'test_*.py'
+      - run: cargo +stable build --locked --all-features --bins
+      - run: cargo +stable test --locked
+      - run: cargo +stable test --locked --all-features
+      - run: cargo +stable clippy --locked --all-features --all-targets -- -D warnings
+      - name: Verify crate package
+        run: cargo +stable package --locked
+      - name: Verify all-features crate package
+        run: cargo +stable package --locked --all-features

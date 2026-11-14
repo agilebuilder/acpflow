@@ -1,0 +1,660 @@
+use crate::{
+    Error, Result,
+    envelope::{Envelope, ExtractionStatus},
+    gate::Expression,
+    schema::CompiledSchema,
+    template,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Definition {
+    pub acpflow_version: String,
+    pub flow: Flow,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtimes: Option<BTreeMap<String, Runtime>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtimes_file: Option<PathBuf>,
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Flow {
+    pub id: String,
+    pub contract_version: String,
+    #[serde(default)]
+    pub input_schema: Option<Value>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Runtime {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "ttl")]
+    pub idle_ttl: String,
+}
+fn ttl() -> String {
+    "5m".into()
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Node {
+    Agent(AgentNode),
+    Gate(GateNode),
+}
+impl Node {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Agent(n) => &n.id,
+            Self::Gate(n) => &n.id,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentNode {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub runtime: String,
+    #[serde(default)]
+    pub workdir_policy: WorkdirPolicy,
+    pub input: AgentInput,
+    pub output_contract: OutputContract,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub permission: Permission,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateNode {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub input: GateInput,
+    pub default_edge: String,
+    #[serde(default)]
+    pub fallback_edge: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInput {
+    pub template: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateInput {
+    pub source: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputContract {
+    pub structured: Structured,
+    #[serde(default)]
+    pub schema_ref: Option<PathBuf>,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Structured {
+    None,
+    JsonFinal,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkdirPolicy {
+    #[serde(default)]
+    pub base: WorkdirBase,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkdirBase {
+    #[default]
+    FlowWorkspace,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    #[default]
+    Inherit,
+    AutoApprove,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    #[serde(default = "timeout")]
+    pub timeout: String,
+    #[serde(default)]
+    pub retry: Retry,
+}
+fn timeout() -> String {
+    "30m".into()
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            timeout: timeout(),
+            retry: Retry::default(),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retry {
+    #[serde(default = "one")]
+    pub max_attempts: u32,
+    #[serde(default)]
+    pub backoff: Backoff,
+}
+fn one() -> u32 {
+    1
+}
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            max_attempts: 1,
+            backoff: Backoff::Exponential,
+        }
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backoff {
+    #[default]
+    Exponential,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edge {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+pub fn parse(yaml: &str) -> Result<Definition> {
+    serde_yaml::from_str(yaml).map_err(|err| {
+        // serde_yaml errors may quote scalar values; never surface that content.
+        let location = err
+            .location()
+            .map(|p| format!(" at line {}, column {}", p.line(), p.column()))
+            .unwrap_or_default();
+        Error::Definition(format!(
+            "YAML syntax, unknown field, or unsupported value{location}"
+        ))
+    })
+}
+fn invalid(message: &str) -> Error {
+    Error::Definition(message.into())
+}
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+fn duration(s: &str) -> Result<()> {
+    if humantime::parse_duration(s)
+        .map_err(|_| invalid("invalid duration"))?
+        .is_zero()
+    {
+        return Err(invalid("duration must be positive"));
+    }
+    Ok(())
+}
+
+impl Definition {
+    /// Structural graph checks do not execute templates, Agent tools, or expressions.
+    pub fn validate(&self, runtimes: &BTreeMap<String, Runtime>) -> Result<()> {
+        if self.acpflow_version != "1"
+            || self.flow.contract_version != "1"
+            || !identifier(&self.flow.id)
+        {
+            return Err(invalid("unsupported version or flow id"));
+        }
+        if self.runtimes.is_some() == self.runtimes_file.is_some() {
+            return Err(invalid("exactly one runtime registry is required"));
+        }
+        for (id, runtime) in runtimes {
+            if !identifier(id)
+                || runtime.command.trim().is_empty()
+                || runtime.command.contains('\0')
+                || runtime.args.iter().any(|a| a.contains('\0'))
+            {
+                return Err(invalid("invalid runtime registration"));
+            }
+            duration(&runtime.idle_ttl)?;
+        }
+        let mut ids = BTreeSet::from(["start", "end"]);
+        let mut nodes = BTreeMap::new();
+        for node in &self.nodes {
+            if !identifier(node.id()) || !ids.insert(node.id()) {
+                return Err(invalid("duplicate or reserved node id"));
+            }
+            nodes.insert(node.id(), node);
+            if let Node::Agent(agent) = node {
+                if !runtimes.contains_key(&agent.runtime) {
+                    return Err(invalid("unknown runtime"));
+                }
+                if (agent.output_contract.structured == Structured::JsonFinal)
+                    != agent.output_contract.schema_ref.is_some()
+                {
+                    return Err(invalid("schema_ref required exactly for json_final"));
+                }
+                duration(&agent.limits.timeout)?;
+                if agent.limits.retry.max_attempts == 0 {
+                    return Err(invalid("max_attempts must be positive"));
+                }
+                for deny in &agent.workdir_policy.deny {
+                    regex::Regex::new(deny)
+                        .map_err(|_| invalid("invalid workdir deny expression"))?;
+                }
+            }
+        }
+        let mut edge_ids = BTreeSet::new();
+        let mut incoming: BTreeMap<&str, Vec<&str>> =
+            ids.iter().map(|id| (*id, Vec::new())).collect();
+        let mut outgoing: BTreeMap<&str, Vec<&Edge>> =
+            ids.iter().map(|id| (*id, Vec::new())).collect();
+        for edge in &self.edges {
+            if !identifier(&edge.id) || !edge_ids.insert(edge.id.as_str()) {
+                return Err(invalid("duplicate or invalid edge id"));
+            }
+            if !ids.contains(edge.from.as_str())
+                || !ids.contains(edge.to.as_str())
+                || edge.to == "start"
+                || edge.from == "end"
+            {
+                return Err(invalid("invalid edge endpoint"));
+            }
+            outgoing.get_mut(edge.from.as_str()).unwrap().push(edge);
+            incoming.get_mut(edge.to.as_str()).unwrap().push(&edge.from);
+            if let Some(condition) = &edge.when {
+                if !matches!(nodes.get(edge.from.as_str()), Some(Node::Gate(_))) {
+                    return Err(invalid("only gate edges may have conditions"));
+                }
+                Expression::parse(condition)?;
+            }
+        }
+        if outgoing["start"].len() != 1 || incoming["end"].is_empty() {
+            return Err(invalid("one entry and at least one end edge required"));
+        }
+        for node in &self.nodes {
+            let edges = &outgoing[node.id()];
+            match node {
+                Node::Agent(_) if edges.len() != 1 => {
+                    return Err(invalid("agent needs one sequential edge"));
+                }
+                Node::Gate(g) => {
+                    let defaults: Vec<_> = edges.iter().filter(|e| e.when.is_none()).collect();
+                    if defaults.len() != 1 || defaults[0].id != g.default_edge {
+                        return Err(invalid("gate needs exactly one unconditional default_edge"));
+                    }
+                    if let Some(fallback) = &g.fallback_edge
+                        && !edges.iter().any(|e| &e.id == fallback)
+                    {
+                        return Err(invalid("fallback_edge must belong to its gate"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Kahn order rejects all cycles, including unreachable components.
+        let mut degree: BTreeMap<_, _> = incoming
+            .iter()
+            .map(|(id, preds)| (*id, preds.len()))
+            .collect();
+        let mut queue: VecDeque<_> = degree
+            .iter()
+            .filter(|(_, n)| **n == 0)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut order = Vec::new();
+        while let Some(id) = queue.pop_front() {
+            order.push(id);
+            for edge in &outgoing[id] {
+                let d = degree.get_mut(edge.to.as_str()).unwrap();
+                *d -= 1;
+                if *d == 0 {
+                    queue.push_back(edge.to.as_str());
+                }
+            }
+        }
+        if order.len() != ids.len() {
+            return Err(invalid("implicit cycles are unsupported"));
+        }
+        let mut reachable = BTreeSet::from(["start"]);
+        let mut dominators: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for id in order {
+            if id != "start" {
+                if !incoming[id].iter().all(|p| reachable.contains(p)) {
+                    return Err(invalid("unreachable node"));
+                }
+                if incoming[id].is_empty() {
+                    return Err(invalid("unreachable node"));
+                }
+            }
+            reachable.insert(id);
+            let mut dom = if let Some(first) = incoming[id].first() {
+                dominators[first].clone()
+            } else {
+                BTreeSet::new()
+            };
+            for pred in incoming[id].iter().skip(1) {
+                dom = dom.intersection(&dominators[pred]).copied().collect();
+            }
+            dom.insert(id);
+            dominators.insert(id, dom);
+        }
+        let mut can_end = BTreeSet::from(["end"]);
+        let mut queue = VecDeque::from(["end"]);
+        while let Some(id) = queue.pop_front() {
+            for p in &incoming[id] {
+                if can_end.insert(*p) {
+                    queue.push_back(*p);
+                }
+            }
+        }
+        if can_end != ids {
+            return Err(invalid("all nodes must reach end"));
+        }
+        // Every route to end must contain an Agent producing the terminal envelope.
+        let mut without_agent = BTreeSet::from(["start"]);
+        let mut queue = VecDeque::from(["start"]);
+        while let Some(id) = queue.pop_front() {
+            for edge in &outgoing[id] {
+                if matches!(nodes.get(edge.to.as_str()), Some(Node::Agent(_))) {
+                    continue;
+                }
+                if edge.to == "end" {
+                    return Err(invalid("every execution path needs an agent"));
+                }
+                if without_agent.insert(edge.to.as_str()) {
+                    queue.push_back(edge.to.as_str());
+                }
+            }
+        }
+        for node in &self.nodes {
+            let refs = match node {
+                Node::Agent(a) => template::references(&a.input.template)?
+                    .into_iter()
+                    .filter(|p| p.starts_with("nodes."))
+                    .map(template::output_ref)
+                    .collect::<Result<Vec<_>>>()?,
+                Node::Gate(g) => vec![template::output_ref(&g.input.source)?],
+            };
+            for reference in refs {
+                if reference.node_id == node.id()
+                    || !dominators[node.id()].contains(reference.node_id.as_str())
+                    || !matches!(nodes.get(reference.node_id.as_str()), Some(Node::Agent(_)))
+                {
+                    return Err(invalid(
+                        "output reference must name an agent completed on every incoming path",
+                    ));
+                }
+                if reference
+                    .fields
+                    .first()
+                    .is_some_and(|f| !ENVELOPE_FIELDS.contains(&f.as_str()))
+                {
+                    return Err(invalid("unknown envelope field"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+const ENVELOPE_FIELDS: &[&str] = &[
+    "envelope_version",
+    "node_id",
+    "attempt",
+    "reattempted",
+    "text",
+    "stop_reason",
+    "structured",
+    "structured_provenance",
+    "artifacts",
+    "usage",
+    "events_ref",
+    "started_at",
+    "finished_at",
+];
+
+pub struct LoadedDefinition {
+    pub definition: Definition,
+    pub runtimes: BTreeMap<String, Runtime>,
+    pub schemas: BTreeMap<String, CompiledSchema>,
+    pub input_schema: Option<CompiledSchema>,
+    pub def_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenDefinition {
+    pub definition: Definition,
+    pub runtimes: BTreeMap<String, Runtime>,
+    pub schemas: BTreeMap<String, crate::schema::SchemaSnapshot>,
+    pub input_schema: Option<crate::schema::SchemaSnapshot>,
+    pub def_version: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeFile {
+    runtimes: BTreeMap<String, Runtime>,
+}
+impl LoadedDefinition {
+    pub fn freeze(&self) -> FrozenDefinition {
+        FrozenDefinition {
+            definition: self.definition.clone(),
+            runtimes: self.runtimes.clone(),
+            schemas: self
+                .schemas
+                .iter()
+                .map(|(id, s)| (id.clone(), s.snapshot.clone()))
+                .collect(),
+            input_schema: self.input_schema.as_ref().map(|s| s.snapshot.clone()),
+            def_version: self.def_version.clone(),
+        }
+    }
+    pub fn from_frozen(frozen: FrozenDefinition) -> Result<Self> {
+        frozen.definition.validate(&frozen.runtimes)?;
+        let schemas = frozen
+            .schemas
+            .into_iter()
+            .map(|(id, s)| Ok((id, CompiledSchema::from_snapshot(s)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        for node in &frozen.definition.nodes {
+            if let Node::Agent(a) = node
+                && (a.output_contract.structured == Structured::JsonFinal)
+                    != schemas.contains_key(&a.id)
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+        let input_schema = frozen
+            .input_schema
+            .map(CompiledSchema::from_snapshot)
+            .transpose()?;
+        if frozen.definition.flow.input_schema.as_ref()
+            != input_schema.as_ref().map(|s| &s.snapshot.root)
+        {
+            return Err(Error::Corrupt);
+        }
+        let result = Self {
+            definition: frozen.definition,
+            runtimes: frozen.runtimes,
+            schemas,
+            input_schema,
+            def_version: frozen.def_version,
+        };
+        if result.content_version()? != result.def_version {
+            return Err(Error::Corrupt);
+        }
+        Ok(result)
+    }
+    fn content_version(&self) -> Result<String> {
+        let snapshots: BTreeMap<_, _> = self
+            .schemas
+            .iter()
+            .map(|(id, s)| Ok((id, s.snapshot.content()?)))
+            .collect::<Result<_>>()?;
+        let input = self
+            .input_schema
+            .as_ref()
+            .map(|s| s.snapshot.content())
+            .transpose()?;
+        let bytes =
+            crate::event::canonical_encode(&(&self.definition, &self.runtimes, snapshots, input))?;
+        Ok(format!("{:x}", Sha256::digest(bytes.as_bytes())))
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        let path = path.canonicalize().map_err(|_| Error::Configuration)?;
+        let base = path.parent().ok_or(Error::Configuration)?;
+        let yaml = std::fs::read_to_string(&path).map_err(|_| Error::Configuration)?;
+        let definition = parse(&yaml)?;
+        let runtimes = match (&definition.runtimes, &definition.runtimes_file) {
+            (Some(r), None) => r.clone(),
+            (None, Some(file)) => {
+                let bytes = std::fs::read(base.join(file)).map_err(|_| Error::Configuration)?;
+                let config: RuntimeFile = serde_yaml::from_slice(&bytes)
+                    .map_err(|_| invalid("invalid runtime registry"))?;
+                config.runtimes
+            }
+            _ => return Err(invalid("exactly one runtime registry is required")),
+        };
+        definition.validate(&runtimes)?;
+        let mut schemas = BTreeMap::new();
+        for node in &definition.nodes {
+            if let Node::Agent(a) = node
+                && let Some(file) = &a.output_contract.schema_ref
+            {
+                schemas.insert(a.id.clone(), CompiledSchema::load(&base.join(file))?);
+            }
+        }
+        let input_schema = definition
+            .flow
+            .input_schema
+            .clone()
+            .map(|s| CompiledSchema::inline(s, base))
+            .transpose()?;
+        let snapshots: BTreeMap<_, _> = schemas
+            .iter()
+            .map(|(id, s)| Ok((id, s.snapshot.content()?)))
+            .collect::<Result<_>>()?;
+        let input_snapshot = input_schema
+            .as_ref()
+            .map(|s| s.snapshot.content())
+            .transpose()?;
+        let frozen =
+            crate::event::canonical_encode(&(&definition, &runtimes, snapshots, input_snapshot))?;
+        let def_version = format!("{:x}", Sha256::digest(frozen.as_bytes()));
+        Ok(Self {
+            definition,
+            runtimes,
+            schemas,
+            input_schema,
+            def_version,
+        })
+    }
+    pub fn validate_input(&self, input: &Value) -> Result<()> {
+        if self
+            .input_schema
+            .as_ref()
+            .is_some_and(|s| !s.is_valid(input))
+        {
+            return Err(Error::InputSchema);
+        }
+        Ok(())
+    }
+
+    /// Deterministic input snapshot for the subsequent execution stage.
+    pub fn prepare_input(&self, agent: &AgentNode, ctx: &template::Context<'_>) -> Result<String> {
+        let mut input = template::render(&agent.input.template, ctx)?;
+        if agent.output_contract.structured == Structured::JsonFinal {
+            let schema = self.schemas.get(&agent.id).ok_or(Error::Schema)?;
+            input.push_str("\n<!-- acpflow-output-contract:v1:json_final -->\n[acpflow 输出约定 v1]\n任务完成后，在最后一轮回复中输出一个 JSON 代码块，严格符合以下 JSON Schema；不要输出 Schema 本身。信息不足时用 schema 允许的需要补充信息取值。\n");
+            input.push_str("JSON Schema:\n");
+            input.push_str(&schema.snapshot.root.to_string());
+            if !schema.snapshot.resources.is_empty() {
+                input.push_str(
+                    "\n本地引用资源（标识相对主 schema；仅用于理解 $ref，不需要读取文件）：\n",
+                );
+                input.push_str(&schema.snapshot.content()?["resources"].to_string());
+            }
+        }
+        Ok(input)
+    }
+
+    pub fn route(
+        &self,
+        gate: &GateNode,
+        completed: &BTreeMap<String, Envelope>,
+    ) -> Result<RouteDecision> {
+        let source_ref = template::output_ref(&gate.input.source)?;
+        let upstream = completed
+            .get(&source_ref.node_id)
+            .ok_or(Error::MissingOutput)?;
+        let requested=self.definition.nodes.iter().any(|n|matches!(n,Node::Agent(a) if a.id==source_ref.node_id&&a.output_contract.structured==Structured::JsonFinal));
+        let envelope = upstream.as_value()?;
+        let source = template::lookup(&envelope, &source_ref.fields)
+            .cloned()
+            .unwrap_or(Value::Null);
+        if upstream.extraction_status(requested) == ExtractionStatus::Failed {
+            let edge = gate.fallback_edge.clone().ok_or(Error::MissingFallback)?;
+            return Ok(RouteDecision {
+                edge,
+                source_snapshot: source,
+                evaluations: Vec::new(),
+                fallback: true,
+            });
+        }
+        let mut evaluations = Vec::new();
+        for edge in self.definition.edges.iter().filter(|e| e.from == gate.id) {
+            if let Some(condition) = &edge.when {
+                let matched = Expression::parse(condition)?.matches(&source);
+                evaluations.push(ConditionResult {
+                    expression: condition.clone(),
+                    matched,
+                });
+                if matched {
+                    return Ok(RouteDecision {
+                        edge: edge.id.clone(),
+                        source_snapshot: source,
+                        evaluations,
+                        fallback: false,
+                    });
+                }
+            }
+        }
+        Ok(RouteDecision {
+            edge: gate.default_edge.clone(),
+            source_snapshot: source,
+            evaluations,
+            fallback: false,
+        })
+    }
+}
+#[derive(Debug, Serialize)]
+pub struct RouteDecision {
+    pub edge: String,
+    pub source_snapshot: Value,
+    pub evaluations: Vec<ConditionResult>,
+    pub fallback: bool,
+}
+#[derive(Debug, Serialize)]
+pub struct ConditionResult {
+    pub expression: String,
+    pub matched: bool,
+}

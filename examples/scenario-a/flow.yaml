@@ -1,0 +1,57 @@
+acpflow_version: "1"
+flow:
+  id: scenario-a
+  contract_version: "1"
+  input_schema:
+    type: object
+    properties:
+      text: { type: string, minLength: 1 }
+    required: [text]
+    additionalProperties: false
+runtimes_file: ./runtimes.yaml
+nodes:
+  - id: check
+    type: agent
+    runtime: checker
+    workdir_policy:
+      base: flow_workspace
+      deny: ['(?i)(^|/)(\.env|credentials)(/|$)', '(?i)(^|/)\.git/']
+    input:
+      template: |
+        你是检查 Agent，只审查，不实现、不修改文件、不向人提问。
+        读取当前目录的 README.md 了解演示项目的实现条件。使用文件读取工具，不运行 shell。
+        需求：{{flow.input.text}}
+        只有需求明确、包含可验证验收条件且目录具备实现条件时，verdict=ready 且 conditions_met=true。
+        否则 verdict=rejected 或 needs_info，conditions_met=false，并列出 reasons。
+    output_contract:
+      structured: json_final
+      schema_ref: ./schemas/check.json
+    limits:
+      timeout: 5m
+      retry: { max_attempts: 2, backoff: exponential }
+  - id: route
+    type: gate
+    input: { source: nodes.check.output }
+    default_edge: reject
+    fallback_edge: reject
+  - id: dev
+    type: agent
+    runtime: developer
+    permission: auto_approve
+    input:
+      template: |
+        你是开发 Agent。实现需求：{{flow.input.text}}
+        检查依据：{{nodes.check.output.structured}}
+        读取当前目录 README.md，遵循其中验收要求。使用文件读取/写入工具，不运行 shell。
+        先检查 dev.done 和目标文件；若已经满足需求，不要重复副作用。
+        否则实现需求并写 dev.done，内容为 completed。只操作当前目录内文件，最后简要说明结果。
+    output_contract: { structured: none }
+edges:
+  - { id: begin, from: start, to: check }
+  - { id: checked, from: check, to: route }
+  - id: develop
+    from: route
+    to: dev
+    when: structured.verdict == "ready" and structured.conditions_met == true and stop_reason == "end_turn"
+  - { id: reject, from: route, to: end }
+  - { id: done, from: dev, to: end }

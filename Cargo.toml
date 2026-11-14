@@ -1,0 +1,59 @@
+[package]
+name = "acpflow"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Deterministic workflows for session-level ACP agents"
+default-run = "acpflow"
+readme = "README.md"
+# Enable registry publishing only after public repository and release review exist.
+publish = false
+include = [
+    "/docs/verification.md",
+    "/src/**/*.rs", "/tests/**/*.rs",
+    "/examples/acp_probe.rs", "/examples/scenario-a/flow.yaml",
+    "/examples/scenario-a/runtimes.yaml", "/examples/scenario-a/input.json",
+    "/examples/scenario-a/input-ready.json", "/examples/scenario-a/input-reject.json",
+    "/examples/scenario-a/schemas/*.json", "/examples/scenario-a/workspace/README.md",
+    "/scripts/check.ps1", "/scripts/acceptance.py", "/scripts/processes.py",
+    "/scripts/test_processes.py",
+    "/scripts/test_acceptance.py",
+    "/migrations/001_initial.sql", "/migrations/002_progress.sql",
+    "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE",
+    "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md",
+]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+thiserror = "2"
+regex = "1"
+jsonschema = { version = "0.61", default-features = false }
+url = "2"
+sha2 = "0.10"
+humantime = "2"
+dunce = "1"
+num-cmp = "0.1"
+rusqlite = { version = "0.38", features = ["bundled"] }
+fs2 = "0.4"
+agent-client-protocol = { version = "=5.2.0", features = ["unstable_end_turn_token_usage"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "signal"] }
+tokio-util = { version = "0.7", features = ["compat", "rt"] }
+uuid = { version = "1", features = ["v4"] }
+
+[features]
+test-hooks = ["agent-client-protocol/stdio"]
+
+[dev-dependencies]
+tempfile = "3"
+agent-client-protocol = { version = "=5.2.0", features = ["stdio", "unstable_end_turn_token_usage"] }
+
+[[bin]]
+name = "acp-test-agent"
+path = "tests/support/acp_agent.rs"
+required-features = ["test-hooks"]
+
+[lints.clippy]
+all = "warn"

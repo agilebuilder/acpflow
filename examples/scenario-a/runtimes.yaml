@@ -1,0 +1,10 @@
+# Stage 1 validates registration only; executable availability is checked in stage 3.
+runtimes:
+  checker:
+    command: claude-agent-acp
+    args: []
+    idle_ttl: 5m
+  developer:
+    command: claude-agent-acp
+    args: []
+    idle_ttl: 5m

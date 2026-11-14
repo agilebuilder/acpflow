@@ -1,0 +1,134 @@
+# acpflow
+
+以一次 ACP 会话作为一个 Agent 节点的 Rust 流程引擎。结构在 graph，智慧在 node。Apache-2.0。
+
+当前是未发布的 M1 PoC：支持 agent/gate DAG、冻结输入、SQLite 审计链、断点恢复、token 事件和 CLI。仅提供本机执行，不含 UI、审批节点、code、并行/循环、MCP 发布或 fleet。未知及未实现 YAML 字段直接报错。
+
+## 构建与质量门
+
+需要 Rust stable（最低 1.88）及平台 C 工具链，SQLite 已 bundled。Windows 使用 MSVC Build Tools 或完整 MinGW；macOS/Linux 使用原生编译工具。Python 3.10+ 仅供验收脚本使用，脚本没有第三方依赖。ACP Agent 需自行安装并完成认证。
+
+```sh
+cargo build --locked --release --bin acpflow
+cargo fmt --check
+cargo build --locked --all-features --bins
+cargo test --locked
+cargo test --locked --all-features
+cargo clippy --locked --all-features --all-targets -- -D warnings
+python -m unittest discover -s scripts -p 'test_*.py'
+```
+
+`test-hooks` 启用测试 peer 与故障注入；普通构建没有暂停 hook。测试使用官方 SDK 的确定性 peer，不调用模型。三平台 CI 已配置，远端结果需由维护者实际运行后确认。
+
+## 配置真实 runtime
+
+注册表仅含 `command`、`args`、`idle_ttl`（默认 5m），不通过 shell 拼接命令。`runtimes` 可内联，或由 `runtimes_file` 引用；相对路径以流程文件为基准。环境变量继承启动引擎的进程，认证和模型配置由 Agent 管理。引擎只实现官方 Rust SDK 的 ACP v1 stdio 客户端。
+
+以下是 Windows PowerShell 示例。所有本机配置与执行数据放在源码仓库外；已有适配器时可跳过 npm 安装，直接设置 `$adapter` 为其 `dist/index.js`。
+
+```powershell
+$local = Join-Path (Split-Path $PWD -Parent) 'acpflow-local'
+if (Test-Path -LiteralPath $local) { throw 'Choose a new local directory' }
+New-Item -ItemType Directory -Path $local | Out-Null
+$runtime = Join-Path $local 'runtime'
+npm install --prefix $runtime @agentclientprotocol/claude-agent-acp@0.106.0
+$adapter = Join-Path $runtime 'node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js'
+$node = (Get-Command node.exe).Source
+$env:CLAUDE_CODE_EXECUTABLE = (Get-Command claude.exe).Source
+$env:CLAUDE_AGENT_ACP_PROTOCOL = 'v1'
+$r = @{ command = $node; args = @($adapter); idle_ttl = '5m' }
+@{ runtimes = @{ checker = $r; developer = $r } } |
+  ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 (Join-Path $local 'runtimes.yaml')
+$bin = (Resolve-Path target/release/acpflow.exe).Path
+```
+
+若原生 Agent 没有加入 PATH，直接将 `CLAUDE_CODE_EXECUTABLE` 设为其实际路径。使用其他 Agent 时，把注册项改为该 Agent 的 ACP 可执行程序及参数。Windows 的 `.cmd` 包装器宜改用真实可执行文件，例如 `node` 加适配器 JS 路径。macOS/Linux 的二进制名为 `target/release/acpflow`；同样可手工创建 YAML 注册表：
+
+```yaml
+runtimes:
+  checker: { command: node, args: ["/path/to/adapter/dist/index.js"], idle_ttl: 5m }
+  developer: { command: node, args: ["/path/to/adapter/dist/index.js"], idle_ttl: 5m }
+```
+
+不要把本机注册表、凭证、transcript、数据库或验收输出提交进源码仓库。
+
+## 演示与验收
+
+验收脚本要求普通 Python 模式；`-O`、`-OO` 或 `PYTHONOPTIMIZE` 会关闭断言，因此执行会被明确拒绝。`--count` 必须为正整数，`--timeout` 必须是有限正数；非法值在创建输出目录或启动进程之前报错。
+
+不启动 Agent 的校验：
+
+```sh
+cargo run --locked --bin acpflow -- validate examples/scenario-a/flow.yaml --input examples/scenario-a/input-ready.json
+```
+
+真实场景 A：检查 Agent 只读 README，gate 按 verdict、conditions_met、stop_reason 选边；通过时开发 Agent 写入精确的 `greeting.txt` 和 `dev.done`，驳回不启动开发会话。两个角色必须使用不同 ACP 会话。
+
+```powershell
+python scripts/acceptance.py scenario --binary $bin --runtimes "$local/runtimes.yaml" --out "$local/scenario"
+python scripts/acceptance.py stability --binary $bin --runtimes "$local/runtimes.yaml" --out "$local/stability" --count 100
+```
+
+脚本要求全新输出目录，会复制样例、注册表和固定二进制，记录 SHA-256。稳定性演示依次运行 100 个实例，明确/驳回输入交替；允许按定义进行瞬态重试。稳定性按实际信封验证 gate：抽取失败走 fallback，合法信封按 verdict/conditions_met/stop_reason 选边，不假定 Agent 每次都遵从输出约定。严格的两路径业务演示由 scenario 单独验证。每例检查路由、开发产物、usage、NodeStart/Complete 数目和进程树。采样记录 PID 与创建身份，检查 Adapter 和观察到的后代进程均退出；不会读取进程命令行或环境。Windows 遇到受保护候选进程时，用系统 PowerShell 的本机 CIM 只查询 CreationDate，排除早于父进程的旧进程；无法证明身份时仍报错。`summary.json` 仅在整轮成功后标记 `complete=true`；中断后的部分结果不会冒充 100 实例完成。
+
+强杀恢复需测试 hook 构建（不改变正常驱动逻辑）：
+
+```powershell
+cargo build --locked --features test-hooks --bin acpflow
+$faultBin = (Resolve-Path target/debug/acpflow.exe).Path
+python scripts/acceptance.py recovery --binary $faultBin --runtimes "$local/runtimes.yaml" --out "$local/recovery"
+```
+
+脚本分别在开发节点已收到真实更新、gate 已完成但未推进时强杀引擎：Unix 为 SIGKILL，Windows 为 TerminateProcess，不运行析构。随后修改流程/runtime/schema 副本，再通过数据库恢复；成功节点的 Start/Complete 各只出现一次。恢复维持原 attempt，优先 resume，不可恢复时重建并重发冻结输入；已有副作用进度时附加有界摘要。测试还覆盖原始更新已提交、派生进度尚未生成的崩溃窗口。
+
+## CLI
+
+```text
+acpflow validate <flow.yaml> [--input <input.json>]
+acpflow run <flow.yaml> --input <input.json> --db <state.db> --id <instance-id> --workspace <instance-dir> [--events <events.jsonl>] [--output <envelope.json>]
+acpflow resume --db <state.db> [--id <instance-id>] [--events <events.jsonl>] [--output <envelope.json>]
+acpflow status --db <state.db> [--id <instance-id>]
+acpflow events --db <state.db> [--id <instance-id>] [--after <seq>]
+acpflow cancel --db <state.db> --id <instance-id>
+```
+
+`--workspace` 是该实例专用目录；手工运行场景 A 时先复制 `examples/scenario-a/workspace/README.md`。恢复不重新读取源定义或 schema。`--output` 保存完整终态 Agent 信封，属于业务数据，不是脱敏日志；stdout 和 `--events` 输出脱敏事件。成功退出码 0，流程 failed/cancelled 为 2，参数/配置/存储错误为 1。Ctrl-C 或独立 `cancel` 命令先持久化取消，再传播到会话。
+
+SQLite 是事实源。stdout/`--events` 不是独立 outbox；消费者应按 event_id 去重，用 `events --after` 补读已提交事件。库使用者结束运行后应调用 `Engine::shutdown().await` 等待资源回收。
+
+## 定义与输出规则
+
+- 只接受 agent/gate，无隐式环；保留 start/end。条件仅在 `edges[].when`，相对 gate.input.source 解析，按顺序首个命中；唯一无条件出边必须是 default_edge。
+- `fallback_edge` 属于 gate，与 default_edge 并列，只引用其出边。JSON 抽取失败产生 structured=null，Agent 仍成功；缺 fallback 则流程失败，绝不为抽取失败重跑 Agent。
+- 插值支持 `{{flow.input.*}}` 与 `{{nodes.<id>.output.*}}`。缺失输入报错，对象转 JSON，不二次展开注入值中的模板。
+- json_final 取累积 agent_message_chunk 文本的最后一个 JSON 代码块，按本地 draft-07 schema 校验。合法 JSON null 与抽取失败可区分。thought/tool 文本不混入最终文本。
+- DSL 支持比较、and/or/not、in 字面量列表、exists、括号；缺失/null 比较为未知，not 不把未知变成通过。无函数调用、赋值或外部 IO。
+- 实例冻结定义、runtime、schema 和输入。瞬态错误才 attempt+1，input_snapshot 不变；终态不可变，迟到事件只追加审计。当前未完成请求在恢复时可能重发，Agent 侧是 at-least-once；副作用幂等由节点任务约定承担，`dev.done` 只是演示约定。
+
+## 事件与计量
+
+三表为 flow_instances、node_instances、event_log。事务内先追加事件再更新状态，commit 后驱动；event_id 去重，SHA-256 prev_hash 链及实例锚点在打开/恢复时验证。可自动迁移 v1 到 v2 进度列，表数仍为三张。整库丢失或攻击者重写整条链和全部锚点不在恢复承诺内。
+
+`usage_update` 使用标准 prompt response 的 input/output/cache-read/cache-write，标准值优先，不叠加 `_meta` 重复计数。缺失保持 null，特别是强杀前未返回的 turn；不得将未知当成 0。下面的 SQL 查询已报告的节点/attempt 消耗，未知报告数单列：
+
+```sql
+SELECT flow_instance_id, node_instance_id,
+       json_extract(payload, '$.attempt') AS attempt,
+       SUM(json_extract(payload, '$.usage.input_tokens')) AS known_input,
+       SUM(json_extract(payload, '$.usage.output_tokens')) AS known_output,
+       SUM(json_extract(payload, '$.usage.cache_read_tokens')) AS known_cache_read,
+       SUM(json_extract(payload, '$.usage.cache_write_tokens')) AS known_cache_write,
+       COUNT(*) - COUNT(json_extract(payload, '$.usage.input_tokens')) AS unknown_reports
+FROM event_log
+WHERE kind = 'usage_update'
+  AND json_extract(payload, '$.source') != 'pending_turn'
+GROUP BY flow_instance_id, node_instance_id, attempt;
+```
+
+Agent 计量语义依其报告；跨恢复的未返回 turn 不能凭空重建 token 拆分。完整工具更新保留在 session_update 事件，文本及 rawInput/rawOutput 日志脱敏；完整输入、信封、恢复凭证及摘要在 SQLite 状态中为明文，须保护数据库访问。
+
+## 工作区能力边界与发布
+
+`workdir_policy` 是工作区约束（协议层）：fs 请求立即做目录白名单、deny 和链接校验，默认拒绝写；开发节点可显式 auto_approve。未声明 terminal 能力，其请求拒绝。该约束不能限制 Agent 自带 shell/内置工具，也不消除外部进程替换链接的竞争窗口。OS 级加固不在当前 PoC 范围。
+
+源代码可独立构建；发布前仍需实际运行目标平台 CI，设置真实仓库和保密安全报告渠道，再审查发布内容。当前没有发布到 registry，`publish=false`。维护说明见 [CONTRIBUTING.md](CONTRIBUTING.md)、[CHANGELOG.md](CHANGELOG.md)、[SECURITY.md](SECURITY.md)。

@@ -1,0 +1,260 @@
+//! Compare stored projections with committed control events. Audit-only events
+//! cannot authorize new execution, and metadata drift must never change a route.
+use crate::{
+    Error, Result,
+    definition::{LoadedDefinition, Node},
+    event::{self, Event, NewEvent},
+    state::{ErrorClass, FlowStatus, NodeStatus},
+    store::{FlowInstance, NodeInstance, node_instance_id},
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+struct Expected<'a> {
+    node_id: String,
+    status: NodeStatus,
+    attempt: u32,
+    input_hash: Option<&'a Value>,
+    output_hash: Option<&'a Value>,
+    class: Option<ErrorClass>,
+    session: Option<&'a Event>,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+}
+impl Expected<'_> {
+    fn pending(node_id: &str) -> Self {
+        Self {
+            node_id: node_id.into(),
+            status: NodeStatus::Pending,
+            attempt: 1,
+            input_hash: None,
+            output_hash: None,
+            class: None,
+            session: None,
+            started_at: None,
+            finished_at: None,
+        }
+    }
+}
+
+pub(crate) fn validate(
+    loaded: &LoadedDefinition,
+    flow: &FlowInstance,
+    nodes: &[NodeInstance],
+    events: &[Event],
+) -> Result<()> {
+    if flow.def_id != loaded.definition.flow.id
+        || flow.contract_version != loaded.definition.flow.contract_version
+    {
+        return Err(Error::Corrupt);
+    }
+    let first = events
+        .first()
+        .filter(|e| e.kind == "Start")
+        .ok_or(Error::Corrupt)?;
+    if flow.started_at != first.ts {
+        return Err(Error::Corrupt);
+    }
+    let entry = &loaded
+        .definition
+        .edges
+        .iter()
+        .find(|e| e.from == "start")
+        .ok_or(Error::Corrupt)?
+        .to;
+    let first_id = node_instance_id(&flow.id, entry);
+    let mut expected = BTreeMap::from([(first_id.clone(), Expected::pending(entry))]);
+    let mut cursor = Some(first_id);
+    let mut flow_status = FlowStatus::Running;
+    for event in events.iter().skip(1) {
+        if event.payload["_engine_audit_only"] == true {
+            continue;
+        }
+        if flow_status.terminal() {
+            return Err(Error::Corrupt);
+        }
+        if matches!(event.kind.as_str(), "CancelRequested" | "FlowFailed") {
+            flow_status = if event.kind == "CancelRequested" {
+                FlowStatus::Cancelled
+            } else {
+                FlowStatus::Failed
+            };
+            cursor = None;
+            for node in expected.values_mut() {
+                if matches!(
+                    node.status,
+                    NodeStatus::Pending | NodeStatus::Running | NodeStatus::AwaitingHuman
+                ) {
+                    node.status = NodeStatus::Cancelled;
+                }
+            }
+            continue;
+        }
+        let Some(id) = event.node_instance_id.as_deref() else {
+            continue;
+        };
+        let node = expected.get_mut(id).ok_or(Error::Corrupt)?;
+        let scoped = format!("{id}:{}:{}", node.attempt, event.kind);
+        match event.kind.as_str() {
+            "NodeStart" => {
+                if event.event_id != scoped
+                    || node.status != NodeStatus::Pending
+                    || cursor.as_deref() != Some(id)
+                {
+                    return Err(Error::Corrupt);
+                }
+                node.status = NodeStatus::Running;
+                node.input_hash = Some(&event.payload["input_hash"]);
+                node.started_at = Some(event.ts.clone());
+            }
+            "SessionReady" => {
+                if node.status != NodeStatus::Running
+                    || !event.event_id.starts_with(&(scoped + ":"))
+                {
+                    return Err(Error::Corrupt);
+                }
+                node.session = Some(event);
+            }
+            "NodeComplete" => {
+                if event.event_id != scoped || node.status != NodeStatus::Running {
+                    return Err(Error::Corrupt);
+                }
+                node.status = NodeStatus::Succeeded;
+                node.output_hash = Some(&event.payload["output_hash"]);
+                node.finished_at = Some(event.ts.clone());
+            }
+            "NodeFailed" => {
+                if event.event_id != scoped || node.status != NodeStatus::Running {
+                    return Err(Error::Corrupt);
+                }
+                node.status = NodeStatus::Failed;
+                node.class = Some(
+                    serde_json::from_value(event.payload["error_class"].clone())
+                        .map_err(|_| Error::Corrupt)?,
+                );
+                node.finished_at = Some(event.ts.clone());
+            }
+            "RetryScheduled" => {
+                let max = loaded
+                    .definition
+                    .nodes
+                    .iter()
+                    .find_map(|n| match n {
+                        Node::Agent(a) if a.id == node.node_id => Some(a.limits.retry.max_attempts),
+                        _ => None,
+                    })
+                    .unwrap_or(1);
+                if event.event_id != scoped
+                    || node.status != NodeStatus::Failed
+                    || node.class != Some(ErrorClass::Transient)
+                    || node.attempt >= max
+                {
+                    return Err(Error::Corrupt);
+                }
+                node.attempt = node.attempt.checked_add(1).ok_or(Error::Corrupt)?;
+                if event.payload["next_attempt"] != node.attempt {
+                    return Err(Error::Corrupt);
+                }
+                node.status = NodeStatus::Pending;
+                node.class = None;
+                node.session = None;
+                node.finished_at = None;
+            }
+            "EdgeSelected" => {
+                if event.event_id != scoped
+                    || node.status != NodeStatus::Succeeded
+                    || cursor.as_deref() != Some(id)
+                {
+                    return Err(Error::Corrupt);
+                }
+                let next = event.payload["to"].as_str().ok_or(Error::Corrupt)?;
+                if !loaded
+                    .definition
+                    .edges
+                    .iter()
+                    .any(|e| e.from == node.node_id && e.to == next)
+                {
+                    return Err(Error::Corrupt);
+                }
+                if next == "end" {
+                    cursor = None;
+                    flow_status = FlowStatus::Succeeded;
+                } else {
+                    let next_id = node_instance_id(&flow.id, next);
+                    if expected
+                        .insert(next_id.clone(), Expected::pending(next))
+                        .is_some()
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    cursor = Some(next_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let waiting = matches!(
+        flow.status,
+        FlowStatus::WaitingHuman | FlowStatus::WaitingSignal
+    ) && flow_status == FlowStatus::Running;
+    if flow.status != flow_status && !waiting {
+        return Err(Error::Corrupt);
+    }
+    if flow.current_node_ids != cursor.iter().cloned().collect::<Vec<_>>()
+        || nodes.len() != expected.len()
+    {
+        return Err(Error::Corrupt);
+    }
+    for node in nodes {
+        let state = expected.get(&node.id).ok_or(Error::Corrupt)?;
+        if node.id != node_instance_id(&flow.id, &node.node_id)
+            || state.node_id != node.node_id
+            || node.flow_instance_id != flow.id
+            || node.attempt != state.attempt
+            || node.error_class != state.class
+            || node.started_at != state.started_at
+            || node.finished_at != state.finished_at
+        {
+            return Err(Error::Corrupt);
+        }
+        let repair = state.status == NodeStatus::Succeeded
+            && node.status == NodeStatus::Running
+            && cursor.as_deref() == Some(&node.id);
+        let awaiting = waiting
+            && state.status == NodeStatus::Running
+            && node.status == NodeStatus::AwaitingHuman;
+        if node.status != state.status && !repair && !awaiting {
+            return Err(Error::Corrupt);
+        }
+        match (&node.input_snapshot, state.input_hash) {
+            (Some(input), Some(hash)) if *hash == event::digest(input.as_bytes()) => {}
+            (None, None) => {}
+            _ => return Err(Error::Corrupt),
+        }
+        match (&node.output_envelope, state.output_hash) {
+            (Some(output), Some(hash))
+                if output.node_id == node.node_id
+                    && output.attempt == node.attempt
+                    && *hash == event::digest(event::encode(output)?.as_bytes()) => {}
+            (None, None) => {}
+            _ => return Err(Error::Corrupt),
+        }
+        match (&node.resume_token, state.session) {
+            (Some(token), Some(event)) => {
+                let original = NewEvent {
+                    event_id: event.event_id.clone(),
+                    flow_instance_id: flow.id.clone(),
+                    node_instance_id: Some(node.id.clone()),
+                    kind: "SessionReady".into(),
+                    payload: json!({"session_id":token,"generation":event.payload["generation"]}),
+                };
+                if original.content_hash()? != event.content_hash {
+                    return Err(Error::Corrupt);
+                }
+            }
+            (None, None) => {}
+            _ => return Err(Error::Corrupt),
+        }
+    }
+    Ok(())
+}
