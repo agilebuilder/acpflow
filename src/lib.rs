@@ -1,10 +1,13 @@
 //! Durable session-level ACP workflows, deterministic contracts and audit state.
 pub mod acp;
+pub mod approval;
 pub mod definition;
 pub mod engine;
 pub mod envelope;
 pub mod event;
 pub mod gate;
+pub mod outbox;
+pub mod permission;
 pub mod progress;
 mod projection;
 pub mod recovery;
@@ -55,6 +58,10 @@ pub enum Error {
     AgentCancelled,
     #[error("ACP operation timed out")]
     AgentTimeout,
+    #[error("node is waiting for a human decision")]
+    AwaitingHuman,
+    #[error("permission was rejected")]
+    PermissionDenied,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

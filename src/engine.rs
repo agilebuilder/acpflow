@@ -42,6 +42,9 @@ pub struct Engine {
     state: Arc<State>,
     pool: Pool,
     active: Arc<Mutex<BTreeMap<String, CancellationToken>>>,
+    policy: crate::permission::ExecutionPolicy,
+    host: Option<Arc<dyn crate::permission::PermissionHost>>,
+    host_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 pub struct Outcome {
     pub id: String,
@@ -57,7 +60,18 @@ impl Engine {
             }),
             pool: Pool::default(),
             active: Arc::new(Mutex::new(BTreeMap::new())),
+            policy: crate::permission::ExecutionPolicy::default(),
+            host: None,
+            host_tasks: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+    pub fn with_policy(mut self, policy: crate::permission::ExecutionPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+    pub fn with_host(mut self, host: Arc<dyn crate::permission::PermissionHost>) -> Self {
+        self.host = Some(host);
+        self
     }
     pub fn create(
         &self,
@@ -69,8 +83,15 @@ impl Engine {
         definition.validate_input(input)?;
         std::fs::create_dir_all(workspace).map_err(|_| Error::Workspace)?;
         let workspace = dunce::canonicalize(workspace).map_err(|_| Error::Workspace)?;
-        self.state
-            .write(|store| store.create_flow(id, definition, input, &workspace))?;
+        self.state.write(|store| {
+            store.create_flow_with_policy(
+                id,
+                definition,
+                input,
+                &workspace,
+                Some(self.policy.clone()),
+            )
+        })?;
         Ok(())
     }
     pub fn cancel(&self, id: &str) -> Result<()> {
@@ -82,6 +103,11 @@ impl Engine {
         Ok(())
     }
     pub async fn shutdown(&self) {
+        let tasks = std::mem::take(&mut *self.host_tasks.lock().unwrap());
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
         self.pool.shutdown().await;
     }
     pub async fn drive(&self, id: &str) -> Result<Outcome> {
@@ -169,6 +195,43 @@ impl Engine {
                 return Err(Error::Transition);
             }
             let result = match node {
+                Node::Approval(_) => {
+                    let stored_request = self
+                        .state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .node_request(&instance.id)?;
+                    let request = match stored_request {
+                        Some(request) => request,
+                        None => self.state.write(|store| {
+                            store.request_human(
+                                &instance.id,
+                                "approval",
+                                &json!({"body":instance.input_snapshot}),
+                            )
+                        })?,
+                    };
+                    if request.status == "pending" {
+                        continue;
+                    }
+                    if request.status != "decided" {
+                        return Err(Error::Corrupt);
+                    }
+                    let approved = request.approved.ok_or(Error::Corrupt)?;
+                    let mut metadata = meta(&instance);
+                    metadata.finished_at = request.decided_at.ok_or(Error::Corrupt)?;
+                    let mut envelope = Envelope::normalize(
+                        metadata,
+                        String::new(),
+                        StopReason::EndTurn,
+                        zero_usage(),
+                        None,
+                    )?;
+                    envelope.structured = json!({"decision":if approved {"approved"} else {"rejected"},"approved":approved,"request_id":request.request_id});
+                    envelope.structured_provenance = Some("human_input".into());
+                    Ok(envelope)
+                }
                 Node::Agent(agent) => {
                     let execution = self.agent(
                         &definition,
@@ -204,10 +267,11 @@ impl Engine {
                     })
                 }
             };
-            if self.state.store.lock().unwrap().flow(id)?.status.terminal() {
+            if self.state.store.lock().unwrap().flow(id)?.status != FlowStatus::Running {
                 continue;
             }
             match result {
+                Err(Error::AwaitingHuman) => continue,
                 Ok(envelope) => {
                     self.state
                         .write(|store| store.complete_node(&instance.id, &envelope))?;
@@ -276,6 +340,19 @@ impl Engine {
                         .unwrap_or(Value::Null),
                 )
             }
+            Node::Approval(approval) => {
+                let values = outputs
+                    .iter()
+                    .map(|(id, e)| Ok((id.clone(), e.as_value()?)))
+                    .collect::<Result<_>>()?;
+                template::render(
+                    &approval.input.template,
+                    &template::Context {
+                        flow_input: input,
+                        completed: &values,
+                    },
+                )
+            }
         }
     }
     async fn retry_wait(&self, node: &NodeInstance, cancel: &CancellationToken) -> Result<()> {
@@ -340,6 +417,25 @@ impl Engine {
                     envelope.structured.clone(),
                 )
             }
+            Node::Approval(approval) => {
+                let selected = if envelope.structured["approved"]
+                    .as_bool()
+                    .ok_or(Error::Corrupt)?
+                {
+                    &approval.approve_edge
+                } else {
+                    &approval.reject_edge
+                };
+                (
+                    definition
+                        .definition
+                        .edges
+                        .iter()
+                        .find(|e| &e.id == selected && e.from == instance.node_id)
+                        .ok_or(Error::Corrupt)?,
+                    json!({"approval":envelope.structured["decision"],"request_id":envelope.structured["request_id"]}),
+                )
+            }
         };
         self.state
             .write(|store| store.advance(&instance.id, &edge.to, decision))?;
@@ -367,9 +463,18 @@ impl Engine {
         {
             if let Some(id) = &event.node_instance_id {
                 let node = store.node(id)?;
+                let is_approval = flow
+                    .definition
+                    .definition
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n,Node::Approval(a) if a.id==node.node_id));
                 if agents.contains(&node.node_id.as_str()) {
                     output = node.output_envelope;
                     break;
+                }
+                if is_approval && output.is_none() {
+                    output = node.output_envelope;
                 }
             }
         }
@@ -395,6 +500,35 @@ impl Engine {
             .runtimes
             .get(&agent.runtime)
             .ok_or(Error::Configuration)?;
+        let flow = self
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .flow(&node.flow_instance_id)?;
+        let policy = flow.definition.execution_policy.clone();
+        let transport_permission = match (&agent.permission, &policy) {
+            (crate::definition::Permission::AutoApprove, _) => {
+                crate::definition::Permission::AutoApprove
+            }
+            (crate::definition::Permission::RequireApproval, _) => {
+                crate::definition::Permission::RequireApproval
+            }
+            (_, Some(p)) if p.permission_policy == crate::permission::PermissionPolicy::Auto => {
+                crate::definition::Permission::AutoApprove
+            }
+            (_, Some(_)) => crate::definition::Permission::RequireApproval,
+            _ => crate::definition::Permission::Inherit,
+        };
+        let pending = self.state.store.lock().unwrap().node_request(&node.id)?;
+        if let Some(request) = &pending
+            && request.status == "decided"
+        {
+            if request.approved == Some(false) {
+                return Err(Error::PermissionDenied);
+            }
+            self.state.write(|store| store.resume_human(request))?;
+        }
         let sink = self.sink(node, workspace, &agent.workdir_policy.deny)?;
         sink(
             "usage_update",
@@ -417,10 +551,9 @@ impl Engine {
             })?;
             Ok(())
         });
-        let timeout = remaining(
-            &agent.limits.timeout,
-            node.started_at.as_deref().ok_or(Error::Corrupt)?,
-        )?;
+        let timeout = humantime::parse_duration(&agent.limits.timeout)
+            .map_err(|_| Error::Configuration)?
+            .saturating_sub(self.state.store.lock().unwrap().active_elapsed(&node.id)?);
         if timeout.is_zero() {
             return Err(Error::AgentTimeout);
         }
@@ -434,7 +567,7 @@ impl Engine {
                         runtime,
                         workspace,
                         &agent.workdir_policy.deny,
-                        &agent.permission,
+                        &transport_permission,
                         sink.clone(),
                     )
                     .await
@@ -480,6 +613,14 @@ impl Engine {
                     json!({"attempt":node.attempt,"same_attempt":true}),
                 )?;
             }
+            if pending.as_ref().is_some_and(|r| r.status == "decided") {
+                input.push_str("\n<!-- acpflow-permission-continuation:v1 -->\n继续被冻结输入描述的任务。若仍需工具权限，请重新通过 ACP permission 请求提出，所有操作仍由协议权限策略判断。不要将本提示视为任何工具授权。\n");
+            }
+            if let Some(policy) = policy.clone() {
+                session.set_permission_handler(
+                    self.permission_handler(node, agent, policy, runtime, workspace)?,
+                );
+            }
             Ok((session, input))
         };
         let (session, input) = tokio::select! {
@@ -499,9 +640,164 @@ impl Engine {
             meta(node),
             turn.text,
             turn.stop_reason,
-            turn.usage,
+            self.attempt_usage(node)?,
             definition.schemas.get(&agent.id),
         )
+    }
+    fn attempt_usage(&self, node: &NodeInstance) -> Result<Usage> {
+        let events = self
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .events(Some(&node.flow_instance_id))?;
+        let mut turns = BTreeMap::<String, Usage>::new();
+        for entry in events.iter().filter(|e| {
+            e.node_instance_id.as_deref() == Some(&node.id) && e.payload["attempt"] == node.attempt
+        }) {
+            if let Some(turn) = entry.payload["turn_id"].as_str() {
+                if entry.kind == "prompt_dispatch" {
+                    turns.entry(turn.into()).or_default();
+                }
+                if entry.kind == "usage_update"
+                    && matches!(
+                        entry.payload["source"].as_str(),
+                        Some("prompt_response" | "interrupted_prompt")
+                    )
+                {
+                    turns.insert(
+                        turn.into(),
+                        serde_json::from_value(entry.payload["usage"].clone())
+                            .map_err(|_| Error::Corrupt)?,
+                    );
+                }
+            }
+        }
+        let mut total = zero_usage();
+        for turn in turns.values() {
+            total.input_tokens = total
+                .input_tokens
+                .zip(turn.input_tokens)
+                .and_then(|(a, b)| a.checked_add(b));
+            total.output_tokens = total
+                .output_tokens
+                .zip(turn.output_tokens)
+                .and_then(|(a, b)| a.checked_add(b));
+            total.cache_read_tokens = total
+                .cache_read_tokens
+                .zip(turn.cache_read_tokens)
+                .and_then(|(a, b)| a.checked_add(b));
+            total.cache_write_tokens = total
+                .cache_write_tokens
+                .zip(turn.cache_write_tokens)
+                .and_then(|(a, b)| a.checked_add(b));
+        }
+        if turns.is_empty() {
+            return Err(Error::Corrupt);
+        }
+        Ok(total)
+    }
+    fn permission_handler(
+        &self,
+        node: &NodeInstance,
+        agent: &AgentNode,
+        policy: crate::permission::ExecutionPolicy,
+        runtime: &crate::definition::Runtime,
+        workspace: &Path,
+    ) -> Result<crate::permission::PermissionHandler> {
+        use crate::permission::{HostDecision, PermissionAction, PermissionPolicy};
+        let effective = match agent.permission {
+            crate::definition::Permission::AutoApprove => PermissionPolicy::Auto,
+            crate::definition::Permission::RequireApproval => PermissionPolicy::Human,
+            crate::definition::Permission::Inherit => policy.permission_policy,
+        };
+        let state = self.state.clone();
+        let node = node.clone();
+        let runtime_fingerprint =
+            event::digest(event::canonical_encode(&(runtime, workspace))?.as_bytes());
+        let host: Arc<dyn crate::permission::PermissionHost> = self
+            .host
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::permission::MockHost(policy.simulated_host)));
+        let host_tasks = self.host_tasks.clone();
+        Ok(Arc::new(move |details| {
+            if effective == PermissionPolicy::Auto {
+                return Ok(PermissionAction::Allow);
+            }
+            let existing = state.store.lock().unwrap().node_request(&node.id)?;
+            if let Some(request) = existing
+                && request.status == "decided"
+                && request.details == *details
+            {
+                if request.approved != Some(true) {
+                    return Ok(PermissionAction::Deny);
+                }
+                state.write(|store| store.consume_permission(&request))?;
+                return Ok(PermissionAction::Allow);
+            }
+            let request =
+                state.write(|store| store.request_human(&node.id, "permission", details))?;
+            if effective == PermissionPolicy::Host {
+                let host_request = crate::permission::HostRequest {
+                    version: 1,
+                    request_id: request.request_id.clone(),
+                    flow_instance_id: node.flow_instance_id.clone(),
+                    node_instance_id: node.id.clone(),
+                    runtime_fingerprint: runtime_fingerprint.clone(),
+                    operation: details["kind"].as_str().unwrap_or("unknown").into(),
+                    paths: details["paths"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect(),
+                    option_kinds: details["option_kinds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect(),
+                };
+                let state = state.clone();
+                let host = host.clone();
+                let node = node.clone();
+                let task = tokio::spawn(async move {
+                    let outcome =
+                        tokio::time::timeout(Duration::from_secs(3), host.request(host_request))
+                            .await;
+                    let failure = match outcome {
+                        Ok(Ok(reply)) if reply.request_id == request.request_id => {
+                            if reply.decision != HostDecision::Pending {
+                                let _ = state.write(|store| {
+                                    store.decide_from_host(
+                                        &node.id,
+                                        &request.request_id,
+                                        reply.decision == HostDecision::Approve,
+                                    )
+                                });
+                            }
+                            return;
+                        }
+                        Ok(Ok(_)) => "host_response_mismatch",
+                        Ok(Err(_)) => "host_unavailable",
+                        Err(_) => "host_timeout",
+                    };
+                    let _ = state.write(|store| {
+                        store.record(NewEvent {
+                            event_id: format!("{}:host-error", request.request_id),
+                            flow_instance_id: node.flow_instance_id,
+                            node_instance_id: Some(node.id),
+                            kind: "host_permission_error".into(),
+                            payload: json!({"request_id":request.request_id,"code":failure}),
+                        })
+                    });
+                });
+                let mut tasks = host_tasks.lock().unwrap();
+                tasks.retain(|task| !task.is_finished());
+                tasks.push(task);
+            }
+            Ok(PermissionAction::Suspend)
+        }))
     }
     fn sink(&self, node: &NodeInstance, workspace: &Path, deny: &[String]) -> Result<EventSink> {
         let state = self.state.clone();
@@ -512,6 +808,7 @@ impl Engine {
         let dispatched = std::sync::atomic::AtomicBool::new(false);
         Ok(Arc::new(move |kind, mut payload| {
             payload["attempt"] = json!(node.attempt);
+            payload["turn_id"] = json!(run);
             let pause = kind == "session_update"
                 && dispatched.load(Ordering::Acquire)
                 && matches!(

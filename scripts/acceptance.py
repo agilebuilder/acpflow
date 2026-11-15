@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real-runtime M1 acceptance. Python standard library only; no protocol code."""
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import math
@@ -11,7 +12,7 @@ import signal
 import sqlite3
 import subprocess
 import time
-from processes import alive, capture_descendants, remaining
+from diagnostics import ProcessDiagnostics, bounded_probe
 
 
 class Acceptance:
@@ -36,10 +37,11 @@ class Acceptance:
         self.db = self.root / "state.db"
         self.cases = []
         self.owned = {}
+        self.diagnostics = ProcessDiagnostics()
         (self.root / "logs").mkdir()
 
     def events(self, ident):
-        with sqlite3.connect(self.db, timeout=10) as db:
+        with closing(sqlite3.connect(self.db, timeout=10)) as db:
             rows = db.execute("SELECT seq,event_id,prev_hash,hash,kind,payload,node_instance_id FROM event_log WHERE flow_instance_id=? ORDER BY seq", (ident,)).fetchall()
         return [{"seq": r[0], "event_id": r[1], "prev_hash": r[2], "hash": r[3], "kind": r[4], "payload": json.loads(r[5]), "node": r[6]} for r in rows]
 
@@ -63,7 +65,7 @@ class Acceptance:
         try:
             if pause:
                 while not marker.exists():
-                    capture_descendants(process.pid, records)
+                    self.diagnostics.capture(process.pid, records)
                     if process.poll() is not None:
                         raise AssertionError("engine exited before fault boundary: " + label)
                     if time.monotonic() >= deadline:
@@ -71,16 +73,22 @@ class Acceptance:
                     time.sleep(0.02)
                 return process, log
             while process.poll() is None:
-                capture_descendants(process.pid, records)
+                self.diagnostics.capture(process.pid, records)
                 if time.monotonic() >= deadline:
                     raise TimeoutError("engine timed out: " + label)
                 time.sleep(0.05)
             code = process.wait(timeout=10)
             assert code == 0, f"engine exit {code}; see logs/{label}.jsonl"
         except BaseException:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=10)
+            self.failure_snapshot("execution_failed")
+            try:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                print("engine_cleanup_incomplete", file=sys.stderr, flush=True)
+            bounded_probe(records, mode="cleanup")
+            self.failure_snapshot("cleanup_observed", after_cleanup=True)
             log.close()
             raise
         log.close()
@@ -89,17 +97,38 @@ class Acceptance:
         pids = sorted({e["payload"]["pid"] for e in self.events(ident) if e["kind"] == "process_spawned"})
         records = self.owned.setdefault(ident, {})
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            capture_descendants(None, records)
-            live = sorted(set(remaining(records)) | {pid for pid in pids if pid not in records and alive(pid)})
-            if not live:
-                return pids
-            time.sleep(0.1)
-        raise AssertionError(f"owned Agent/descendant PIDs still alive: {live}")
+        try:
+            while time.monotonic() < deadline:
+                observations = self.diagnostics.capture(None, records)
+                live = sorted({row["pid"] for row in observations if row["state"] == "alive"})
+                if any(pid not in records for pid in pids):
+                    raise RuntimeError("agent_identity_not_observed")
+                if not live:
+                    return pids
+                time.sleep(0.1)
+            raise AssertionError(f"owned Agent/descendant PIDs still alive: {live}")
+        except BaseException:
+            self.failure_snapshot("reaping_failed")
+            bounded_probe(records, mode="cleanup")
+            self.failure_snapshot("cleanup_observed", after_cleanup=True)
+            raise
+
+    def failure_snapshot(self, reason, after_cleanup=False):
+        records = {}
+        for owned in self.owned.values():
+            records.update(owned)
+        path = self.root / "timeout" / ("cleanup-snapshot.json" if after_cleanup else "process-snapshot.json")
+        if path.exists() and not after_cleanup:
+            return  # Preserve the first observation made before cleanup.
+        try:
+            self.diagnostics.save(path, records, reason)
+        except (OSError, ValueError, RuntimeError):
+            # Fixed diagnostic only; never include OS error text or mask the original failure.
+            print("process_snapshot_write_failed", file=sys.stderr, flush=True)
 
     def check(self, ident, ready, strict_demo=True):
         requested_ready = ready
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db:
             status, = db.execute("SELECT status FROM flow_instances WHERE id=?", (ident,)).fetchone()
             rows = db.execute("SELECT node_id,status,attempt,output_envelope FROM node_instances WHERE flow_instance_id=?", (ident,)).fetchall()
             sessions = dict(db.execute("SELECT node_id,resume_token FROM node_instances WHERE flow_instance_id=? AND resume_token IS NOT NULL", (ident,)).fetchall())
@@ -132,8 +161,20 @@ class Acceptance:
         usage = {}
         for node in ("check", "dev") if ready else ("check",):
             values = envelopes[node]["usage"]
-            assert all(isinstance(values[k], int) and values[k] >= 0 for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"))
-            assert any(e["kind"] == "usage_update" and e["node"] == ident + ":" + node and e["payload"].get("attempt") == attempts[node] and e["payload"]["usage"] == values for e in events)
+            fields = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+            scoped = [e for e in events if e["node"] == ident + ":" + node and e["payload"].get("attempt") == attempts[node]]
+            turns = {e["payload"]["turn_id"]: dict.fromkeys(fields) for e in scoped if e["kind"] == "prompt_dispatch"}
+            final_reports = []
+            for event in scoped:
+                payload = event["payload"]
+                if event["kind"] == "usage_update" and payload.get("source") in ("prompt_response", "interrupted_prompt"):
+                    turns[payload["turn_id"]] = payload["usage"]
+                    if payload["source"] == "prompt_response":
+                        final_reports.append(payload["usage"])
+            assert turns and final_reports, "real Agent must report a completed prompt"
+            assert all(isinstance(final_reports[-1][field], int) and final_reports[-1][field] >= 0 for field in fields)
+            expected = {field: sum(turn[field] for turn in turns.values()) if all(isinstance(turn[field], int) and turn[field] >= 0 for turn in turns.values()) else None for field in fields}
+            assert values == expected, "envelope must accumulate real turns and retain unknown interrupted usage"
             usage[node] = values
         if ready:
             assert sessions["check"] != sessions["dev"], "two roles must use distinct ACP sessions"
@@ -208,8 +249,21 @@ def main():
         acceptance = Acceptance(args)
     except ValueError as error:
         parser.error(str(error))
-    getattr(acceptance, args.mode)()
-    acceptance.finish(complete=True)
+    try:
+        getattr(acceptance, args.mode)()
+        acceptance.finish(complete=True)
+    except BaseException:
+        acceptance.failure_snapshot("acceptance_failed")
+        try:
+            acceptance.finish(complete=False)
+        except OSError:
+            print("partial_summary_write_failed", file=sys.stderr, flush=True)
+        records = {}
+        for owned in acceptance.owned.values():
+            records.update(owned)
+        bounded_probe(records, mode="cleanup")
+        acceptance.failure_snapshot("cleanup_observed", after_cleanup=True)
+        raise
 
 
 if __name__ == "__main__":

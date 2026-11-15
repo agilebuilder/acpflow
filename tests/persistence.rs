@@ -63,7 +63,7 @@ fn three_tables_and_atomic_idempotent_transitions() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 3);
+    assert_eq!(tables, 7); // M1 projections/log + M2 database identity/delivery/requests.
     let node = node_instance_id("flow1", "check");
     assert!(store.start_node(&node, "frozen input").unwrap().drive);
     assert!(!store.start_node(&node, "frozen input").unwrap().inserted);
@@ -201,7 +201,7 @@ fn hash_tampering_and_tail_truncation_are_detected() {
         drop(store);
         let connection = rusqlite::Connection::open(&path).unwrap();
         if delete {
-            connection.execute_batch("DROP TRIGGER event_log_no_delete; DELETE FROM event_log WHERE seq=(SELECT max(seq) FROM event_log);").unwrap();
+            connection.execute_batch("DROP TRIGGER event_log_no_delete; DELETE FROM outbox WHERE seq=(SELECT max(seq) FROM event_log); DELETE FROM event_log WHERE seq=(SELECT max(seq) FROM event_log);").unwrap();
         } else {
             connection.execute_batch("DROP TRIGGER event_log_no_update; UPDATE event_log SET payload='{}' WHERE seq=1;").unwrap();
         }
@@ -539,7 +539,7 @@ fn waiting_flow_does_not_authorize_a_new_node_drive() {
         Err(Error::Transition)
     ));
     assert_eq!(store.events(None).unwrap().len(), 1);
-    assert_eq!(recovery::scan(&store).unwrap()[0].1, RecoveryAction::Wait);
+    assert!(matches!(recovery::scan(&store), Err(Error::Corrupt))); // Waiting without HumanRequested is forged.
 }
 
 #[test]

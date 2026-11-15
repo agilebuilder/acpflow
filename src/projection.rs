@@ -96,6 +96,36 @@ pub(crate) fn validate(
         let node = expected.get_mut(id).ok_or(Error::Corrupt)?;
         let scoped = format!("{id}:{}:{}", node.attempt, event.kind);
         match event.kind.as_str() {
+            "HumanRequested" => {
+                if node.status != NodeStatus::Running
+                    || flow_status != FlowStatus::Running
+                    || cursor.as_deref() != Some(id)
+                    || event.event_id
+                        != format!(
+                            "{scoped}:{}",
+                            event.payload["request_id"].as_str().ok_or(Error::Corrupt)?
+                        )
+                {
+                    return Err(Error::Corrupt);
+                }
+                node.status = NodeStatus::AwaitingHuman;
+                flow_status = FlowStatus::WaitingHuman;
+            }
+            "HumanInput" => {
+                if node.status != NodeStatus::AwaitingHuman
+                    || flow_status != FlowStatus::WaitingHuman
+                    || cursor.as_deref() != Some(id)
+                    || event.event_id
+                        != format!(
+                            "{scoped}:{}",
+                            event.payload["request_id"].as_str().ok_or(Error::Corrupt)?
+                        )
+                {
+                    return Err(Error::Corrupt);
+                }
+                node.status = NodeStatus::Running;
+                flow_status = FlowStatus::Running;
+            }
             "NodeStart" => {
                 if event.event_id != scoped
                     || node.status != NodeStatus::Pending
@@ -193,11 +223,7 @@ pub(crate) fn validate(
             _ => {}
         }
     }
-    let waiting = matches!(
-        flow.status,
-        FlowStatus::WaitingHuman | FlowStatus::WaitingSignal
-    ) && flow_status == FlowStatus::Running;
-    if flow.status != flow_status && !waiting {
+    if flow.status != flow_status {
         return Err(Error::Corrupt);
     }
     if flow.current_node_ids != cursor.iter().cloned().collect::<Vec<_>>()
@@ -220,10 +246,7 @@ pub(crate) fn validate(
         let repair = state.status == NodeStatus::Succeeded
             && node.status == NodeStatus::Running
             && cursor.as_deref() == Some(&node.id);
-        let awaiting = waiting
-            && state.status == NodeStatus::Running
-            && node.status == NodeStatus::AwaitingHuman;
-        if node.status != state.status && !repair && !awaiting {
+        if node.status != state.status && !repair {
             return Err(Error::Corrupt);
         }
         match (&node.input_snapshot, state.input_hash) {
@@ -241,13 +264,16 @@ pub(crate) fn validate(
         }
         match (&node.resume_token, state.session) {
             (Some(token), Some(event)) => {
-                let original = NewEvent {
+                let mut original = NewEvent {
                     event_id: event.event_id.clone(),
                     flow_instance_id: flow.id.clone(),
                     node_instance_id: Some(node.id.clone()),
                     kind: "SessionReady".into(),
                     payload: json!({"session_id":token,"generation":event.payload["generation"]}),
                 };
+                if flow.definition.execution_policy.is_some() {
+                    original.payload["owner_hash"] = event.payload["owner_hash"].clone();
+                }
                 if original.content_hash()? != event.content_hash {
                     return Err(Error::Corrupt);
                 }

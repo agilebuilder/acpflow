@@ -5,6 +5,11 @@ from pathlib import Path
 import subprocess
 import time
 
+# Only the isolated diagnostics worker sets this once for one bounded sample.
+# Absence checks for ERROR_INVALID_PARAMETER can share its PID inventory;
+# access-denied and other API failures still require fresh evidence or unknown.
+_identity_pid_snapshot = None
+
 
 def _windows():
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -25,14 +30,25 @@ def identity(pid):
             handle = kernel.OpenProcess(0x1000 | 0x100000, False, pid)
             if handle:
                 break
-            if ctypes.get_last_error() != 5:
-                return None
+            error = ctypes.get_last_error()
+            if error != 5:
+                # Only a corroborated invalid-PID result proves absence. Resource
+                # exhaustion and all other API failures leave identity unknown.
+                if error == 87:
+                    inventory = _identity_pid_snapshot if _identity_pid_snapshot is not None else _parents()
+                    if pid not in inventory:
+                        return None
+                    # It may have exited after this sample's inventory. Refresh
+                    # only this race, not every already-absent historical PID.
+                    if _identity_pid_snapshot is not None and pid not in _parents():
+                        return None
+                raise OSError(error, "process identity unavailable")
             # A snapshot candidate can exit before OpenProcess. Do not turn
             # denied access into an exit: confirm absence in a fresh snapshot.
             if pid not in _parents():
                 return None
             if attempt == 5:
-                raise PermissionError(f"cannot inspect process identity: PID {pid}")
+                raise PermissionError(5, "process identity unavailable")
             time.sleep(0.02)
         try:
             # Exit code 259 is also a legal application result. Only the
@@ -54,8 +70,14 @@ def identity(pid):
             return "proc:" + stat.read_bytes().rsplit(b")", 1)[1].split()[19].decode("ascii")
         except (FileNotFoundError, ProcessLookupError):
             return None
-    result = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, check=False)
-    return "ps:" + result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, check=False, timeout=1)
+    if result.returncode == 0 and result.stdout.strip():
+        return "ps:" + result.stdout.strip()
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    raise OSError("process identity unavailable")
 
 
 def _windows_cim_birth(pid):
@@ -69,7 +91,7 @@ def _windows_cim_birth(pid):
              "if($null -ne $p){$p.CreationDate.ToFileTimeUtc()}")
     try:
         result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", query],
-                                capture_output=True, text=True, timeout=10,
+                                capture_output=True, text=True, timeout=1,
                                 creationflags=subprocess.CREATE_NO_WINDOW, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -128,7 +150,7 @@ def _parents():
                 except (FileNotFoundError, ProcessLookupError, PermissionError):
                     continue
         return result
-    rows = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True)
+    rows = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True, timeout=1)
     return {int(pid): int(parent) for pid, parent in (line.split() for line in rows.splitlines() if line.strip())}
 
 

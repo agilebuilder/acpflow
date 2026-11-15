@@ -54,6 +54,7 @@ fn scan_snapshot(store: &Store) -> Result<Vec<(String, RecoveryAction)>> {
     Ok(actions)
 }
 pub(crate) fn validate_snapshot(store: &Store, flow: &FlowInstance) -> Result<()> {
+    crate::approval::verify(store, &flow.id)?;
     let loaded =
         LoadedDefinition::from_frozen(flow.definition.clone()).map_err(|_| Error::Corrupt)?;
     if loaded.def_version != flow.def_version {
@@ -73,6 +74,20 @@ pub(crate) fn validate_snapshot(store: &Store, flow: &FlowInstance) -> Result<()
         return Err(Error::Corrupt);
     }
     let nodes = store.nodes(&flow.id)?;
+    if flow.definition.execution_policy.is_some() {
+        for node in &nodes {
+            if let Some(session) = events.iter().rev().find(|e| {
+                e.kind == "SessionReady"
+                    && e.node_instance_id.as_deref() == Some(&node.id)
+                    && e.event_id
+                        .starts_with(&format!("{}:{}:SessionReady:", node.id, node.attempt))
+                    && e.payload["_engine_audit_only"] != true
+            }) && session.payload["owner_hash"] != store.session_owner(node)?
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+    }
     crate::projection::validate(&loaded, flow, &nodes, &events)?;
     let ids: std::collections::BTreeSet<_> = nodes.iter().map(|n| n.id.as_str()).collect();
     for event in &events {

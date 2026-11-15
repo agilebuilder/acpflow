@@ -31,7 +31,11 @@ impl Args {
         while let Some(value) = values.next() {
             if value.to_string_lossy().starts_with("--") {
                 let key = value.to_str().ok_or_else(usage)?.to_string();
-                let value = values.next().ok_or_else(usage)?;
+                let value = if matches!(key.as_str(), "--approve" | "--reject" | "--details") {
+                    OsString::from("true")
+                } else {
+                    values.next().ok_or_else(usage)?
+                };
                 if value.to_string_lossy().starts_with("--")
                     || args.options.insert(key, value).is_some()
                 {
@@ -129,7 +133,36 @@ async fn execute(args: &Args, create: bool) -> Result<bool> {
     if !create && args.options.contains_key("--output") && !args.options.contains_key("--id") {
         return Err(usage());
     }
-    let engine = Arc::new(Engine::new(store, observer(args.options.get("--events"))?));
+    let policy = if create {
+        let permission_policy = match args
+            .optional_text("--permission-policy")?
+            .unwrap_or("human")
+        {
+            "auto" => acpflow::permission::PermissionPolicy::Auto,
+            "human" => acpflow::permission::PermissionPolicy::Human,
+            "host" => acpflow::permission::PermissionPolicy::Host,
+            _ => return Err(usage()),
+        };
+        if args.options.contains_key("--simulate-host")
+            && permission_policy != acpflow::permission::PermissionPolicy::Host
+        {
+            return Err(usage());
+        }
+        let simulated_host = match args.optional_text("--simulate-host")?.unwrap_or("pending") {
+            "approve" => acpflow::permission::HostDecision::Approve,
+            "reject" => acpflow::permission::HostDecision::Reject,
+            "pending" => acpflow::permission::HostDecision::Pending,
+            _ => return Err(usage()),
+        };
+        acpflow::permission::ExecutionPolicy {
+            permission_policy,
+            simulated_host,
+        }
+    } else {
+        acpflow::permission::ExecutionPolicy::default()
+    };
+    let engine =
+        Arc::new(Engine::new(store, observer(args.options.get("--events"))?).with_policy(policy));
     if let Some((definition, input)) = loaded {
         engine.create(&ids[0], &definition, &input, args.path("--workspace")?)?;
     }
@@ -161,6 +194,112 @@ async fn run() -> Result<bool> {
     let command = values.next().ok_or_else(usage)?;
     let args = Args::parse(values)?;
     match command.to_str().ok_or_else(usage)? {
+        "approvals" => {
+            args.allow(&["--db", "--id", "--request", "--details"], 0)?;
+            let store = Store::open(args.path("--db")?)?;
+            if args.options.contains_key("--details") {
+                if args.options.contains_key("--id") {
+                    return Err(usage());
+                }
+                print(&store.approval_details(args.text("--request")?)?)?;
+            } else {
+                if args.options.contains_key("--request") {
+                    return Err(usage());
+                }
+                for request in store.pending_approvals(args.optional_text("--id")?)? {
+                    print(&request)?;
+                }
+            }
+            Ok(true)
+        }
+        "decide" => {
+            args.allow(
+                &[
+                    "--db",
+                    "--node",
+                    "--request",
+                    "--approve",
+                    "--reject",
+                    "--comment",
+                ],
+                0,
+            )?;
+            let approved = args.options.contains_key("--approve");
+            if approved == args.options.contains_key("--reject") {
+                return Err(usage());
+            }
+            let mut store = Store::open(args.path("--db")?)?;
+            let result = store.decide(
+                args.text("--node")?,
+                args.optional_text("--request")?,
+                approved,
+                args.optional_text("--comment")?.unwrap_or(""),
+            )?;
+            print(&json!({"accepted":true,"inserted":result.inserted,"resume_required":true}))?;
+            Ok(true)
+        }
+        "outbox" => {
+            args.allow(
+                &[
+                    "--db",
+                    "--consumer",
+                    "--limit",
+                    "--event",
+                    "--receipt",
+                    "--cycle",
+                ],
+                1,
+            )?;
+            let mut store = Store::open(args.path("--db")?)?;
+            let consumer = args.text("--consumer")?;
+            match args.positional[0].to_str().ok_or_else(usage)? {
+                "pull" => {
+                    args.allow(&["--db", "--consumer", "--limit"], 1)?;
+                    let limit = args
+                        .optional_text("--limit")?
+                        .map(|n| n.parse::<usize>().map_err(|_| usage()))
+                        .transpose()?
+                        .unwrap_or(1);
+                    for delivery in store.outbox_claim(consumer, limit)? {
+                        print(&delivery)?;
+                    }
+                }
+                "ack" | "nack" => {
+                    args.allow(&["--db", "--consumer", "--event", "--receipt"], 1)?;
+                    if args.positional[0] == "ack" {
+                        store.outbox_ack(
+                            consumer,
+                            args.text("--event")?,
+                            args.text("--receipt")?,
+                        )?;
+                    } else {
+                        store.outbox_nack(
+                            consumer,
+                            args.text("--event")?,
+                            args.text("--receipt")?,
+                        )?;
+                    }
+                    print(&json!({"accepted":true}))?;
+                }
+                "dead" => {
+                    args.allow(&["--db", "--consumer"], 1)?;
+                    for entry in store.outbox_dead(consumer)? {
+                        print(&entry)?;
+                    }
+                }
+                "retry" => {
+                    args.allow(&["--db", "--consumer", "--event", "--cycle"], 1)?;
+                    store.outbox_retry(
+                        consumer,
+                        args.text("--event")?,
+                        args.text("--cycle")?.parse().map_err(|_| usage())?,
+                    )?;
+                    print(&json!({"accepted":true}))?;
+                }
+                _ => return Err(usage()),
+            }
+            Ok(true)
+        }
         "validate" => {
             args.allow(&["--input"], 1)?;
             let loaded = LoadedDefinition::load(Path::new(&args.positional[0]))?;
@@ -179,6 +318,8 @@ async fn run() -> Result<bool> {
                     "--workspace",
                     "--events",
                     "--output",
+                    "--permission-policy",
+                    "--simulate-host",
                 ],
                 1,
             )?;

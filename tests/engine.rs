@@ -456,7 +456,7 @@ async fn v1_projection_migrates_and_progress_corruption_fails_closed() {
     drop(first);
     let sql = rusqlite::Connection::open(&db).unwrap();
     sql.execute_batch(
-        "ALTER TABLE node_instances DROP COLUMN progress_snapshot; PRAGMA user_version=1;",
+        "DROP TABLE human_requests; DROP TABLE outbox; DROP TABLE outbox_consumers; DROP TABLE engine_meta; ALTER TABLE node_instances DROP COLUMN progress_snapshot; PRAGMA user_version=1;",
     )
     .unwrap();
     drop(sql);
@@ -681,7 +681,7 @@ fn concurrent_first_cli_open_serializes_wal_bootstrap_and_migration() {
         assert_eq!(
             sql.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            2
+            3
         );
     }
 }

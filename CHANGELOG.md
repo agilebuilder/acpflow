@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — M2 1.1
+
+- Independent event-reference outbox with consumer leases, acknowledgements, bounded retry and explicit dead-letter recovery.
+- Durable approval nodes, CLI decisions, replay validation and cancellation races; human/auto/host permission policies with a mock and injectable asynchronous host interface.
+- Suspended-session capacity release, single-use protocol write grants, database-bound session ownership and per-turn attempt usage.
+- Schema v3 migration and bounded privacy-preserving process diagnostics before cleanup.
+- Independent phase evidence and candidate coverage are recorded in [verification scope](docs/verification.md). M2 as a whole remains incomplete; no release has been made.
+
 ## Unreleased — 0.1.0 M1 PoC
 
 - Strict agent/gate YAML, DAG and reference validation, interpolation and local draft-07 schema snapshots.

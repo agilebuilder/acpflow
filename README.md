@@ -2,7 +2,7 @@
 
 以一次 ACP 会话作为一个 Agent 节点的 Rust 流程引擎。结构在 graph，智慧在 node。Apache-2.0。
 
-当前是未发布的 M1 PoC：支持 agent/gate DAG、冻结输入、SQLite 审计链、断点恢复、token 事件和 CLI。仅提供本机执行，不含 UI、审批节点、code、并行/循环、MCP 发布或 fleet。未知及未实现 YAML 字段直接报错。
+当前为未发布的 M2 1.1 版本：在 M1 基线上加入 approval、权限策略与独立 outbox。阶段验证及候选覆盖边界见[验证范围](docs/verification.md)，M2 整体尚未完成。支持本机 DAG、冻结输入、SQLite 审计链、恢复和 CLI；不含 UI、code、并行/循环、MCP 发布或 fleet。未知及未实现 YAML 字段直接报错。新增命令与边界见 [M2 1.1 使用说明](docs/m2-1.1.md)。
 
 ## 构建与质量门
 
@@ -94,20 +94,25 @@ acpflow cancel --db <state.db> --id <instance-id>
 
 `--workspace` 是该实例专用目录；手工运行场景 A 时先复制 `examples/scenario-a/workspace/README.md`。恢复不重新读取源定义或 schema。`--output` 保存完整终态 Agent 信封，属于业务数据，不是脱敏日志；stdout 和 `--events` 输出脱敏事件。成功退出码 0，流程 failed/cancelled 为 2，参数/配置/存储错误为 1。Ctrl-C 或独立 `cancel` 命令先持久化取消，再传播到会话。
 
-SQLite 是事实源。stdout/`--events` 不是独立 outbox；消费者应按 event_id 去重，用 `events --after` 补读已提交事件。库使用者结束运行后应调用 `Engine::shutdown().await` 等待资源回收。
+SQLite 是事实源。stdout/`--events` 是便捷观察出口，不代表投递确认；独立 outbox 提供按消费者的租约/确认/死信追踪，消费者仍按 event_id 去重。`events --after` 可查阅事件。库使用者结束运行后应调用 `Engine::shutdown().await` 等待资源回收。
+
+多进程语义限同机本地 SQLite：同一数据库中的同一流程实例由文件锁保护，跨进程重复驱动返回 Busy；不同流程实例可由不同进程并发驱动，但 `BEGIN IMMEDIATE` 写事务串行化。SQLite 锁争用等待配置为 5 秒，首次启用 WAL 的 Busy/Locked 另做总计约 5 秒的有界重试；这不是单次流程的总超时，也不保证高争用时全部操作成功。M1 不支持多设备通过网络文件系统共享该数据库；大规模并发和分布式存储需另行设计。
+
+ACP 会话协调锁是进程内锁；同流程的跨进程驱动由上述文件锁保护，但它不提供跨实例、跨数据库共享同一 Agent 会话的全局互斥。M1 不支持这种共享用法，也不保证 adapter 会拒绝重复 resume。
 
 ## 定义与输出规则
 
-- 只接受 agent/gate，无隐式环；保留 start/end。条件仅在 `edges[].when`，相对 gate.input.source 解析，按顺序首个命中；唯一无条件出边必须是 default_edge。
+- 接受 agent/gate/approval，无隐式环；保留 start/end。条件仅在 `edges[].when`，相对 gate.input.source 解析，按顺序首个命中；唯一无条件出边必须是 default_edge。
 - `fallback_edge` 属于 gate，与 default_edge 并列，只引用其出边。JSON 抽取失败产生 structured=null，Agent 仍成功；缺 fallback 则流程失败，绝不为抽取失败重跑 Agent。
 - 插值支持 `{{flow.input.*}}` 与 `{{nodes.<id>.output.*}}`。缺失输入报错，对象转 JSON，不二次展开注入值中的模板。
 - json_final 取累积 agent_message_chunk 文本的最后一个 JSON 代码块，按本地 draft-07 schema 校验。合法 JSON null 与抽取失败可区分。thought/tool 文本不混入最终文本。
 - DSL 支持比较、and/or/not、in 字面量列表、exists、括号；缺失/null 比较为未知，not 不把未知变成通过。无函数调用、赋值或外部 IO。
 - 实例冻结定义、runtime、schema 和输入。瞬态错误才 attempt+1，input_snapshot 不变；终态不可变，迟到事件只追加审计。当前未完成请求在恢复时可能重发，Agent 侧是 at-least-once；副作用幂等由节点任务约定承担，`dev.done` 只是演示约定。
+- M1 的 `limits` 只支持 timeout 和 retry；采集 token usage 不等于预算控制。token/成本预算告警与熔断未实现，显式配置 `limits.budget` 会在校验期报错；预算能力留待后续产品化设计。
 
 ## 事件与计量
 
-三表为 flow_instances、node_instances、event_log。事务内先追加事件再更新状态，commit 后驱动；event_id 去重，SHA-256 prev_hash 链及实例锚点在打开/恢复时验证。可自动迁移 v1 到 v2 进度列，表数仍为三张。整库丢失或攻击者重写整条链和全部锚点不在恢复承诺内。
+M1 三表 flow_instances、node_instances、event_log 保留，M2 增加数据库身份、审批请求与两张投递追踪表，自动迁移至 schema v3，旧事件与快照摘要不改写。事务内先追加事件再更新状态及投递引用，commit 后驱动；event_id 去重，SHA-256 prev_hash 链及实例锚点在打开/恢复时验证。整库丢失或攻击者重写整条链和全部锚点不在恢复承诺内。
 
 `usage_update` 使用标准 prompt response 的 input/output/cache-read/cache-write，标准值优先，不叠加 `_meta` 重复计数。缺失保持 null，特别是强杀前未返回的 turn；不得将未知当成 0。下面的 SQL 查询已报告的节点/attempt 消耗，未知报告数单列：
 

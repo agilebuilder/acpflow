@@ -32,6 +32,59 @@ fn sink() -> (EventSink, Events) {
     )
 }
 #[tokio::test]
+async fn completed_rpc_is_not_polled_again_when_human_suspension_wins_after_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(1);
+    let (log, events) = sink();
+    let session = pool
+        .get_or_spawn(
+            ("runtime", "race"),
+            &runtime("5m"),
+            dir.path(),
+            &[],
+            &Permission::Inherit,
+            log.clone(),
+        )
+        .await
+        .unwrap();
+    session
+        .open(None, log.clone(), Arc::new(|_| Ok(())))
+        .await
+        .unwrap();
+    session.suspend_completed_response_once();
+    let result = session
+        .prompt(
+            "hello",
+            log.clone(),
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::AwaitingHuman)));
+    assert!(session.healthy());
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, payload)| kind == "usage_update"
+                && payload["source"] == "interrupted_prompt"
+                && payload["usage"]["input_tokens"] == 3
+                && payload["usage"]["output_tokens"] == 5)
+    );
+    let next = session
+        .prompt(
+            "again",
+            log,
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.usage.input_tokens, Some(3));
+    pool.shutdown().await;
+}
+#[tokio::test]
 async fn pool_reuses_serializes_collects_usage_reaps_and_heals_dirty_pipe() {
     let dir = tempfile::tempdir().unwrap();
     let pool = Pool::new(2);

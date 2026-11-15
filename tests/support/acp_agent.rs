@@ -49,6 +49,18 @@ async fn main() -> Result<(), Error> {
             cx.spawn(async move {
             let cx=work_cx;
             let input=r.prompt.iter().filter_map(|c|match c{ContentBlock::Text(t)=>Some(t.text.as_str()),_=>None}).collect::<String>();
+            if input.contains("TEST_PERMISSION") {
+                let path=std::env::current_dir().map_err(|_|Error::internal_error())?.join(if input.contains("TEST_PERMISSION_ESCAPE"){ "../outside.txt" }else{"approved.txt"});
+                let tool:ToolCallUpdate=serde_json::from_value(serde_json::json!({"toolCallId":format!("call-{}-{:?}",std::process::id(),std::time::SystemTime::now()),"kind":"edit","title":"edit test file","locations":[{"path":path}],"rawInput":{"path":path,"content":"approved content"}})).map_err(|_|Error::internal_error())?;
+                let permission=cx.send_request(RequestPermissionRequest::new(r.session_id.clone(),tool,vec![PermissionOption::new("once","Allow once",PermissionOptionKind::AllowOnce)])).block_task().await?;
+                if !matches!(permission.outcome,RequestPermissionOutcome::Selected(_)) {
+                    return responder.respond(PromptResponse::new(StopReason::Cancelled));
+                }
+                let first=cx.send_request(WriteTextFileRequest::new(r.session_id.clone(),path.clone(),"approved content")).block_task().await.is_ok();
+                let second=cx.send_request(WriteTextFileRequest::new(r.session_id.clone(),path,"second write")).block_task().await.is_ok();
+                cx.send_notification(SessionNotification::new(r.session_id,SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(format!("first={first},second={second}")))))))?;
+                return responder.respond(PromptResponse::new(StopReason::EndTurn));
+            }
             if let Some(path)=input.strip_prefix("read:") {
                 let result=cx.send_request(ReadTextFileRequest::new(r.session_id.clone(),path)).block_task().await;
                 let text=match result {Ok(r)=>r.content,Err(_)=>"DENIED".into()};

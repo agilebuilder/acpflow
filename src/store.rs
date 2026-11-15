@@ -57,12 +57,12 @@ pub struct DriverLock {
 type ProjectionHook = Box<dyn FnOnce(&Transaction<'_>) + Send>;
 
 pub struct Store {
-    connection: Connection,
+    pub(crate) connection: Connection,
     path: PathBuf,
     #[cfg(feature = "test-hooks")]
     before_projection: Option<ProjectionHook>,
 }
-fn sql<T>(value: rusqlite::Result<T>) -> Result<T> {
+pub(crate) fn sql<T>(value: rusqlite::Result<T>) -> Result<T> {
     value.map_err(|_| Error::Storage)
 }
 // Switching a fresh file into WAL can fail immediately when two connections
@@ -119,7 +119,7 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
         payload: serde_json::from_str(&payload).map_err(|_| rusqlite::Error::InvalidQuery)?,
     })
 }
-fn find_event(connection: &Connection, id: &str) -> Result<Option<Event>> {
+pub(crate) fn find_event(connection: &Connection, id: &str) -> Result<Option<Event>> {
     sql(connection
         .query_row(
             &format!("SELECT {EVENT_COLUMNS} FROM event_log WHERE event_id=?1"),
@@ -150,7 +150,7 @@ fn flow_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FlowInstance> {
         contract_version: row.get(9)?,
     })
 }
-fn get_flow(connection: &Connection, id: &str) -> Result<FlowInstance> {
+pub(crate) fn get_flow(connection: &Connection, id: &str) -> Result<FlowInstance> {
     sql(connection.query_row("SELECT id,def_id,def_version,definition_snapshot,input,workspace,status,current_node_ids,started_at,contract_version FROM flow_instances WHERE id=?1",[id],flow_row))
 }
 fn get_drivable_flow(connection: &Connection, id: &str) -> Result<FlowInstance> {
@@ -188,7 +188,7 @@ fn node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NodeInstance> {
             .transpose()?,
     })
 }
-fn get_node(connection: &Connection, id: &str) -> Result<NodeInstance> {
+pub(crate) fn get_node(connection: &Connection, id: &str) -> Result<NodeInstance> {
     sql(connection.query_row("SELECT id,flow_instance_id,node_id,attempt,status,input_snapshot,output_envelope,resume_token,error_class,started_at,finished_at,progress_snapshot FROM node_instances WHERE id=?1",[id],node_row))
 }
 
@@ -201,7 +201,7 @@ impl Store {
         sql(connection.execute_batch("PRAGMA synchronous=FULL;"))?;
         sql(connection.execute_batch("BEGIN IMMEDIATE"))?;
         let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-        if version > 2 {
+        if version > 3 {
             return Err(Error::Corrupt);
         }
         if version == 0 {
@@ -209,6 +209,9 @@ impl Store {
         }
         if version < 2 {
             sql(connection.execute_batch(include_str!("../migrations/002_progress.sql")))?;
+        }
+        if version < 3 {
+            sql(connection.execute_batch(include_str!("../migrations/003_m2_core.sql")))?;
         }
         sql(connection.execute_batch("COMMIT"))?;
         let result = Self {
@@ -337,6 +340,7 @@ impl Store {
         {
             return Err(Error::Corrupt);
         }
+        crate::outbox::verify(&self.connection)?;
         let mut foreign_keys = sql(self.connection.prepare("PRAGMA foreign_key_check"))?;
         if sql(foreign_keys.query([]))?
             .next()
@@ -350,7 +354,7 @@ impl Store {
 
     /// Append + projection commit is the only write boundary. External actions
     /// may run only after a successful return with drive=true.
-    fn apply(
+    pub(crate) fn apply(
         &mut self,
         new: NewEvent,
         create_secrets: Option<Vec<String>>,
@@ -436,8 +440,13 @@ impl Store {
             "NodeFailed" => &["error_class"],
             "RetryScheduled" => &["next_attempt"],
             "EdgeSelected" => &["to"],
-            "SessionReady" => &["generation"],
-            "node_progress" | "session_update" => &["progress_hash"],
+            "SessionReady" => &["generation", "owner_hash"],
+            "node_progress" | "session_update" => &["progress_hash", "attempt", "turn_id"],
+            "usage_update" => &["attempt", "turn_id", "source"],
+            "prompt_dispatch" => &["attempt", "turn_id"],
+            "HumanRequested" => &["request_id", "request_hash", "request_kind", "generation"],
+            "HumanInput" => &["request_id", "approved", "decision_hash", "has_comment"],
+            "HumanResumed" | "PermissionConsumed" => &["request_id"],
             _ => &[],
         };
         for key in control_keys {
@@ -467,6 +476,7 @@ impl Store {
             hook(&tx);
         }
         let drive = project(&tx, &event)?;
+        crate::outbox::enqueue(&tx, &event)?;
         sql(tx.execute("UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1",params![event.flow_instance_id,event.seq,event.hash,event.ts]))?;
         sql(tx.commit())?;
         Ok(ApplyOutcome {
@@ -482,6 +492,16 @@ impl Store {
         input: &Value,
         workspace: &Path,
     ) -> Result<ApplyOutcome> {
+        self.create_flow_with_policy(id, definition, input, workspace, None)
+    }
+    pub fn create_flow_with_policy(
+        &mut self,
+        id: &str,
+        definition: &LoadedDefinition,
+        input: &Value,
+        workspace: &Path,
+        policy: Option<crate::permission::ExecutionPolicy>,
+    ) -> Result<ApplyOutcome> {
         if !id_valid(id) {
             return Err(Error::Transition);
         }
@@ -495,7 +515,9 @@ impl Store {
             .ok_or(Error::Transition)?
             .to
             .clone();
-        let frozen = event::encode(&definition.freeze())?;
+        let mut snapshot = definition.freeze();
+        snapshot.execution_policy = policy;
+        let frozen = event::encode(&snapshot)?;
         let input_json = event::encode(input)?;
         let workspace = workspace.to_str().ok_or(Error::Storage)?.to_owned();
         let instance = node_instance_id(id, &entry);
@@ -533,11 +555,16 @@ impl Store {
         generation: u64,
     ) -> Result<ApplyOutcome> {
         let node = self.node(id)?;
-        let mut new = node_event(
-            &node,
-            "SessionReady",
-            json!({"session_id":session,"generation":generation}),
-        );
+        let mut payload = json!({"session_id":session,"generation":generation});
+        if self
+            .flow(&node.flow_instance_id)?
+            .definition
+            .execution_policy
+            .is_some()
+        {
+            payload["owner_hash"] = json!(self.session_owner(&node)?);
+        }
+        let mut new = node_event(&node, "SessionReady", payload);
         new.event_id.push_str(&format!(":{generation}"));
         self.apply(new, None, |tx, event| {
             let node = get_node(tx, id)?;
@@ -557,8 +584,56 @@ impl Store {
             Ok(false)
         })
     }
+    pub(crate) fn session_owner(&self, node: &NodeInstance) -> Result<String> {
+        let database_id: String = sql(self.connection.query_row(
+            "SELECT database_id FROM engine_meta WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        ))?;
+        let flow = self.flow(&node.flow_instance_id)?;
+        Ok(event::digest(
+            event::canonical_encode(&(
+                "session-owner:v1",
+                database_id,
+                &flow.id,
+                &node.id,
+                node.attempt,
+                &flow.definition.runtimes,
+                &flow.workspace,
+            ))?
+            .as_bytes(),
+        ))
+    }
     pub fn complete_node(&mut self, id: &str, output: &Envelope) -> Result<ApplyOutcome> {
         let node = self.node(id)?;
+        let approval = self
+            .flow(&node.flow_instance_id)?
+            .definition
+            .definition
+            .nodes
+            .iter()
+            .any(|n| matches!(n,crate::definition::Node::Approval(a) if a.id==node.node_id));
+        if approval {
+            let request = self.node_request(id)?.ok_or(Error::Transition)?;
+            let approved = request.approved.ok_or(Error::Transition)?;
+            let expected = serde_json::json!({"decision":if approved{"approved"}else{"rejected"},"approved":approved,"request_id":request.request_id});
+            let zero = crate::envelope::Usage {
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                cache_read_tokens: Some(0),
+                cache_write_tokens: Some(0),
+            };
+            if request.status != "decided"
+                || output.structured != expected
+                || !output.text.is_empty()
+                || output.structured_provenance.as_deref() != Some("human_input")
+                || output.stop_reason != crate::envelope::StopReason::EndTurn
+                || !output.artifacts.is_empty()
+                || output.usage != zero
+            {
+                return Err(Error::Transition);
+            }
+        }
         if output.node_id != node.node_id
             || output.attempt != node.attempt
             || output.reattempted != (node.attempt > 1)
@@ -688,6 +763,7 @@ impl Store {
             let flow=get_flow(tx,id)?;if flow.status.terminal(){return Ok(false);}
             if !flow.status.allows(status){return Err(Error::Transition);}
             sql(tx.execute("UPDATE node_instances SET status=?2 WHERE flow_instance_id=?1 AND status IN (?3,?4,?5)",params![id,NodeStatus::Cancelled.as_str(),NodeStatus::Pending.as_str(),NodeStatus::Running.as_str(),NodeStatus::AwaitingHuman.as_str()]))?;
+            sql(tx.execute("UPDATE human_requests SET status='cancelled' WHERE node_instance_id IN (SELECT id FROM node_instances WHERE flow_instance_id=?1) AND status IN ('pending','decided')",[id]))?;
             sql(tx.execute("UPDATE flow_instances SET status=?2,current_node_ids='[]' WHERE id=?1",params![id,status.as_str()]))?;Ok(false)
         })
     }
@@ -703,6 +779,7 @@ impl Store {
             "recovery",
             "cancel_sent",
             "recovery_summary",
+            "host_permission_error",
         ]
         .contains(&event.kind.as_str())
         {

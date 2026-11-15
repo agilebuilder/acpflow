@@ -16,6 +16,7 @@ struct Entry {
 struct Inner {
     entries: Mutex<BTreeMap<(String, String), Entry>>,
     capacity: usize,
+    slots: Arc<tokio::sync::Semaphore>,
 }
 #[derive(Clone)]
 pub struct Pool {
@@ -31,6 +32,7 @@ impl Pool {
         let inner = Arc::new(Inner {
             entries: Mutex::new(BTreeMap::new()),
             capacity,
+            slots: Arc::new(tokio::sync::Semaphore::new(capacity)),
         });
         let weak = Arc::downgrade(&inner);
         tokio::spawn(async move {
@@ -69,11 +71,13 @@ impl Pool {
             }
         }
         if entries.len() >= self.inner.capacity {
-            let idle = entries
-                .iter()
-                .filter(|(_, e)| Arc::strong_count(&e.session) == 1)
-                .map(|(k, _)| k.clone())
-                .next();
+            let idle = entries.iter().find_map(|(k, e)| {
+                if Arc::strong_count(&e.session) == 1 || e.session.claim_suspended_eviction() {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            });
             if let Some(key) = idle {
                 if let Some(old) = entries.remove(&key) {
                     old.session.close().await;
@@ -85,7 +89,24 @@ impl Pool {
         if self.inner.capacity == 0 {
             return Err(Error::Busy);
         }
-        let session = Arc::new(client::spawn(runtime, workspace, deny, permission, sink).await?);
+        let slot = self
+            .inner
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Busy)?;
+        let session = Arc::new(
+            client::spawn(
+                runtime,
+                workspace,
+                deny,
+                permission,
+                sink,
+                self.inner.slots.clone(),
+            )
+            .await?,
+        );
+        drop(slot);
         entries.insert(
             key,
             Entry {
@@ -117,7 +138,8 @@ async fn reap(inner: &Inner, all: bool) {
         .iter()
         .filter(|(_, e)| {
             all || (!e.session.healthy())
-                || (Arc::strong_count(&e.session) == 1 && e.session.idle_expired())
+                || (e.session.idle_expired()
+                    && (Arc::strong_count(&e.session) == 1 || e.session.claim_suspended_eviction()))
         })
         .map(|(k, _)| k.clone())
         .collect();

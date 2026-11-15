@@ -50,12 +50,14 @@ fn ttl() -> String {
 pub enum Node {
     Agent(AgentNode),
     Gate(GateNode),
+    Approval(ApprovalNode),
 }
 impl Node {
     pub fn id(&self) -> &str {
         match self {
             Self::Agent(n) => &n.id,
             Self::Gate(n) => &n.id,
+            Self::Approval(n) => &n.id,
         }
     }
 }
@@ -85,6 +87,16 @@ pub struct GateNode {
     pub default_edge: String,
     #[serde(default)]
     pub fallback_edge: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalNode {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub input: AgentInput,
+    pub approve_edge: String,
+    pub reject_edge: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,6 +141,7 @@ pub enum Permission {
     #[default]
     Inherit,
     AutoApprove,
+    RequireApproval,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -308,6 +321,15 @@ impl Definition {
                         return Err(invalid("fallback_edge must belong to its gate"));
                     }
                 }
+                Node::Approval(a)
+                    if a.approve_edge == a.reject_edge
+                        || edges.len() != 2
+                        || edges.iter().any(|e| e.when.is_some())
+                        || !edges.iter().any(|e| e.id == a.approve_edge)
+                        || !edges.iter().any(|e| e.id == a.reject_edge) =>
+                {
+                    return Err(invalid("approval needs distinct approve/reject edges"));
+                }
                 _ => {}
             }
         }
@@ -375,11 +397,14 @@ impl Definition {
         let mut queue = VecDeque::from(["start"]);
         while let Some(id) = queue.pop_front() {
             for edge in &outgoing[id] {
-                if matches!(nodes.get(edge.to.as_str()), Some(Node::Agent(_))) {
+                if matches!(
+                    nodes.get(edge.to.as_str()),
+                    Some(Node::Agent(_) | Node::Approval(_))
+                ) {
                     continue;
                 }
                 if edge.to == "end" {
-                    return Err(invalid("every execution path needs an agent"));
+                    return Err(invalid("every execution path needs an agent or approval"));
                 }
                 if without_agent.insert(edge.to.as_str()) {
                     queue.push_back(edge.to.as_str());
@@ -394,11 +419,19 @@ impl Definition {
                     .map(template::output_ref)
                     .collect::<Result<Vec<_>>>()?,
                 Node::Gate(g) => vec![template::output_ref(&g.input.source)?],
+                Node::Approval(a) => template::references(&a.input.template)?
+                    .into_iter()
+                    .filter(|p| p.starts_with("nodes."))
+                    .map(template::output_ref)
+                    .collect::<Result<Vec<_>>>()?,
             };
             for reference in refs {
                 if reference.node_id == node.id()
                     || !dominators[node.id()].contains(reference.node_id.as_str())
-                    || !matches!(nodes.get(reference.node_id.as_str()), Some(Node::Agent(_)))
+                    || !matches!(
+                        nodes.get(reference.node_id.as_str()),
+                        Some(Node::Agent(_) | Node::Approval(_))
+                    )
                 {
                     return Err(invalid(
                         "output reference must name an agent completed on every incoming path",
@@ -448,6 +481,8 @@ pub struct FrozenDefinition {
     pub schemas: BTreeMap<String, crate::schema::SchemaSnapshot>,
     pub input_schema: Option<crate::schema::SchemaSnapshot>,
     pub def_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_policy: Option<crate::permission::ExecutionPolicy>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -466,6 +501,7 @@ impl LoadedDefinition {
                 .collect(),
             input_schema: self.input_schema.as_ref().map(|s| s.snapshot.clone()),
             def_version: self.def_version.clone(),
+            execution_policy: None,
         }
     }
     pub fn from_frozen(frozen: FrozenDefinition) -> Result<Self> {

@@ -49,6 +49,7 @@ pub(crate) async fn spawn(
     deny: &[String],
     permission: &Permission,
     sink: EventSink,
+    slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<Session> {
     let ttl = humantime::parse_duration(&runtime.idle_ttl).map_err(|_| Error::Configuration)?;
     if ttl.is_zero() {
@@ -61,6 +62,7 @@ pub(crate) async fn spawn(
     rules.extend_from_slice(deny);
     let policy = Arc::new(Workspace::new(workspace, &rules)?);
     let writable = matches!(permission, Permission::AutoApprove);
+    let write_capable = writable || matches!(permission, Permission::RequireApproval);
     let mut command = Command::new(&runtime.command);
     command
         .args(&runtime.args)
@@ -90,11 +92,16 @@ pub(crate) async fn spawn(
         accumulate: false,
         session_id: None,
         failure: None,
+        permission_handler: None,
+        suspend: CancellationToken::new(),
+        write_grants: std::collections::BTreeMap::new(),
     }));
     let updates = capture.clone();
     let permissions = policy.clone();
     let reads = policy.clone();
     let writes = policy.clone();
+    let permission_capture = capture.clone();
+    let write_capture = capture.clone();
     let stop = CancellationToken::new();
     let mut initialization = SpawnCancellation {
         stop: stop.clone(),
@@ -164,7 +171,43 @@ pub(crate) async fn spawn(
                             })
                     });
                     let readonly = v["kind"] == "read" || v["kind"] == "search";
-                    let choice = if paths_ok && (writable || readonly) {
+                    let allow_once=r.options.iter().find(|o|o.kind==PermissionOptionKind::AllowOnce);
+                    let handler={
+                        let capture=permission_capture.lock().unwrap();
+                        if capture.session_id.as_deref()!=Some(r.session_id.to_string().as_str()) || !capture.accumulate {None}
+                        else {capture.permission_handler.clone()}
+                    };
+                    let mut allow=paths_ok && (writable || readonly);
+                    if paths_ok && !readonly && allow_once.is_some() && let Some(handler)=handler {
+                        let mut paths=locations.unwrap().iter().map(|l|permissions.check(Path::new(l["path"].as_str().unwrap())).and_then(|p|p.strip_prefix(permissions.root()).map(|p|p.to_string_lossy().replace('\\',"/")).map_err(|_|Error::Workspace))).collect::<Result<Vec<_>>>().map_err(|_|protocol_error())?;
+                        paths.sort();paths.dedup();
+                        let mut kinds=r.options.iter().map(|o|serde_json::to_value(o.kind)).collect::<std::result::Result<Vec<_>,_>>().map_err(|_|protocol_error())?;
+                        kinds.sort_by_key(Value::to_string);kinds.dedup();
+                        let details=json!({"fingerprint_version":1,"kind":v["kind"],"paths":paths,"raw_input":v["rawInput"],"option_kinds":kinds});
+                        match handler(&details) {
+                            Ok(crate::permission::PermissionAction::Allow)=>{
+                                allow=true;
+                                let mut capture=permission_capture.lock().unwrap();
+                                for path in locations.unwrap() {
+                                    let checked=permissions.check(Path::new(path["path"].as_str().unwrap())).map_err(|_|protocol_error())?;
+                                    let content_hash=if v["rawInput"]["path"].as_str().is_some_and(|p|permissions.check(Path::new(p)).ok().as_ref()==Some(&checked)) {
+                                        v["rawInput"]["content"].as_str().map(|s|crate::event::digest(s.as_bytes()))
+                                    }else{None};
+                                    capture.write_grants.insert(checked,content_hash);
+                                }
+                            }
+                            Ok(crate::permission::PermissionAction::Deny)=>allow=false,
+                            Ok(crate::permission::PermissionAction::Suspend)=>{
+                                allow=false;
+                                permission_capture.lock().unwrap().suspend.cancel();
+                            }
+                            Err(error)=>{
+                                allow=false;
+                                permission_capture.lock().unwrap().failure=Some(error);
+                            }
+                        }
+                    }
+                    let choice = if allow && paths_ok {
                         r.options
                             .iter()
                             .find(|o| o.kind == PermissionOptionKind::AllowOnce)
@@ -202,10 +245,14 @@ pub(crate) async fn spawn(
             )
             .on_receive_request(
                 async move |r: WriteTextFileRequest, responder, _cx| {
-                    if !writable {
-                        return Err(protocol_error());
-                    }
                     let path = writes.check(&r.path).map_err(|_| protocol_error())?;
+                    let mut capture=write_capture.lock().unwrap();
+                    let dynamic=capture.permission_handler.is_some();
+                    if dynamic && !writable {
+                        if capture.session_id.as_deref()!=Some(r.session_id.to_string().as_str()) || !capture.accumulate {return Err(protocol_error());}
+                        let grant=capture.write_grants.remove(&path).ok_or_else(protocol_error)?;
+                        if grant.is_some_and(|hash|hash!=crate::event::digest(r.content.as_bytes())){return Err(protocol_error());}
+                    } else if !writable {return Err(protocol_error());}
                     std::fs::write(path, r.content).map_err(|_| protocol_error())?;
                     responder.respond(WriteTextFileResponse::new())
                 },
@@ -217,7 +264,7 @@ pub(crate) async fn spawn(
                     let init = InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
                         ClientCapabilities::new().fs(FileSystemCapabilities::new()
                             .read_text_file(true)
-                            .write_text_file(writable)),
+                            .write_text_file(write_capable)),
                     );
                     cx.send_request(init).block_task().await?;
                     let _ = ready_tx.send(cx.clone());
@@ -271,6 +318,10 @@ pub(crate) async fn spawn(
         }
     };
     let session = Session {
+        #[cfg(feature = "test-hooks")]
+        suspend_completed_response: AtomicBool::new(false),
+        suspension_state: std::sync::atomic::AtomicU8::new(0),
+        slots,
         cx,
         serial: AsyncMutex::new(()),
         id: Mutex::new(None),

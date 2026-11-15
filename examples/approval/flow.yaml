@@ -1,0 +1,28 @@
+acpflow_version: "1"
+flow:
+  id: approval-example
+  contract_version: "1"
+  input_schema:
+    type: object
+    properties: { text: { type: string, minLength: 1 } }
+    required: [text]
+    additionalProperties: false
+runtimes_file: ./runtimes.yaml
+nodes:
+  - id: review
+    type: approval
+    input: { template: "Review this request: {{flow.input.text}}" }
+    approve_edge: approved
+    reject_edge: rejected
+  - id: answer
+    type: agent
+    runtime: assistant
+    input:
+      template: "Reply in one short sentence to this approved request. Do not use tools or change files: {{flow.input.text}}"
+    output_contract: { structured: none }
+    limits: { timeout: 2m, retry: { max_attempts: 1 } }
+edges:
+  - { id: begin, from: start, to: review }
+  - { id: approved, from: review, to: answer }
+  - { id: rejected, from: review, to: end }
+  - { id: done, from: answer, to: end }

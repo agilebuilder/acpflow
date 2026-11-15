@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -56,9 +56,17 @@ pub(crate) struct Capture {
     pub accumulate: bool,
     pub session_id: Option<String>,
     pub failure: Option<Error>,
+    pub permission_handler: Option<crate::permission::PermissionHandler>,
+    pub suspend: CancellationToken,
+    pub write_grants: std::collections::BTreeMap<std::path::PathBuf, Option<String>>,
 }
 
 pub struct Session {
+    #[cfg(feature = "test-hooks")]
+    pub(crate) suspend_completed_response: AtomicBool,
+    // 0: usable, 1: suspended-idle, 2: atomically claimed by cache eviction.
+    pub(crate) suspension_state: AtomicU8,
+    pub(crate) slots: Arc<tokio::sync::Semaphore>,
     pub(crate) cx: ConnectionTo<Agent>,
     pub(crate) serial: AsyncMutex<()>,
     pub(crate) id: Mutex<Option<String>>,
@@ -75,6 +83,29 @@ pub struct Session {
 }
 
 impl Session {
+    /// Inject the response/suspension race after the SDK request has completed.
+    #[cfg(feature = "test-hooks")]
+    pub fn suspend_completed_response_once(&self) {
+        self.suspend_completed_response
+            .store(true, Ordering::Release);
+    }
+    fn wake(&self) -> Result<()> {
+        match self
+            .suspension_state
+            .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Err(2) => Err(Error::Agent),
+            _ => Ok(()),
+        }
+    }
+    pub(crate) fn claim_suspended_eviction(&self) -> bool {
+        self.suspension_state
+            .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+    pub fn set_permission_handler(&self, handler: crate::permission::PermissionHandler) {
+        self.capture.lock().unwrap().permission_handler = Some(handler);
+    }
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -91,6 +122,11 @@ impl Session {
         sink: EventSink,
         ready: SessionReady,
     ) -> Result<String> {
+        self.wake()?;
+        let _slot = tokio::time::timeout(Duration::from_secs(30), self.slots.acquire())
+            .await
+            .map_err(|_| Error::AgentTimeout)?
+            .map_err(|_| Error::Agent)?;
         let _guard = self.serial.lock().await;
         if !self.healthy() {
             return Err(Error::Agent);
@@ -192,7 +228,13 @@ impl Session {
         cancel: CancellationToken,
         timeout: Duration,
     ) -> Result<Turn> {
+        self.wake()?;
         let deadline = tokio::time::Instant::now() + timeout;
+        let slot = tokio::select! {
+            slot=self.slots.acquire()=>slot.map_err(|_|Error::Agent)?,
+            _=cancel.cancelled()=>return Err(Error::AgentCancelled),
+            _=tokio::time::sleep_until(deadline)=>return Err(Error::AgentTimeout),
+        };
         let _guard = tokio::select! {
             guard=self.serial.lock()=>guard,
             _=cancel.cancelled()=>return Err(Error::AgentCancelled),
@@ -226,7 +268,13 @@ impl Session {
             capture.text.clear();
             capture.sink = sink.clone();
             capture.accumulate = true;
+            capture.suspend = CancellationToken::new();
+            capture.write_grants.clear();
         }
+        let suspension = self.capture.lock().unwrap().suspend.clone();
+        let _permissions = ClearWriteGrants {
+            capture: self.capture.clone(),
+        };
         sink("prompt_dispatch", json!({"pid":self.pid}))?;
         let request = self
             .cx
@@ -236,25 +284,54 @@ impl Session {
             ))
             .block_task();
         tokio::pin!(request);
-        let outcome = tokio::select! {
-            response=&mut request=>response.map_err(|_|Error::Agent),
-            _=cancel.cancelled()=>Err(Error::AgentCancelled),
-            _=tokio::time::sleep_until(deadline)=>Err(Error::AgentTimeout),
+        let (outcome, request_finished) = tokio::select! {
+            biased;
+            _=suspension.cancelled()=>(Err(Error::AwaitingHuman),false),
+            response=&mut request=>(response.map_err(|_|Error::Agent),true),
+            _=cancel.cancelled()=>(Err(Error::AgentCancelled),false),
+            _=tokio::time::sleep_until(deadline)=>(Err(Error::AgentTimeout),false),
         };
+        #[cfg(feature = "test-hooks")]
+        if request_finished
+            && self
+                .suspend_completed_response
+                .swap(false, Ordering::AcqRel)
+        {
+            suspension.cancel();
+        }
         let mut cancelled_usage = None;
-        if matches!(outcome, Err(Error::AgentCancelled | Error::AgentTimeout)) {
+        let outcome = if suspension.is_cancelled() {
+            if let Ok(response) = outcome {
+                cancelled_usage = serde_json::to_value(response).ok();
+            }
+            Err(Error::AwaitingHuman)
+        } else {
+            outcome
+        };
+        // Capacity is released before waiting for protocol cancellation acknowledgement.
+        drop(slot);
+        if matches!(
+            outcome,
+            Err(Error::AgentCancelled | Error::AgentTimeout | Error::AwaitingHuman)
+        ) {
             let sent = self.cx.send_notification(CancelNotification::new(id));
             if sent.is_ok() {
                 sink("cancel_sent", json!({"pid":self.pid}))?;
             }
             // Keep polling the request so the Agent can acknowledge cancellation.
-            if let Ok(Ok(response)) =
-                tokio::time::timeout(Duration::from_secs(3), &mut request).await
+            if !request_finished
+                && let Ok(Ok(response)) =
+                    tokio::time::timeout(Duration::from_secs(3), &mut request).await
             {
                 cancelled_usage = serde_json::to_value(response).ok();
             }
-            self.dead.store(true, Ordering::Release);
-            self.stop.cancel();
+            if matches!(outcome, Err(Error::AwaitingHuman)) && cancelled_usage.is_some() {
+                unfinished.armed = false;
+                self.suspension_state.store(1, Ordering::Release);
+            } else {
+                self.dead.store(true, Ordering::Release);
+                self.stop.cancel();
+            }
         }
         self.capture.lock().unwrap().accumulate = false;
         *self.last_used.lock().unwrap() = Instant::now();
@@ -297,6 +374,14 @@ impl Session {
         self.stop.cancel();
         self.exited.cancelled().await;
         self.coordination.lock().unwrap().take();
+    }
+}
+struct ClearWriteGrants {
+    capture: Arc<Mutex<Capture>>,
+}
+impl Drop for ClearWriteGrants {
+    fn drop(&mut self) {
+        self.capture.lock().unwrap().write_grants.clear();
     }
 }
 struct UnfinishedOperation<'a> {
