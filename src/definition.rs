@@ -51,6 +51,7 @@ pub enum Node {
     Agent(AgentNode),
     Gate(GateNode),
     Approval(ApprovalNode),
+    Code(CodeNode),
 }
 impl Node {
     pub fn id(&self) -> &str {
@@ -58,6 +59,7 @@ impl Node {
             Self::Agent(n) => &n.id,
             Self::Gate(n) => &n.id,
             Self::Approval(n) => &n.id,
+            Self::Code(n) => &n.id,
         }
     }
 }
@@ -102,6 +104,34 @@ pub struct ApprovalNode {
 #[serde(deny_unknown_fields)]
 pub struct AgentInput {
     pub template: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeNode {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub input: GateInput,
+    pub code: String,
+    #[serde(default)]
+    pub limits: crate::code::CodeLimits,
+    #[serde(default)]
+    pub output_contract: CodeOutputContract,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default)]
+    pub artifacts: BTreeMap<String, ArtifactDeclaration>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeOutputContract {
+    #[serde(default)]
+    pub schema_ref: Option<PathBuf>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactDeclaration {
+    pub path: PathBuf,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -257,6 +287,33 @@ impl Definition {
                 return Err(invalid("duplicate or reserved node id"));
             }
             nodes.insert(node.id(), node);
+            if let Node::Code(code) = node {
+                code.limits
+                    .validate()
+                    .map_err(|_| invalid("invalid code limits"))?;
+                if code.code.len() > crate::code::SOURCE_BYTES
+                    || code.secrets.len() > 64
+                    || code.secrets.iter().any(|s| {
+                        s.is_empty()
+                            || s.len() > 128
+                            || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    })
+                    || code.secrets.iter().collect::<BTreeSet<_>>().len() != code.secrets.len()
+                    || code.artifacts.len() > 4
+                    || code.artifacts.iter().any(|(name, a)| {
+                        !identifier(name) || !crate::code::valid_artifact_path(&a.path)
+                    })
+                {
+                    return Err(invalid("invalid code source or declarations"));
+                }
+                if code.input.source != "flow.input"
+                    && !template::output_ref(&code.input.source)?.fields.is_empty()
+                {
+                    return Err(invalid(
+                        "code source must be flow.input or a complete envelope",
+                    ));
+                }
+            }
             if let Node::Agent(agent) = node {
                 if !runtimes.contains_key(&agent.runtime) {
                     return Err(invalid("unknown runtime"));
@@ -307,8 +364,8 @@ impl Definition {
         for node in &self.nodes {
             let edges = &outgoing[node.id()];
             match node {
-                Node::Agent(_) if edges.len() != 1 => {
-                    return Err(invalid("agent needs one sequential edge"));
+                Node::Agent(_) | Node::Code(_) if edges.len() != 1 => {
+                    return Err(invalid("data node needs one sequential edge"));
                 }
                 Node::Gate(g) => {
                     let defaults: Vec<_> = edges.iter().filter(|e| e.when.is_none()).collect();
@@ -359,6 +416,7 @@ impl Definition {
         }
         let mut reachable = BTreeSet::from(["start"]);
         let mut dominators: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut ancestors: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for id in order {
             if id != "start" {
                 if !incoming[id].iter().all(|p| reachable.contains(p)) {
@@ -369,6 +427,12 @@ impl Definition {
                 }
             }
             reachable.insert(id);
+            let mut upstream = BTreeSet::new();
+            for predecessor in &incoming[id] {
+                upstream.insert(*predecessor);
+                upstream.extend(ancestors[predecessor].iter().copied());
+            }
+            ancestors.insert(id, upstream);
             let mut dom = if let Some(first) = incoming[id].first() {
                 dominators[first].clone()
             } else {
@@ -399,12 +463,14 @@ impl Definition {
             for edge in &outgoing[id] {
                 if matches!(
                     nodes.get(edge.to.as_str()),
-                    Some(Node::Agent(_) | Node::Approval(_))
+                    Some(Node::Agent(_) | Node::Approval(_) | Node::Code(_))
                 ) {
                     continue;
                 }
                 if edge.to == "end" {
-                    return Err(invalid("every execution path needs an agent or approval"));
+                    return Err(invalid(
+                        "every execution path needs an agent, code or approval",
+                    ));
                 }
                 if without_agent.insert(edge.to.as_str()) {
                     queue.push_back(edge.to.as_str());
@@ -419,6 +485,13 @@ impl Definition {
                     .map(template::output_ref)
                     .collect::<Result<Vec<_>>>()?,
                 Node::Gate(g) => vec![template::output_ref(&g.input.source)?],
+                Node::Code(c) => {
+                    if c.input.source == "flow.input" {
+                        vec![]
+                    } else {
+                        vec![template::output_ref(&c.input.source)?]
+                    }
+                }
                 Node::Approval(a) => template::references(&a.input.template)?
                     .into_iter()
                     .filter(|p| p.starts_with("nodes."))
@@ -427,10 +500,15 @@ impl Definition {
             };
             for reference in refs {
                 if reference.node_id == node.id()
-                    || !dominators[node.id()].contains(reference.node_id.as_str())
+                    || !(if matches!(node, Node::Code(_)) {
+                        &ancestors[node.id()]
+                    } else {
+                        &dominators[node.id()]
+                    })
+                    .contains(reference.node_id.as_str())
                     || !matches!(
                         nodes.get(reference.node_id.as_str()),
-                        Some(Node::Agent(_) | Node::Approval(_))
+                        Some(Node::Agent(_) | Node::Approval(_) | Node::Code(_))
                     )
                 {
                     return Err(invalid(
@@ -483,6 +561,8 @@ pub struct FrozenDefinition {
     pub def_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_policy: Option<crate::permission::ExecutionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_executor: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -502,16 +582,50 @@ impl LoadedDefinition {
             input_schema: self.input_schema.as_ref().map(|s| s.snapshot.clone()),
             def_version: self.def_version.clone(),
             execution_policy: None,
+            code_executor: self
+                .definition
+                .nodes
+                .iter()
+                .any(|n| matches!(n, Node::Code(_)))
+                .then(|| crate::code::EXECUTOR_VERSION.into()),
         }
     }
     pub fn from_frozen(frozen: FrozenDefinition) -> Result<Self> {
+        Self::from_frozen_mode(frozen, false)
+    }
+    pub(crate) fn from_frozen_audit(frozen: FrozenDefinition) -> Result<Self> {
+        Self::from_frozen_mode(frozen, true)
+    }
+    fn from_frozen_mode(frozen: FrozenDefinition, audit: bool) -> Result<Self> {
+        let executor = frozen.code_executor.clone();
         frozen.definition.validate(&frozen.runtimes)?;
+        let has_code = frozen
+            .definition
+            .nodes
+            .iter()
+            .any(|n| matches!(n, Node::Code(_)));
+        if has_code != frozen.code_executor.is_some()
+            || frozen.code_executor.as_deref().is_some_and(|v| {
+                if audit {
+                    !crate::code::known_executor(v)
+                } else {
+                    v != crate::code::EXECUTOR_VERSION
+                }
+            })
+        {
+            return Err(crate::code::CodeError::IncompatibleExecutor.into());
+        }
         let schemas = frozen
             .schemas
             .into_iter()
             .map(|(id, s)| Ok((id, CompiledSchema::from_snapshot(s)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         for node in &frozen.definition.nodes {
+            if let Node::Code(c) = node
+                && c.output_contract.schema_ref.is_some() != schemas.contains_key(&c.id)
+            {
+                return Err(Error::Corrupt);
+            }
             if let Node::Agent(a) = node
                 && (a.output_contract.structured == Structured::JsonFinal)
                     != schemas.contains_key(&a.id)
@@ -535,12 +649,14 @@ impl LoadedDefinition {
             input_schema,
             def_version: frozen.def_version,
         };
-        if result.content_version()? != result.def_version {
+        if result.content_version(executor.as_deref().unwrap_or(crate::code::EXECUTOR_VERSION))?
+            != result.def_version
+        {
             return Err(Error::Corrupt);
         }
         Ok(result)
     }
-    fn content_version(&self) -> Result<String> {
+    fn content_version(&self, executor: &str) -> Result<String> {
         let snapshots: BTreeMap<_, _> = self
             .schemas
             .iter()
@@ -551,8 +667,22 @@ impl LoadedDefinition {
             .as_ref()
             .map(|s| s.snapshot.content())
             .transpose()?;
-        let bytes =
-            crate::event::canonical_encode(&(&self.definition, &self.runtimes, snapshots, input))?;
+        let bytes = if self
+            .definition
+            .nodes
+            .iter()
+            .any(|n| matches!(n, Node::Code(_)))
+        {
+            crate::event::canonical_encode(&(
+                &self.definition,
+                &self.runtimes,
+                snapshots,
+                input,
+                executor,
+            ))?
+        } else {
+            crate::event::canonical_encode(&(&self.definition, &self.runtimes, snapshots, input))?
+        };
         Ok(format!("{:x}", Sha256::digest(bytes.as_bytes())))
     }
     pub fn load(path: &Path) -> Result<Self> {
@@ -573,6 +703,11 @@ impl LoadedDefinition {
         definition.validate(&runtimes)?;
         let mut schemas = BTreeMap::new();
         for node in &definition.nodes {
+            if let Node::Code(c) = node
+                && let Some(file) = &c.output_contract.schema_ref
+            {
+                schemas.insert(c.id.clone(), CompiledSchema::load(&base.join(file))?);
+            }
             if let Node::Agent(a) = node
                 && let Some(file) = &a.output_contract.schema_ref
             {
@@ -593,8 +728,17 @@ impl LoadedDefinition {
             .as_ref()
             .map(|s| s.snapshot.content())
             .transpose()?;
-        let frozen =
-            crate::event::canonical_encode(&(&definition, &runtimes, snapshots, input_snapshot))?;
+        let frozen = if definition.nodes.iter().any(|n| matches!(n, Node::Code(_))) {
+            crate::event::canonical_encode(&(
+                &definition,
+                &runtimes,
+                snapshots,
+                input_snapshot,
+                crate::code::EXECUTOR_VERSION,
+            ))?
+        } else {
+            crate::event::canonical_encode(&(&definition, &runtimes, snapshots, input_snapshot))?
+        };
         let def_version = format!("{:x}", Sha256::digest(frozen.as_bytes()));
         Ok(Self {
             definition,

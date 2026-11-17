@@ -1,8 +1,14 @@
 use crate::{Error, Result};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, BinaryHeap},
+    sync::OnceLock,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -123,17 +129,93 @@ pub fn redact(value: &Value, secrets: &[String]) -> Value {
                 .collect(),
         ),
         Value::Array(values) => Value::Array(values.iter().map(|v| redact(v, secrets)).collect()),
-        Value::String(s) => {
-            let mut result = s.clone();
-            let mut ordered: Vec<_> = secrets.iter().filter(|s| !s.is_empty()).collect();
-            ordered.sort_by_key(|s| std::cmp::Reverse(s.len()));
-            for secret in ordered {
-                result = result.replace(secret, "[REDACTED]");
-            }
-            Value::String(result)
-        }
+        Value::String(s) => Value::String(redact_text(s, secrets)),
         _ => value.clone(),
     }
+}
+
+/// Patterns adapted from ACPFlow2's redaction.rs (Apache-2.0).
+/// Modified here to handle escaped quoted values and to merge matches on the
+/// original text: replacing a short known secret first can damage a PEM header,
+/// and replacing it afterwards can rewrite an already generated mask.
+fn redact_text(text: &str, secrets: &[String]) -> String {
+    static PATTERNS: OnceLock<[(Regex, usize); 4]> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            (
+                Regex::new(r"(?i)(bearer\s+)([A-Za-z0-9._~+/=-]+)").unwrap(),
+                2,
+            ),
+            (
+                Regex::new(r#"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)(\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"#).unwrap(),
+                3,
+            ),
+            (
+                Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----").unwrap(),
+                0,
+            ),
+            (Regex::new(r"\bsk-[A-Za-z0-9_-]{8,}\b").unwrap(), 0),
+        ]
+    });
+    type Matches<'a> = Box<dyn Iterator<Item = (usize, usize)> + 'a>;
+    let mut scans: Vec<Matches<'_>> = Vec::new();
+    let mut pending = BinaryHeap::new();
+    for (pattern, group) in patterns {
+        let group = *group;
+        let mut scan = pattern.captures_iter(text).filter_map(move |captures| {
+            captures
+                .get(group)
+                .map(|value| (value.start(), value.end()))
+        });
+        if let Some((start, end)) = scan.next() {
+            pending.push(Reverse((start, end, scans.len())));
+            scans.push(Box::new(scan));
+        }
+    }
+    let unique: BTreeSet<_> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    for secret in unique {
+        let mut scan = text
+            .match_indices(secret)
+            .map(|(start, value)| (start, start + value.len()));
+        if let Some((start, end)) = scan.next() {
+            pending.push(Reverse((start, end, scans.len())));
+            scans.push(Box::new(scan));
+        }
+    }
+    if pending.is_empty() {
+        return text.to_owned();
+    }
+    // Keep only the next match from each scan, not every match in a large log.
+    let mut result = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut current = None;
+    while let Some(Reverse((next_start, next_end, scan))) = pending.pop() {
+        if let Some((start, end)) = current {
+            if next_start <= end {
+                current = Some((start, end.max(next_end)));
+            } else {
+                result.push_str(&text[cursor..start]);
+                result.push_str("[REDACTED]");
+                cursor = end;
+                current = Some((next_start, next_end));
+            }
+        } else {
+            current = Some((next_start, next_end));
+        }
+        if let Some((start, end)) = scans[scan].next() {
+            pending.push(Reverse((start, end, scan)));
+        }
+    }
+    if let Some((start, end)) = current {
+        result.push_str(&text[cursor..start]);
+        result.push_str("[REDACTED]");
+        result.push_str(&text[end..]);
+    }
+    result
 }
 fn is_secret_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase().replace('-', "_");

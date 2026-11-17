@@ -1,0 +1,21 @@
+acpflow_version: '1'
+flow:
+  id: code-transform
+  contract_version: '1'
+runtimes: {}
+nodes:
+  - id: normalize
+    type: code
+    input: {source: flow.input}
+    code: 'return {amount: input.amount * 2};'
+    limits: {timeout_ms: 3000}
+  - id: summary
+    type: code
+    input: {source: nodes.normalize.output}
+    code: 'return {amount: input.structured.amount + 1};'
+    limits: {timeout_ms: 3000}
+    output_contract: {schema_ref: ./schema.json}
+edges:
+  - {id: entry, from: start, to: normalize}
+  - {id: next, from: normalize, to: summary}
+  - {id: done, from: summary, to: end}

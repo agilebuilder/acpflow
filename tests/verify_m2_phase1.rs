@@ -6,6 +6,9 @@ use acpflow::{
 use serde_json::{Value, json};
 use std::{path::Path, process::Command, sync::Arc, time::Duration};
 
+#[path = "support/independent_phase1_registration_actor.rs"]
+mod registration_actor;
+
 fn approval_file(root: &Path) -> LoadedDefinition {
     let definition = json!({
         "acpflow_version":"1", "flow":{"id":"independent-approval","contract_version":"1"},
@@ -555,7 +558,7 @@ fn independent_legacy_v2_migration_keeps_event_and_snapshot_bytes() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        3
+        5
     );
     assert_eq!(migrated.outbox_claim("local", 128).unwrap().len(), 2);
     recovery::scan(&migrated).unwrap();
@@ -586,33 +589,7 @@ fn independent_raw_event_identity_survives_redaction_before_outbox() {
 
 #[test]
 fn independent_consumer_registration_racing_appends_cannot_lose_coverage() {
-    let dir = tempfile::tempdir().unwrap();
-    drop(seed(dir.path()));
-    let barrier = Arc::new(std::sync::Barrier::new(2));
-    let path = dir.path().join("database.db");
-    let writer_path = path.clone();
-    let writer_barrier = barrier.clone();
-    let writer = std::thread::spawn(move || {
-        let mut store = Store::open(&writer_path).unwrap();
-        writer_barrier.wait();
-        for number in 0..30 {
-            arbitrary_observation(&mut store, 1000 + number);
-        }
-    });
-    let registration = std::thread::spawn(move || {
-        let mut store = Store::open(&path).unwrap();
-        barrier.wait();
-        store.register_consumer("racing", 1).unwrap();
-    });
-    writer.join().unwrap();
-    registration.join().unwrap();
-    let mut store = Store::open(&dir.path().join("database.db")).unwrap();
-    let deliveries = store.outbox_claim("racing", 128).unwrap();
-    assert_eq!(deliveries.len(), 31);
-    assert_eq!(
-        deliveries.iter().map(|d| d.event.seq).collect::<Vec<_>>(),
-        (1..=31).collect::<Vec<_>>()
-    );
+    registration_actor::run_parent();
 }
 
 #[tokio::test]

@@ -2,16 +2,29 @@
 
 以一次 ACP 会话作为一个 Agent 节点的 Rust 流程引擎。结构在 graph，智慧在 node。Apache-2.0。
 
-当前为未发布的 M2 1.1 版本：在 M1 基线上加入 approval、权限策略与独立 outbox。阶段验证及候选覆盖边界见[验证范围](docs/verification.md)，M2 整体尚未完成。支持本机 DAG、冻结输入、SQLite 审计链、恢复和 CLI；不含 UI、code、并行/循环、MCP 发布或 fleet。未知及未实现 YAML 字段直接报错。新增命令与边界见 [M2 1.1 使用说明](docs/m2-1.1.md)。
+当前M2开发中，尚未发布。1.1与1.2已按各自验收边界关闭，提供本机DAG/CLI、冻结输入、审计链/恢复、approval/权限/outbox及独立JS code节点；见[1.1说明](docs/m2-1.1.md)、[code说明](docs/m2-1.2.md)和[验证范围](docs/verification.md)。画布、并行/循环等后续能力未交付；M2总体未完成。未知YAML字段直接报错。
+
+1.2加入F-8凭据模式脱敏，覆盖新事件元数据中的Bearer、敏感赋值、PEM私钥块及sk前缀；[验证范围](docs/verification.md)保留原版本范围，完整密钥库仍属1.4。
 
 ## 构建与质量门
 
 需要 Rust stable（最低 1.88）及平台 C 工具链，SQLite 已 bundled。Windows 使用 MSVC Build Tools 或完整 MinGW；macOS/Linux 使用原生编译工具。Python 3.10+ 仅供验收脚本使用，脚本没有第三方依赖。ACP Agent 需自行安装并完成认证。
 
 ```sh
-cargo build --locked --release --bin acpflow
+cargo build --locked --release --bins
 cargo fmt --check
 cargo build --locked --all-features --bins
+```
+
+Windows 的原生生命周期验证须显式指定上一步构建的 worker，防止误用旧产物。默认 target 目录使用下列 PowerShell 配置；自定义 `CARGO_TARGET_DIR` 时指定对应文件。缺少配置会明确失败，不跳过用例。CI 已设置同一作业的配套路径；此变量仅供宿主测试，沙箱 worker 仍清空环境。
+
+```powershell
+$env:ACPFLOW_VERIFY_ACTIVE_WORKER = (Resolve-Path target/debug/acpflow-code-worker.exe).Path
+```
+
+然后执行：
+
+```sh
 cargo test --locked
 cargo test --locked --all-features
 cargo clippy --locked --all-features --all-targets -- -D warnings
@@ -19,6 +32,8 @@ python -m unittest discover -s scripts -p 'test_*.py'
 ```
 
 `test-hooks` 启用测试 peer 与故障注入；普通构建没有暂停 hook。测试使用官方 SDK 的确定性 peer，不调用模型。三平台 CI 已配置，远端结果需由维护者实际运行后确认。
+
+发布配置会同时生成`acpflow`与`acpflow-code-worker`，运行code节点时须并排部署。常规门禁按[Windows时序资格政策](docs/m2-1.2.md)明确ignored八项实时资格，保留原体和断言，不计为通过。生产契约冻结v0.4.6；最新完整三平台CI和100继续M2总体验收，见[验证范围](docs/verification.md)。
 
 ## 配置真实 runtime
 
@@ -74,7 +89,7 @@ python scripts/acceptance.py stability --binary $bin --runtimes "$local/runtimes
 强杀恢复需测试 hook 构建（不改变正常驱动逻辑）：
 
 ```powershell
-cargo build --locked --features test-hooks --bin acpflow
+cargo build --locked --features test-hooks --bins
 $faultBin = (Resolve-Path target/debug/acpflow.exe).Path
 python scripts/acceptance.py recovery --binary $faultBin --runtimes "$local/runtimes.yaml" --out "$local/recovery"
 ```
@@ -92,7 +107,7 @@ acpflow events --db <state.db> [--id <instance-id>] [--after <seq>]
 acpflow cancel --db <state.db> --id <instance-id>
 ```
 
-`--workspace` 是该实例专用目录；手工运行场景 A 时先复制 `examples/scenario-a/workspace/README.md`。恢复不重新读取源定义或 schema。`--output` 保存完整终态 Agent 信封，属于业务数据，不是脱敏日志；stdout 和 `--events` 输出脱敏事件。成功退出码 0，流程 failed/cancelled 为 2，参数/配置/存储错误为 1。Ctrl-C 或独立 `cancel` 命令先持久化取消，再传播到会话。
+`--workspace` 是该实例专用目录；手工运行场景 A 时先复制 `examples/scenario-a/workspace/README.md`。恢复不重新读取源定义或 schema。`--output` 保存完整终态信封，属于业务数据，不是脱敏日志；stdout 和 `--events` 输出脱敏事件。成功退出码 0，流程 failed/cancelled 为 2，参数/配置/存储错误为 1。Ctrl-C 或独立 `cancel` 命令先持久化取消，再传播到会话或 code worker。
 
 SQLite 是事实源。stdout/`--events` 是便捷观察出口，不代表投递确认；独立 outbox 提供按消费者的租约/确认/死信追踪，消费者仍按 event_id 去重。`events --after` 可查阅事件。库使用者结束运行后应调用 `Engine::shutdown().await` 等待资源回收。
 
@@ -112,7 +127,7 @@ ACP 会话协调锁是进程内锁；同流程的跨进程驱动由上述文件�
 
 ## 事件与计量
 
-M1 三表 flow_instances、node_instances、event_log 保留，M2 增加数据库身份、审批请求与两张投递追踪表，自动迁移至 schema v3，旧事件与快照摘要不改写。事务内先追加事件再更新状态及投递引用，commit 后驱动；event_id 去重，SHA-256 prev_hash 链及实例锚点在打开/恢复时验证。整库丢失或攻击者重写整条链和全部锚点不在恢复承诺内。
+M1 三表 flow_instances、node_instances、event_log 保留，M2 增加数据库身份、审批请求、两张投递追踪表及 code_runs，自动迁移至 schema v4，旧事件与快照摘要不改写。事务内先追加事件再更新状态及投递引用，commit 后驱动；event_id 去重，SHA-256 prev_hash 链及实例锚点在打开/恢复时验证。整库丢失或攻击者重写整条链和全部锚点不在恢复承诺内。
 
 `usage_update` 使用标准 prompt response 的 input/output/cache-read/cache-write，标准值优先，不叠加 `_meta` 重复计数。缺失保持 null，特别是强杀前未返回的 turn；不得将未知当成 0。下面的 SQL 查询已报告的节点/attempt 消耗，未知报告数单列：
 
@@ -131,6 +146,8 @@ GROUP BY flow_instance_id, node_instance_id, attempt;
 ```
 
 Agent 计量语义依其报告；跨恢复的未返回 turn 不能凭空重建 token 拆分。完整工具更新保留在 session_update 事件，文本及 rawInput/rawOutput 日志脱敏；完整输入、信封、恢复凭证及摘要在 SQLite 状态中为明文，须保护数据库访问。
+
+F-8 保留已有敏感键与已知秘密保护，只在新增事件入库时增强模式识别；指纹始终取脱敏前原文。引擎生成的控制摘要/路由字段按准确路径保留，任意 Agent 元数据的同名字段或 schema 自由文本没有通用豁免。模式可能遮蔽文档占位值等非秘密；编码或拆分的凭据、破损 PEM 和未匹配的格式不保证识别。既有事件为保持审计链不重新脱敏，旧历史中的未知凭据仍可能经 events/outbox 导出，不能把此增强当作历史清洗或数据库访问控制。
 
 ## 工作区能力边界与发布
 

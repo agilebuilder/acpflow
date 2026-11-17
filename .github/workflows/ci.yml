@@ -11,6 +11,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      # Explicitly pair native lifecycle fixtures with this job's built worker.
+      ACPFLOW_VERIFY_ACTIVE_WORKER: ${{ github.workspace }}/target/debug/acpflow-code-worker${{ matrix.os == 'windows-latest' && '.exe' || '' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -20,8 +24,53 @@ jobs:
       - run: cargo +stable fmt --check
       - run: python -m unittest discover -s scripts -p 'test_*.py'
       - run: cargo +stable build --locked --all-features --bins
-      - run: cargo +stable test --locked
-      - run: cargo +stable test --locked --all-features
+      - run: cargo +stable test --locked --no-fail-fast -- --test-threads=1
+        timeout-minutes: 15
+      - name: Diagnose code worker limits after a failure
+        if: failure()
+        shell: bash
+        run: |
+          cargo +stable build --locked --all-features --bin acpflow-code-worker
+          for memory in 8 64 256; do
+            if target/debug/acpflow-code-worker --limit-probe "$memory"; then
+              code=0
+            else
+              code=$?
+            fi
+            printf '{"memory_mb":%s,"probe_exit":%s}\n' "$memory" "$code"
+          done
+          python - <<'PY'
+          import json, os, struct, subprocess, threading
+          worker_env = {}
+          if os.name == 'nt' and 'SystemRoot' in os.environ:
+              worker_env['SystemRoot'] = os.environ['SystemRoot']
+          for memory in (8, 64, 256):
+              child = subprocess.Popen(['target/debug/acpflow-code-worker', str(memory), '256', '3000'], env=worker_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              result = {}
+              def ready():
+                  try:
+                      header = child.stdout.read(4)
+                      if len(header) == 4:
+                          length = struct.unpack('<I', header)[0]
+                          if length <= 1024:
+                              result['ready'] = json.loads(child.stdout.read(length))
+                  except Exception:
+                      result['read_error'] = True
+              reader = threading.Thread(target=ready, daemon=True)
+              reader.start()
+              reader.join(1)
+              child.stdin.close()
+              try:
+                  code = child.wait(timeout=2)
+              except subprocess.TimeoutExpired:
+                  child.kill()
+                  code = child.wait()
+              reader.join(1)
+              print(json.dumps(dict(memory_mb=memory, exit=code, **result)))
+          PY
+      - run: cargo +stable test --locked --all-features --no-fail-fast -- --test-threads=1
+        timeout-minutes: 15
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable clippy --locked --all-features --all-targets -- -D warnings
       - name: Verify crate package
         run: cargo +stable package --locked

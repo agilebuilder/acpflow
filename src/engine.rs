@@ -1,3 +1,19 @@
+#[cfg(test)]
+#[path = "../tests/support/independent_renew_parent.rs"]
+mod independent_renew_parent;
+
+#[cfg(test)]
+#[path = "../tests/support/independent_startup_admission.rs"]
+mod independent_startup_admission;
+
+#[cfg(test)]
+#[path = "../tests/support/independent_active_cancel_engine.rs"]
+mod independent_active_cancel_engine;
+
+#[cfg(all(test, windows))]
+#[path = "../tests/support/independent_active_cancel_lifecycle.rs"]
+mod independent_active_cancel_lifecycle;
+
 use crate::{
     Error, Result,
     acp::{EventSink, Pool, SessionReady},
@@ -26,8 +42,295 @@ pub type Observer = Arc<dyn Fn(&Event) -> Result<()> + Send + Sync>;
 struct State {
     store: Mutex<Store>,
     observer: Observer,
+    #[cfg(feature = "test-hooks")]
+    code_trace: Option<Arc<crate::code::diagnostics::Trace>>,
+    #[cfg(all(windows, feature = "test-hooks"))]
+    vm_progress: Option<Arc<crate::code::vm_progress::Capture>>,
+}
+#[derive(Clone, Copy)]
+enum CodeOperation {
+    Snapshot,
+    Reserve,
+    Own,
+    Settle,
+    CancelStatus,
+}
+#[cfg(feature = "test-hooks")]
+impl CodeOperation {
+    fn diagnostic(self) -> crate::code::diagnostics::Operation {
+        use crate::code::diagnostics::Operation;
+        match self {
+            Self::Snapshot => Operation::Snapshot,
+            Self::Reserve => Operation::Reserve,
+            Self::Own => Operation::Own,
+            Self::Settle => Operation::Settle,
+            Self::CancelStatus => Operation::CancelStatus,
+        }
+    }
+}
+struct CodeJournal {
+    state: Arc<State>,
+    id: String,
+    local_stop: CancellationToken,
+    flow_id: String,
+    startup_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+struct CodeCancellation(CancellationToken);
+impl Drop for CodeCancellation {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+impl crate::code::supervisor::Journal for CodeJournal {
+    #[cfg(feature = "test-hooks")]
+    fn worker_created(&mut self) -> Result<()> {
+        fault_hook("code-worker-created", &self.id);
+        Ok(())
+    }
+    fn lifetime_path(&self, nonce: &str) -> Result<Option<std::path::PathBuf>> {
+        self.state.read_code(CodeOperation::Snapshot, |store| {
+            store.code_lifetime_path(nonce).map(Some)
+        })
+    }
+    fn begin_with_lifetime(
+        &mut self,
+        nonce: &str,
+        lifetime: Option<&crate::code::lifetime::Identity>,
+    ) -> Result<Vec<crate::code::ledger::Slice>> {
+        let lifetime = lifetime.ok_or(Error::Corrupt)?.clone();
+        let slices = self.state.write_code(CodeOperation::Reserve, |store| {
+            store.start_code_episode(&self.id, nonce, lifetime)
+        })?;
+        fault_hook("code-episode-started", &self.id);
+        Ok(slices)
+    }
+    fn finish(
+        &mut self,
+        finish: crate::code::supervisor::EpisodeFinish,
+    ) -> Result<crate::code::CodeResult<Value>> {
+        if finish.result.is_ok() {
+            fault_hook("code-success-reaped-before-close", &self.id);
+        }
+        fault_hook("code-reaped-before-close", &self.id);
+        if matches!(finish.result, Err(crate::code::CodeError::Cancelled))
+            && self.local_stop.is_cancelled()
+            && self.state.read_code(CodeOperation::CancelStatus, |store| {
+                store.flow_status(&self.flow_id)
+            })? == FlowStatus::Running
+        {
+            // A dropped driver abandons its candidate; it does not request a
+            // business cancellation. Its reaped episode is conservatively
+            // recovered, and this abandoned task never dispatches again.
+            let _ = self.state.write_code(CodeOperation::Settle, |store| {
+                store.recover_code_episode(&self.id)
+            })?;
+            return Err(crate::code::CodeError::Cancelled.into());
+        }
+        self.state.write_code(CodeOperation::Settle, |store| {
+            store.close_code_episode(&self.id, &finish.nonce, finish.elapsed_ms, finish.result)
+        })
+    }
+    fn snapshot(&self) -> Result<crate::code::ledger::Ledger> {
+        self.state.read_code(CodeOperation::Snapshot, |store| {
+            store.code_ledger(&self.id)?.ok_or(Error::Corrupt)
+        })
+    }
+    fn reserve(&mut self, nonce: &str) -> Result<crate::code::ledger::Slice> {
+        let slice = self.state.write_code(CodeOperation::Reserve, |store| {
+            store.reserve_code(&self.id, nonce)
+        })?;
+        fault_hook("code-slice-reserved", &self.id);
+        Ok(slice)
+    }
+    fn own(&mut self, identity: crate::code::ledger::WorkerIdentity) -> Result<()> {
+        self.state.write_code(CodeOperation::Own, |store| {
+            store.own_code(&self.id, identity)
+        })?;
+        fault_hook("code-worker-owned", &self.id);
+        Ok(())
+    }
+    fn settle(&mut self, seq: u64, milliseconds: u64, reaped: bool) -> Result<()> {
+        self.state.write_code(CodeOperation::Settle, |store| {
+            store.settle_code(&self.id, seq, milliseconds, reaped)
+        })
+    }
+    fn renew_window(
+        &mut self,
+        nonce: &str,
+        expired: &[crate::code::ledger::Slice],
+    ) -> Result<crate::code::CodeResult<Option<crate::code::ledger::Slice>>> {
+        let result = self.state.write_code(CodeOperation::Reserve, |store| {
+            store.renew_code_window(&self.id, nonce, expired)
+        })?;
+        if matches!(result, Ok(Some(_))) {
+            fault_hook("code-slice-reserved", &self.id);
+        }
+        Ok(result)
+    }
+    fn dispatched(&mut self) -> Result<()> {
+        // Do not retain admission across a hook, callback or VM execution.
+        drop(self.startup_permit.take());
+        fault_hook("code-payload-dispatched", &self.id);
+        Ok(())
+    }
+    #[cfg(feature = "test-hooks")]
+    fn after_reaped_settlement(&mut self) -> Result<()> {
+        fault_hook("code-finalization-check", &self.id);
+        Ok(())
+    }
 }
 impl State {
+    fn poll_active_code_cancelled(
+        &self,
+        flow_id: &str,
+        local_stop: &CancellationToken,
+    ) -> Result<bool> {
+        if local_stop.is_cancelled() {
+            return Ok(true);
+        }
+        // A skipped advisory read is not proof of Running and grants no work.
+        Ok(self.try_code_cancelled(flow_id)?.unwrap_or(false))
+    }
+    /// None means the advisory durable read was not obtained. It never
+    /// authorizes work: start/renew/close retain their transactional checks.
+    fn try_code_cancelled(&self, flow_id: &str) -> Result<Option<bool>> {
+        #[cfg(feature = "test-hooks")]
+        let span = self
+            .code_trace
+            .as_ref()
+            .map(|trace| trace.span(crate::code::diagnostics::Operation::CancelStatus));
+        let store = match self.store.try_lock() {
+            Ok(store) => store,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                #[cfg(feature = "test-hooks")]
+                if let Some(span) = &span {
+                    span.point(crate::code::diagnostics::Point::TryReadBusy, 0, 0);
+                }
+                return Ok(None);
+            }
+            Err(std::sync::TryLockError::Poisoned(poison)) => {
+                // A poisoned acquisition still owns a guard until dropped.
+                #[cfg(feature = "test-hooks")]
+                if let Some(span) = &span {
+                    span.point(crate::code::diagnostics::Point::Acquired, 0, 0);
+                }
+                drop(poison);
+                #[cfg(feature = "test-hooks")]
+                if let Some(span) = &span {
+                    span.point(crate::code::diagnostics::Point::Released, 0, 0);
+                }
+                return Err(Error::Corrupt);
+            }
+        };
+        #[cfg(feature = "test-hooks")]
+        if let Some(span) = &span {
+            span.point(crate::code::diagnostics::Point::Acquired, 0, 0);
+            span.point(crate::code::diagnostics::Point::OperationBegin, 0, 0);
+        }
+        let result = store
+            .flow_status(flow_id)
+            .map(|status| status != FlowStatus::Running);
+        #[cfg(feature = "test-hooks")]
+        if let Some(span) = &span {
+            span.point(
+                crate::code::diagnostics::Point::OperationEnd,
+                u64::from(result.is_ok()),
+                0,
+            );
+        }
+        drop(store);
+        #[cfg(feature = "test-hooks")]
+        if let Some(span) = &span {
+            span.point(
+                crate::code::diagnostics::Point::Released,
+                u64::from(result.is_ok()),
+                0,
+            );
+        }
+        result.map(Some)
+    }
+    fn confirm_code_exit(
+        &self,
+        ledger: &crate::code::ledger::Ledger,
+    ) -> Result<Option<crate::code::lifetime::Guard>> {
+        let episode = ledger.episode.as_ref().ok_or(Error::Corrupt)?;
+        if let Some(owner) = &ledger.owner {
+            crate::code::confirm_worker_exit(owner)?;
+        }
+        if let Some(identity) = &episode.lifetime {
+            let path = self.read_code(CodeOperation::Snapshot, |store| {
+                store.code_lifetime_path(&episode.nonce)
+            })?;
+            return crate::code::lifetime::confirm(&path, identity).map(Some);
+        }
+        // Old incomplete v5 candidates have no lifetime evidence. A known exact
+        // owner may still be reaped; no owner remains an explicit refusal.
+        if ledger.owner.is_none() {
+            return Err(crate::code::CodeError::Worker.into());
+        }
+        Ok(None)
+    }
+    fn read_code<T>(
+        &self,
+        _kind: CodeOperation,
+        operation: impl FnOnce(&Store) -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(trace) = &self.code_trace {
+            use crate::code::diagnostics::Point;
+            let span = trace.span(_kind.diagnostic());
+            let store = self.store.lock().unwrap();
+            span.point(Point::Acquired, 0, 0);
+            span.point(Point::OperationBegin, 0, 0);
+            let result = operation(&store);
+            span.point(Point::OperationEnd, u64::from(result.is_ok()), 0);
+            drop(store);
+            span.point(Point::Released, u64::from(result.is_ok()), 0);
+            return result;
+        }
+        operation(&self.store.lock().unwrap())
+    }
+    fn write_code<T>(
+        &self,
+        _kind: CodeOperation,
+        operation: impl FnOnce(&mut Store) -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(trace) = &self.code_trace {
+            use crate::code::diagnostics::Point;
+            let span = trace.span(_kind.diagnostic());
+            let mut store = self.store.lock().unwrap();
+            span.point(Point::Acquired, 0, 0);
+            let result = (|| {
+                let before = store.latest_sequence()?;
+                span.point(Point::LatestSequence, 0, 0);
+                span.point(Point::OperationBegin, 0, 0);
+                let result = {
+                    let _context = span.scope();
+                    operation(&mut store)
+                };
+                span.point(Point::OperationEnd, u64::from(result.is_ok()), 0);
+                let result = result?;
+                let events = store.events_after(before);
+                span.point(Point::EventsRead, u64::from(events.is_ok()), 0);
+                let events = events?;
+                let count = events.len() as u64;
+                let observed = (|| {
+                    for event in events {
+                        (self.observer)(&event)?;
+                    }
+                    Ok::<(), Error>(())
+                })();
+                span.point(Point::ObserverEnd, u64::from(observed.is_ok()), count);
+                observed?;
+                Ok(result)
+            })();
+            drop(store);
+            span.point(Point::Released, u64::from(result.is_ok()), 0);
+            return result;
+        }
+        self.write(operation)
+    }
     fn write<T>(&self, operation: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
         let mut store = self.store.lock().unwrap();
         let before = store.latest_sequence()?;
@@ -45,6 +348,10 @@ pub struct Engine {
     policy: crate::permission::ExecutionPolicy,
     host: Option<Arc<dyn crate::permission::PermissionHost>>,
     host_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    code_provider: Arc<dyn crate::code::SecretProvider>,
+    code_worker: std::path::PathBuf,
+    code_slots: Arc<tokio::sync::Semaphore>,
+    code_startup: Arc<tokio::sync::Semaphore>,
 }
 pub struct Outcome {
     pub id: String,
@@ -57,12 +364,31 @@ impl Engine {
             state: Arc::new(State {
                 store: Mutex::new(store),
                 observer,
+                #[cfg(feature = "test-hooks")]
+                code_trace: None,
+                #[cfg(all(windows, feature = "test-hooks"))]
+                vm_progress: None,
             }),
             pool: Pool::default(),
             active: Arc::new(Mutex::new(BTreeMap::new())),
             policy: crate::permission::ExecutionPolicy::default(),
             host: None,
             host_tasks: Arc::new(Mutex::new(Vec::new())),
+            code_provider: Arc::new(crate::code::DenySecrets),
+            code_worker: std::env::current_exe()
+                .ok()
+                .and_then(|p| {
+                    p.parent().map(|p| {
+                        p.join(if cfg!(windows) {
+                            "acpflow-code-worker.exe"
+                        } else {
+                            "acpflow-code-worker"
+                        })
+                    })
+                })
+                .unwrap_or_default(),
+            code_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            code_startup: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
     pub fn with_policy(mut self, policy: crate::permission::ExecutionPolicy) -> Self {
@@ -72,6 +398,39 @@ impl Engine {
     pub fn with_host(mut self, host: Arc<dyn crate::permission::PermissionHost>) -> Self {
         self.host = Some(host);
         self
+    }
+    pub fn with_secret_provider(mut self, provider: Arc<dyn crate::code::SecretProvider>) -> Self {
+        self.code_provider = provider;
+        self
+    }
+    pub fn with_code_worker(mut self, path: impl AsRef<Path>) -> Self {
+        self.code_worker = path.as_ref().into();
+        self
+    }
+    /// Numeric diagnostics only. Configure before any task shares this State.
+    #[cfg(feature = "test-hooks")]
+    pub fn with_code_trace(mut self, trace: Arc<crate::code::diagnostics::Trace>) -> Result<Self> {
+        Arc::get_mut(&mut self.state)
+            .ok_or(Error::Configuration)?
+            .code_trace = Some(trace);
+        Ok(self)
+    }
+    #[cfg(all(windows, feature = "test-hooks"))]
+    pub fn with_code_vm_progress(
+        mut self,
+        capture: Arc<crate::code::vm_progress::Capture>,
+    ) -> Result<Self> {
+        Arc::get_mut(&mut self.state)
+            .ok_or(Error::Configuration)?
+            .vm_progress = Some(capture);
+        Ok(self)
+    }
+    pub fn with_code_concurrency(mut self, capacity: usize) -> Result<Self> {
+        if !(1..=16).contains(&capacity) {
+            return Err(Error::Definition("code concurrency must be 1..16".into()));
+        }
+        self.code_slots = Arc::new(tokio::sync::Semaphore::new(capacity));
+        Ok(self)
     }
     pub fn create(
         &self,
@@ -111,7 +470,7 @@ impl Engine {
         self.pool.shutdown().await;
     }
     pub async fn drive(&self, id: &str) -> Result<Outcome> {
-        let _lock = self.state.store.lock().unwrap().lock_flow(id)?;
+        let drive_lock = Arc::new(self.state.store.lock().unwrap().lock_flow(id)?);
         {
             let store = self.state.store.lock().unwrap();
             crate::recovery::scan(&store)?;
@@ -125,6 +484,7 @@ impl Engine {
         loop {
             let flow = self.state.store.lock().unwrap().flow(id)?;
             if flow.status.terminal() {
+                self.close_terminal_code_episodes(id, &drive_lock).await?;
                 return self.outcome(id);
             }
             if matches!(
@@ -139,7 +499,7 @@ impl Engine {
             }
             let node_id = flow.current_node_ids.first().ok_or(Error::Corrupt)?;
             let mut instance = self.state.store.lock().unwrap().node(node_id)?;
-            let definition = LoadedDefinition::from_frozen(flow.definition.clone())?;
+            let definition = LoadedDefinition::from_frozen_audit(flow.definition.clone())?;
             let node = definition
                 .definition
                 .nodes
@@ -195,6 +555,16 @@ impl Engine {
                 return Err(Error::Transition);
             }
             let result = match node {
+                Node::Code(code) => {
+                    self.code(
+                        &definition,
+                        code,
+                        &instance,
+                        token.clone(),
+                        drive_lock.clone(),
+                    )
+                    .await
+                }
                 Node::Approval(_) => {
                     let stored_request = self
                         .state
@@ -267,6 +637,14 @@ impl Engine {
                     })
                 }
             };
+            if matches!(node, Node::Code(_))
+                && self.state.store.lock().unwrap().node(&instance.id)?.status
+                    != NodeStatus::Running
+            {
+                // The code journal already committed the node outcome together
+                // with its ledger; never recreate a different output timestamp.
+                continue;
+            }
             if self.state.store.lock().unwrap().flow(id)?.status != FlowStatus::Running {
                 continue;
             }
@@ -280,6 +658,26 @@ impl Engine {
                     }
                 }
                 Err(error) => {
+                    if matches!(node, Node::Code(_)) {
+                        if self
+                            .state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .code_ledger(&instance.id)?
+                            .is_some_and(|l| l.episode.is_some())
+                        {
+                            return Err(error);
+                        }
+                        let machine = match error {
+                            Error::Code(reason) => reason,
+                            Error::Storage | Error::Corrupt | Error::Conflict => return Err(error),
+                            _ => crate::code::CodeError::Worker,
+                        };
+                        self.state
+                            .write(|store| store.fail_code(&instance.id, machine))?;
+                        continue;
+                    }
                     let class = match error {
                         Error::Agent | Error::AgentTimeout => ErrorClass::Transient,
                         Error::Storage | Error::Corrupt | Error::Conflict => return Err(error),
@@ -315,6 +713,38 @@ impl Engine {
             .unwrap()
             .completed_outputs(&instance.flow_instance_id)?;
         match node {
+            Node::Code(code) => {
+                let value = if code.input.source == "flow.input" {
+                    Some(input.clone())
+                } else {
+                    let reference = template::output_ref(&code.input.source)?;
+                    outputs
+                        .get(&reference.node_id)
+                        .map(Envelope::as_value)
+                        .transpose()?
+                };
+                let frozen = match value {
+                    Some(value) => {
+                        let flow = self
+                            .state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .flow(&instance.flow_instance_id)?;
+                        crate::code::frozen::FrozenInputs::prepare(
+                            code,
+                            value,
+                            &flow.workspace,
+                            self.code_provider.as_ref(),
+                        )
+                    }
+                    None => crate::code::frozen::FrozenInputs::failed(
+                        code,
+                        crate::code::CodeError::InputMissing,
+                    ),
+                };
+                event::encode(&frozen)
+            }
             Node::Agent(agent) => {
                 let values = outputs
                     .iter()
@@ -396,7 +826,7 @@ impl Engine {
     ) -> Result<()> {
         let envelope = instance.output_envelope.as_ref().ok_or(Error::Corrupt)?;
         let (edge, decision) = match node {
-            Node::Agent(_) => (
+            Node::Agent(_) | Node::Code(_) => (
                 definition
                     .definition
                     .edges
@@ -451,6 +881,7 @@ impl Engine {
             .iter()
             .filter_map(|n| match n {
                 Node::Agent(a) => Some(a.id.as_str()),
+                Node::Code(c) => Some(c.id.as_str()),
                 _ => None,
             })
             .collect();
@@ -486,6 +917,171 @@ impl Engine {
             status: flow.status,
             output,
         })
+    }
+    async fn close_terminal_code_episodes(
+        &self,
+        flow_id: &str,
+        drive_lock: &Arc<crate::store::DriverLock>,
+    ) -> Result<()> {
+        let ids = self
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .nodes(flow_id)?
+            .into_iter()
+            .map(|n| n.id)
+            .collect::<Vec<_>>();
+        for id in ids {
+            let ledger = self.state.store.lock().unwrap().code_ledger(&id)?;
+            if let Some(ledger) = ledger
+                && ledger.episode.is_some()
+            {
+                let state = self.state.clone();
+                let drive_lock = drive_lock.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    let _drive_lock = drive_lock;
+                    let _lifetime = state.confirm_code_exit(&ledger)?;
+                    let _ = state.write(|store| store.recover_code_episode(&id))?;
+                    Ok(())
+                })
+                .await
+                .map_err(|_| Error::Code(crate::code::CodeError::Worker))??;
+            }
+        }
+        Ok(())
+    }
+    async fn code(
+        &self,
+        definition: &LoadedDefinition,
+        code: &crate::definition::CodeNode,
+        node: &NodeInstance,
+        cancel: CancellationToken,
+        drive_lock: Arc<crate::store::DriverLock>,
+    ) -> Result<Envelope> {
+        let cancel = cancel.child_token();
+        let _cancellation = CodeCancellation(cancel.clone());
+        let frozen: crate::code::frozen::FrozenInputs =
+            event::decode(node.input_snapshot.as_deref().ok_or(Error::Corrupt)?)?;
+        frozen.validate(code)?;
+        if let Some(error) = frozen.preparation_error {
+            return Err(error.into());
+        }
+        loop {
+            let permit = tokio::select! {
+                permit=self.code_slots.clone().acquire_owned()=>permit.map_err(|_|Error::Code(crate::code::CodeError::Worker))?,
+                _=cancel.cancelled()=>return Err(crate::code::CodeError::Cancelled.into()),
+            };
+            // No worker or execution clock exists while admission is queued.
+            // Always acquire the ordinary pool before this startup-only gate.
+            let startup_permit = tokio::select! {
+                permit=self.code_startup.clone().acquire_owned()=>permit.map_err(|_|Error::Code(crate::code::CodeError::Worker))?,
+                _=cancel.cancelled()=>return Err(crate::code::CodeError::Cancelled.into()),
+            };
+            let state = self.state.clone();
+            let id = node.id.clone();
+            let flow_id = node.flow_instance_id.clone();
+            let worker = self.code_worker.clone();
+            let provider = self.code_provider.clone();
+            let source = code.code.clone();
+            let schema = definition.schemas.get(&code.id).map(|s| s.snapshot.clone());
+            let frozen = frozen.clone();
+            let episode_cancel = cancel.clone();
+            let dispatch_lock = drive_lock.clone();
+            let result =
+                tokio::task::spawn_blocking(move || -> Result<crate::code::CodeResult<Value>> {
+                    let _dispatch_lock = dispatch_lock;
+                    let _permit = permit;
+                    if episode_cancel.is_cancelled()
+                        || state.read_code(CodeOperation::CancelStatus, |store| {
+                            store.flow_status(&flow_id)
+                        })? != FlowStatus::Running
+                    {
+                        return Ok(Err(crate::code::CodeError::Cancelled));
+                    }
+                    state.write(|store| store.initialize_code(&id))?;
+                    let previous = state.read_code(CodeOperation::Snapshot, |store| {
+                        store.code_ledger(&id)?.ok_or(Error::Corrupt)
+                    })?;
+                    if previous.episode.is_some() {
+                        let _lifetime = state.confirm_code_exit(&previous)?;
+                        let recovered = state.write(|store| store.recover_code_episode(&id))?;
+                        if !matches!(recovered, Err(crate::code::CodeError::LeaseLost)) {
+                            return Ok(recovered);
+                        }
+                    }
+                    fault_hook("code-before-dispatch", &id);
+                    let secrets =
+                        crate::code::resolve_secrets(&frozen.secret_refs, provider.as_ref())?;
+                    let request = crate::code::supervisor::Request {
+                        source,
+                        input: frozen.input,
+                        secrets,
+                        artifacts: frozen
+                            .artifacts
+                            .into_iter()
+                            .map(|(name, a)| (name, a.content))
+                            .collect(),
+                        limits: frozen.limits,
+                    };
+                    let mut journal = CodeJournal {
+                        state: state.clone(),
+                        id: id.clone(),
+                        local_stop: episode_cancel.clone(),
+                        flow_id: flow_id.clone(),
+                        startup_permit: Some(startup_permit),
+                    };
+                    let supervisor = crate::code::supervisor::Supervisor::new(worker);
+                    #[cfg(feature = "test-hooks")]
+                    let supervisor = match &state.code_trace {
+                        Some(trace) => supervisor.with_trace(trace.clone()),
+                        None => supervisor,
+                    };
+                    #[cfg(all(windows, feature = "test-hooks"))]
+                    let supervisor = match &state.vm_progress {
+                        Some(capture) => supervisor.with_vm_progress(capture.clone()),
+                        None => supervisor,
+                    };
+                    let active_state = state.clone();
+                    let active_flow = flow_id.clone();
+                    let active_cancel = episode_cancel.clone();
+                    let supervisor = supervisor.with_active_cancel_poll(move || {
+                        // Busy is an unobserved sample, not proof of Running.
+                        // Durable authorization and final cancellation remain
+                        // guarded by the existing journal transactions.
+                        active_state.poll_active_code_cancelled(&active_flow, &active_cancel)
+                    });
+                    let result = supervisor.execute_episode_with_schema(
+                        request,
+                        schema,
+                        &mut journal,
+                        || {
+                            Ok(episode_cancel.is_cancelled()
+                                || state.read_code(CodeOperation::CancelStatus, |store| {
+                                    store.flow_status(&flow_id)
+                                })? != FlowStatus::Running)
+                        },
+                    )?;
+                    fault_hook("code-after-settlement", &id);
+                    Ok(result)
+                })
+                .await
+                .map_err(|_| Error::Code(crate::code::CodeError::Worker))??;
+            match result {
+                Err(crate::code::CodeError::LeaseLost) => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {
+                    return self
+                        .state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .node(&node.id)?
+                        .output_envelope
+                        .ok_or(Error::Corrupt);
+                }
+            }
+        }
     }
     async fn agent(
         &self,
@@ -896,13 +1492,18 @@ fn remaining(limit: &str, started: &str) -> Result<Duration> {
         .as_secs_f64();
     Ok(duration.saturating_sub(Duration::from_secs_f64((now - start).max(0.0))))
 }
-fn fault_hook(boundary: &str, node: &str) {
+pub(crate) fn fault_hook(boundary: &str, node: &str) {
     #[cfg(feature = "test-hooks")]
     if std::env::var("ACPFLOW_TEST_PAUSE").ok().as_deref() == Some(&format!("{boundary}:{node}")) {
         if let Some(path) = std::env::var_os("ACPFLOW_TEST_MARKER") {
             let _ = std::fs::write(path, b"paused");
         }
         loop {
+            if std::env::var_os("ACPFLOW_TEST_RELEASE")
+                .is_some_and(|path| Path::new(&path).exists())
+            {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
     }

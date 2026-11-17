@@ -145,6 +145,23 @@ pub fn extract_json_final(text: &str, schema: &CompiledSchema) -> (Value, Extrac
 }
 
 impl Envelope {
+    pub fn code(meta: EnvelopeMeta, structured: Value, reason: StopReason) -> Result<Self> {
+        let mut envelope = Self::normalize(
+            meta,
+            String::new(),
+            reason,
+            Usage {
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                cache_read_tokens: Some(0),
+                cache_write_tokens: Some(0),
+            },
+            None,
+        )?;
+        envelope.structured = structured;
+        envelope.structured_provenance = (reason == StopReason::EndTurn).then(|| "code".into());
+        Ok(envelope)
+    }
     pub fn normalize(
         meta: EnvelopeMeta,
         text: String,

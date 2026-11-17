@@ -1,0 +1,782 @@
+//! Code control events and protected ledger projection share Store's transaction.
+#[cfg(test)]
+#[path = "../../tests/support/independent_renew_batch.rs"]
+mod independent_renew_batch;
+
+use super::{
+    frozen::FrozenInputs,
+    ledger::{Ledger, Slice, WorkerIdentity},
+};
+use crate::{
+    Error, Result,
+    definition::Node,
+    event::{self, Event, NewEvent},
+    state::{FlowStatus, NodeStatus},
+    store::{Store, get_flow, get_flow_status, get_node, sql},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
+enum Decision {
+    Success {
+        output_hash: String,
+    },
+    Failed {
+        reason: super::CodeError,
+        output_hash: String,
+    },
+    Cancelled {
+        output_hash: String,
+    },
+    Retry,
+}
+impl Decision {
+    fn terminal(&self) -> bool {
+        !matches!(self, Self::Retry)
+    }
+    fn output_hash(&self) -> Option<&str> {
+        match self {
+            Self::Success { output_hash }
+            | Self::Failed { output_hash, .. }
+            | Self::Cancelled { output_hash } => Some(output_hash),
+            Self::Retry => None,
+        }
+    }
+    fn node_kind(&self) -> Option<&'static str> {
+        match self {
+            Self::Success { .. } => Some("NodeComplete"),
+            Self::Failed { .. } => Some("NodeFailed"),
+            Self::Cancelled { .. } => Some("NodeCancelled"),
+            Self::Retry => None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    Initialize {
+        limit_ms: u64,
+    },
+    Reserve {
+        slice: Slice,
+    },
+    StartEpisode {
+        nonce: String,
+        slices: Vec<Slice>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lifetime: Option<super::lifetime::Identity>,
+    },
+    CloseEpisode {
+        nonce: String,
+        elapsed_ms: u64,
+        request_hash: String,
+        decision: Decision,
+    },
+    RecoverEpisode {
+        nonce: String,
+        decision: Decision,
+    },
+    Own {
+        identity: WorkerIdentity,
+    },
+    Settle {
+        seq: u64,
+        milliseconds: u64,
+        reaped: bool,
+    },
+    Recover,
+}
+impl Action {
+    fn event_id(&self, id: &str, attempt: u32, revision: u64) -> String {
+        match self {
+            Self::CloseEpisode { nonce, .. } | Self::RecoverEpisode { nonce, .. } => {
+                format!("{id}:{attempt}:{}:{nonce}", self.kind())
+            }
+            _ => format!("{id}:{attempt}:{}:{revision}", self.kind()),
+        }
+    }
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Initialize { .. } => "CodeInitialized",
+            Self::Reserve { .. } => "CodeSliceReserved",
+            Self::StartEpisode { .. } => "CodeEpisodeStarted",
+            Self::CloseEpisode { .. } => "CodeEpisodeClosed",
+            Self::RecoverEpisode { .. } => "CodeEpisodeRecovered",
+            Self::Own { .. } => "CodeWorkerOwned",
+            Self::Settle { .. } | Self::Recover => "CodeSliceSettled",
+        }
+    }
+    fn apply(&self, previous: Option<Ledger>) -> Result<Ledger> {
+        if let Self::Initialize { limit_ms } = self {
+            if previous.is_some() {
+                return Err(Error::Transition);
+            }
+            return Ledger::new(*limit_ms);
+        }
+        let mut ledger = previous.ok_or(Error::Corrupt)?;
+        match self {
+            Self::StartEpisode {
+                nonce,
+                slices,
+                lifetime,
+            } => {
+                if ledger.start_episode_with_lifetime(nonce, lifetime.clone())? != *slices {
+                    return Err(Error::Conflict);
+                }
+            }
+            Self::CloseEpisode {
+                nonce,
+                elapsed_ms,
+                decision,
+                ..
+            } => {
+                ledger.close_episode(nonce, *elapsed_ms, decision.terminal())?;
+            }
+            Self::RecoverEpisode { nonce, decision } => {
+                if ledger.episode.as_ref().map(|e| &e.nonce) != Some(nonce) {
+                    return Err(Error::Conflict);
+                }
+                ledger.recover()?;
+                ledger.sealed = decision.terminal();
+                ledger.validate()?;
+            }
+            Self::Reserve { slice } => {
+                if ledger.reserve(&slice.nonce)? != *slice {
+                    return Err(Error::Conflict);
+                }
+            }
+            Self::Own { identity } => ledger.own(identity.clone())?,
+            Self::Settle {
+                seq,
+                milliseconds,
+                reaped,
+            } => ledger.settle(*seq, *milliseconds, *reaped)?,
+            Self::Recover => ledger.recover()?,
+            Self::Initialize { .. } => unreachable!(),
+        }
+        Ok(ledger)
+    }
+}
+struct Row {
+    ledger: Ledger,
+    revision: u64,
+    last_seq: i64,
+}
+fn row(connection: &Connection, id: &str, attempt: u32) -> Result<Option<Row>> {
+    let raw:Option<(String,i64,i64)>=sql(connection.query_row("SELECT ledger_json,revision,last_event_seq FROM code_runs WHERE node_instance_id=?1 AND attempt=?2",params![id,attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional())?;
+    raw.map(|(json, revision, last_seq)| {
+        let ledger: Ledger = event::decode(&json)?;
+        ledger.validate()?;
+        if revision <= 0 {
+            return Err(Error::Corrupt);
+        }
+        Ok(Row {
+            ledger,
+            revision: revision as u64,
+            last_seq,
+        })
+    })
+    .transpose()
+}
+fn hash(ledger: &Ledger) -> Result<String> {
+    Ok(event::digest(event::encode(ledger)?.as_bytes()))
+}
+pub(crate) fn active(connection: &Connection, id: &str, attempt: u32) -> Result<bool> {
+    Ok(row(connection, id, attempt)?.is_some_and(|r| r.ledger.episode.is_some()))
+}
+fn write_row(
+    connection: &Connection,
+    id: &str,
+    attempt: u32,
+    ledger: &Ledger,
+    revision: u64,
+    seq: i64,
+) -> Result<()> {
+    sql(connection.execute("INSERT INTO code_runs(node_instance_id,attempt,ledger_json,revision,last_event_seq) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(node_instance_id,attempt) DO UPDATE SET ledger_json=excluded.ledger_json,revision=excluded.revision,last_event_seq=excluded.last_event_seq",params![id,attempt,event::encode(ledger)?,i64::try_from(revision).map_err(|_|Error::Corrupt)?,seq]))?;
+    Ok(())
+}
+impl Store {
+    pub(crate) fn start_code_episode(
+        &mut self,
+        id: &str,
+        nonce: &str,
+        lifetime: super::lifetime::Identity,
+    ) -> Result<Vec<Slice>> {
+        let mut ledger = self.code_ledger(id)?.ok_or(Error::Corrupt)?;
+        let slices = ledger.start_episode_with_lifetime(nonce, Some(lifetime.clone()))?;
+        self.code_change(
+            id,
+            Action::StartEpisode {
+                nonce: nonce.into(),
+                slices: slices.clone(),
+                lifetime: Some(lifetime),
+            },
+        )?;
+        Ok(slices)
+    }
+    /// Called only after OS identity/reaping confirmation. The builder reads
+    /// cancellation and chooses the ledger and output under the same write lock.
+    pub(crate) fn close_code_episode(
+        &mut self,
+        id: &str,
+        nonce: &str,
+        elapsed_ms: u64,
+        result: super::CodeResult<serde_json::Value>,
+    ) -> Result<super::CodeResult<serde_json::Value>> {
+        let request_hash = event::digest(event::encode(&(nonce, elapsed_ms, &result))?.as_bytes());
+        self.finish_code_episode(id, nonce, Some((elapsed_ms, request_hash, result)))
+    }
+    pub(crate) fn recover_code_episode(
+        &mut self,
+        id: &str,
+    ) -> Result<super::CodeResult<serde_json::Value>> {
+        let ledger = self.code_ledger(id)?.ok_or(Error::Corrupt)?;
+        let nonce = ledger
+            .episode
+            .as_ref()
+            .ok_or(Error::Transition)?
+            .nonce
+            .clone();
+        self.finish_code_episode(id, &nonce, None)
+    }
+    fn finish_code_episode(
+        &mut self,
+        id: &str,
+        nonce: &str,
+        finish: Option<(u64, String, super::CodeResult<serde_json::Value>)>,
+    ) -> Result<super::CodeResult<serde_json::Value>> {
+        use super::CodeError;
+        use crate::envelope::{Envelope, StopReason};
+        let recovery = finish.is_none();
+        let kind = if recovery {
+            "CodeEpisodeRecovered"
+        } else {
+            "CodeEpisodeClosed"
+        };
+        let node = self.node(id)?;
+        let close_id = format!("{}:{}:{kind}:{nonce}", node.id, node.attempt);
+        let built_output = std::cell::RefCell::new(None::<String>);
+        self.apply_events(|tx| {
+            if let Some(existing) = crate::store::find_event(tx, &close_id)? {
+                let previous: Action = serde_json::from_value(existing.payload["code_control"]["change"].clone()).map_err(|_| Error::Corrupt)?;
+                match (&previous, &finish) {
+                    (Action::CloseEpisode { request_hash, .. }, Some((_, requested, _))) if request_hash == requested => return Ok(vec![]),
+                    (Action::RecoverEpisode { .. }, None) => return Ok(vec![]),
+                    _ => return Err(Error::Conflict),
+                }
+            }
+            let node = get_node(tx, id)?;
+            let before = row(tx, id, node.attempt)?.ok_or(Error::Corrupt)?;
+            if before.ledger.episode.as_ref().map(|e| e.nonce.as_str()) != Some(nonce) { return Err(Error::Conflict); }
+            let flow_status = get_flow_status(tx, &node.flow_instance_id)?;
+            let cancelled = matches!(flow_status, FlowStatus::Cancelled | FlowStatus::Failed);
+            if !cancelled && (flow_status != FlowStatus::Running || node.status != NodeStatus::Running) { return Err(Error::Transition); }
+            let mut after = before.ledger.clone();
+            if let Some((elapsed, _, _)) = &finish { after.close_episode(nonce, *elapsed, false)?; } else { after.recover()?; }
+            let outcome = if cancelled { Err(CodeError::Cancelled) }
+                else if let Some((_, _, outcome)) = &finish { outcome.clone() }
+                else if after.available()? == 0 { Err(CodeError::Timeout) }
+                else { Err(CodeError::LeaseLost) };
+            let outcome = if matches!(outcome, Err(CodeError::LeaseLost)) && after.available()? == 0 { Err(CodeError::Timeout) } else { outcome };
+            let stop = match &outcome { Ok(_) => StopReason::EndTurn, Err(CodeError::Cancelled) => StopReason::Cancelled, _ => StopReason::Error };
+            let output = if matches!(outcome, Err(CodeError::LeaseLost)) { None } else {
+                Some(Envelope::code(super::envelope_meta(&node, event::timestamp()), outcome.as_ref().ok().cloned().unwrap_or(serde_json::Value::Null), stop)?)
+            };
+            let encoded = output.as_ref().map(event::encode).transpose()?;
+            let output_hash = encoded.as_ref().map(|o| event::digest(o.as_bytes()));
+            let decision = match &outcome {
+                Ok(_) => Decision::Success { output_hash: output_hash.clone().ok_or(Error::Corrupt)? },
+                Err(CodeError::LeaseLost) => Decision::Retry,
+                Err(CodeError::Cancelled) => Decision::Cancelled { output_hash: output_hash.clone().ok_or(Error::Corrupt)? },
+                Err(reason) => Decision::Failed { reason: *reason, output_hash: output_hash.clone().ok_or(Error::Corrupt)? },
+            };
+            after.sealed = decision.terminal();
+            after.validate()?;
+            let change = match &finish {
+                Some((elapsed, request_hash, _)) => Action::CloseEpisode { nonce: nonce.into(), elapsed_ms: *elapsed, request_hash: request_hash.clone(), decision: decision.clone() },
+                None => Action::RecoverEpisode { nonce: nonce.into(), decision: decision.clone() },
+            };
+            let control = json!({"revision":before.revision+1,"before_hash":hash(&before.ledger)?,"after_hash":hash(&after)?,"change":change});
+            let mut events = vec![NewEvent { event_id:close_id.clone(),flow_instance_id:node.flow_instance_id.clone(),node_instance_id:Some(id.into()),kind:kind.into(),payload:json!({"code_control":control}) }];
+            if let Some(node_kind) = decision.node_kind() {
+                let payload = match &decision {
+                    Decision::Success { .. } => json!({"envelope":output,"output_hash":output_hash}),
+                    Decision::Failed { reason, .. } => json!({"error_class":"permanent","code":"code_error","reason":reason,"output_hash":output_hash}),
+                    _ => json!({"output_hash":output_hash}),
+                };
+                // Envelope is protected state, never copied into the machine
+                // control event. Projection uses this request-local value.
+                events.push(NewEvent { event_id:format!("{id}:{}:{node_kind}", node.attempt),flow_instance_id:node.flow_instance_id,node_instance_id:Some(id.into()),kind:node_kind.into(),payload });
+            }
+            // The protected envelope is carried transiently by the builder,
+            // not stored in control metadata or outbox.
+            *built_output.borrow_mut() = encoded;
+            Ok(events)
+        }, None, |tx, events| {
+            let node = get_node(tx, id)?;
+            let before = row(tx, id, node.attempt)?.ok_or(Error::Corrupt)?;
+            let control = &events[0].payload["code_control"];
+            if control["before_hash"] != hash(&before.ledger)? || control["revision"] != before.revision + 1 { return Err(Error::Conflict); }
+            let action: Action = serde_json::from_value(control["change"].clone()).map_err(|_| Error::Corrupt)?;
+            let after = action.apply(Some(before.ledger))?;
+            if control["after_hash"] != hash(&after)? { return Err(Error::Corrupt); }
+            write_row(tx, id, node.attempt, &after, before.revision + 1, events[0].seq)?;
+            let decision = match &action { Action::CloseEpisode { decision, .. } | Action::RecoverEpisode { decision, .. } => decision, _ => return Err(Error::Corrupt) };
+            if let Some(terminal) = events.get(1) {
+                let encoded = built_output.borrow_mut().take().ok_or(Error::Corrupt)?;
+                if decision.output_hash() != Some(event::digest(encoded.as_bytes()).as_str()) { return Err(Error::Corrupt); }
+                let (status, class) = match decision { Decision::Success { .. } => ("succeeded", None), Decision::Failed { .. } => ("failed", Some("permanent")), Decision::Cancelled { .. } => ("cancelled", None), _ => return Err(Error::Corrupt) };
+                sql(tx.execute("UPDATE node_instances SET status=?2,error_class=?3,output_envelope=?4,finished_at=?5,last_event_seq=?6 WHERE id=?1",params![id,status,class,encoded,terminal.ts,terminal.seq]))?;
+            }
+            Ok(false)
+        })?;
+        let node = self.node(id)?;
+        Ok(match node.status {
+            NodeStatus::Succeeded => Ok(node.output_envelope.ok_or(Error::Corrupt)?.structured),
+            NodeStatus::Failed => {
+                let event =
+                    crate::store::find_event(&self.connection, &close_id)?.ok_or(Error::Corrupt)?;
+                let action: Action =
+                    serde_json::from_value(event.payload["code_control"]["change"].clone())
+                        .map_err(|_| Error::Corrupt)?;
+                match action {
+                    Action::CloseEpisode {
+                        decision: Decision::Failed { reason, .. },
+                        ..
+                    }
+                    | Action::RecoverEpisode {
+                        decision: Decision::Failed { reason, .. },
+                        ..
+                    } => Err(reason),
+                    _ => return Err(Error::Corrupt),
+                }
+            }
+            NodeStatus::Cancelled => Err(CodeError::Cancelled),
+            NodeStatus::Running => Err(CodeError::LeaseLost),
+            _ => return Err(Error::Corrupt),
+        })
+    }
+    pub(crate) fn fail_code(
+        &mut self,
+        id: &str,
+        reason: super::CodeError,
+    ) -> Result<crate::store::ApplyOutcome> {
+        let node = self.node(id)?;
+        if self.code_ledger(id)?.is_some_and(|l| l.episode.is_some()) {
+            return Err(Error::Transition);
+        }
+        let flow = self.flow(&node.flow_instance_id)?;
+        if !flow
+            .definition
+            .definition
+            .nodes
+            .iter()
+            .any(|n| matches!(n,Node::Code(c)if c.id==node.node_id))
+        {
+            return Err(Error::Transition);
+        }
+        let output = crate::envelope::Envelope::code(
+            super::envelope_meta(&node, event::timestamp()),
+            serde_json::Value::Null,
+            crate::envelope::StopReason::Error,
+        )?;
+        let encoded = event::encode(&output)?;
+        let new = NewEvent {
+            event_id: format!("{}:{}:NodeFailed", node.id, node.attempt),
+            flow_instance_id: node.flow_instance_id,
+            node_instance_id: Some(node.id.clone()),
+            kind: "NodeFailed".into(),
+            payload: json!({"error_class":"permanent","code":"code_error","reason":reason,"output_hash":event::digest(encoded.as_bytes())}),
+        };
+        self.apply(new,None,|tx,event|{
+            let node=get_node(tx,id)?;
+            if get_flow(tx,&node.flow_instance_id)?.status.terminal(){return Ok(false);}
+            if node.status!=NodeStatus::Running{return Err(Error::Transition);}
+            sql(tx.execute("UPDATE node_instances SET status='failed',error_class='permanent',output_envelope=?2,finished_at=?3,last_event_seq=?4 WHERE id=?1",params![id,encoded,event.ts,event.seq]))?;
+            Ok(false)
+        })
+    }
+    pub fn code_ledger(&self, id: &str) -> Result<Option<Ledger>> {
+        let node = self.node(id)?;
+        row(&self.connection, id, node.attempt).map(|r| r.map(|r| r.ledger))
+    }
+    pub(crate) fn initialize_code(&mut self, id: &str) -> Result<()> {
+        let node = self.node(id)?;
+        if self.code_ledger(id)?.is_some() {
+            return Ok(());
+        }
+        let flow = self.flow(&node.flow_instance_id)?;
+        let code = flow
+            .definition
+            .definition
+            .nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Code(c) if c.id == node.node_id => Some(c),
+                _ => None,
+            })
+            .ok_or(Error::Transition)?;
+        let frozen: FrozenInputs =
+            event::decode(node.input_snapshot.as_deref().ok_or(Error::Transition)?)?;
+        frozen.validate(code)?;
+        if frozen.preparation_error.is_some() {
+            return Err(Error::Transition);
+        }
+        self.code_change(
+            id,
+            Action::Initialize {
+                limit_ms: code.limits.timeout_ms,
+            },
+        )
+    }
+    pub(crate) fn reserve_code(&mut self, id: &str, nonce: &str) -> Result<Slice> {
+        let mut ledger = self.code_ledger(id)?.ok_or(Error::Corrupt)?;
+        if ledger.episode.is_none() {
+            return Err(Error::Transition);
+        }
+        let slice = ledger.reserve(nonce)?;
+        self.code_change(
+            id,
+            Action::Reserve {
+                slice: slice.clone(),
+            },
+        )?;
+        Ok(slice)
+    }
+    pub(crate) fn own_code(&mut self, id: &str, identity: WorkerIdentity) -> Result<()> {
+        self.code_change(id, Action::Own { identity })
+    }
+    pub(crate) fn renew_code_window(
+        &mut self,
+        id: &str,
+        nonce: &str,
+        expired: &[Slice],
+    ) -> Result<super::CodeResult<Option<Slice>>> {
+        use super::CodeError;
+        if expired.len() > 2 {
+            return Err(Error::Transition);
+        }
+        let result = std::cell::RefCell::new(None);
+        let applied = self.apply_events(
+            |tx| {
+                let node = get_node(tx, id)?;
+                let status = get_flow_status(tx, &node.flow_instance_id)?;
+                if matches!(status, FlowStatus::Cancelled | FlowStatus::Failed) {
+                    *result.borrow_mut() = Some(Err(CodeError::Cancelled));
+                    return Ok(vec![]);
+                }
+                if status != FlowStatus::Running || node.status != NodeStatus::Running {
+                    return Err(Error::Transition);
+                }
+                let before = row(tx, id, node.attempt)?.ok_or(Error::Corrupt)?;
+                before.ledger.validate()?;
+                if before.ledger.sealed
+                    || before.ledger.episode.as_ref().map(|e| e.nonce.as_str()) != Some(nonce)
+                    || expired.iter().enumerate().any(|(index, slice)| {
+                        slice.nonce != nonce || before.ledger.reserved.get(index) != Some(slice)
+                    })
+                {
+                    return Err(Error::Conflict);
+                }
+                let mut preview = before.ledger.clone();
+                let mut actions = Vec::new();
+                for slice in expired {
+                    preview.settle(slice.seq, slice.milliseconds, false)?;
+                    actions.push(Action::Settle {
+                        seq: slice.seq,
+                        milliseconds: slice.milliseconds,
+                        reaped: false,
+                    });
+                }
+                let next = if preview.reserved.len() < 2 && preview.available()? > 0 {
+                    let slice = preview.reserve(nonce)?;
+                    actions.push(Action::Reserve {
+                        slice: slice.clone(),
+                    });
+                    Some(slice)
+                } else {
+                    None
+                };
+                let mut ledger = before.ledger;
+                let mut revision = before.revision;
+                let mut events = Vec::new();
+                for action in actions {
+                    let before_hash = hash(&ledger)?;
+                    let after = action.apply(Some(ledger))?;
+                    revision = revision.checked_add(1).ok_or(Error::Corrupt)?;
+                    events.push(NewEvent {
+                        event_id: action.event_id(id, node.attempt, revision),
+                        flow_instance_id: node.flow_instance_id.clone(),
+                        node_instance_id: Some(id.into()),
+                        kind: action.kind().into(),
+                        payload: json!({"code_control": {
+                            "revision":revision,"before_hash":before_hash,
+                            "after_hash":hash(&after)?,"change":action
+                        }}),
+                    });
+                    ledger = after;
+                }
+                *result.borrow_mut() = Some(Ok(next));
+                Ok(events)
+            },
+            None,
+            |tx, events| {
+                let node = get_node(tx, id)?;
+                let status = get_flow_status(tx, &node.flow_instance_id)?;
+                if matches!(status, FlowStatus::Cancelled | FlowStatus::Failed) {
+                    return Err(CodeError::Cancelled.into());
+                }
+                if status != FlowStatus::Running || node.status != NodeStatus::Running {
+                    return Err(Error::Transition);
+                }
+                for event in events {
+                    let before = row(tx, id, node.attempt)?.ok_or(Error::Corrupt)?;
+                    let control = &event.payload["code_control"];
+                    let revision = before.revision.checked_add(1).ok_or(Error::Corrupt)?;
+                    if control["before_hash"] != hash(&before.ledger)?
+                        || control["revision"] != revision
+                        || before.ledger.episode.as_ref().map(|e| e.nonce.as_str()) != Some(nonce)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    let action: Action = serde_json::from_value(control["change"].clone())
+                        .map_err(|_| Error::Corrupt)?;
+                    if !matches!(
+                        action,
+                        Action::Settle { reaped: false, .. } | Action::Reserve { .. }
+                    ) || event.kind != action.kind()
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    let after = action.apply(Some(before.ledger))?;
+                    if control["after_hash"] != hash(&after)? {
+                        return Err(Error::Corrupt);
+                    }
+                    write_row(tx, id, node.attempt, &after, revision, event.seq)?;
+                }
+                Ok(false)
+            },
+        );
+        match applied {
+            Err(crate::Error::Code(CodeError::Cancelled)) => Ok(Err(CodeError::Cancelled)),
+            Err(error) => Err(error),
+            Ok(_) => result.into_inner().ok_or(Error::Corrupt),
+        }
+    }
+    pub(crate) fn settle_code(
+        &mut self,
+        id: &str,
+        seq: u64,
+        milliseconds: u64,
+        reaped: bool,
+    ) -> Result<()> {
+        self.code_change(
+            id,
+            Action::Settle {
+                seq,
+                milliseconds,
+                reaped,
+            },
+        )
+    }
+    fn code_change(&mut self, id: &str, action: Action) -> Result<()> {
+        let node = self.node(id)?;
+        let before = row(&self.connection, id, node.attempt)?;
+        let before_hash = before.as_ref().map(|r| hash(&r.ledger)).transpose()?;
+        let revision = before.as_ref().map_or(1, |r| r.revision + 1);
+        let after = action.apply(before.map(|r| r.ledger))?;
+        let control = json!({"revision":revision,"before_hash":before_hash,"after_hash":hash(&after)?,"change":action});
+        let new = NewEvent {
+            event_id: format!("{}:{}:{}:{revision}", node.id, node.attempt, action.kind()),
+            flow_instance_id: node.flow_instance_id,
+            node_instance_id: Some(node.id.clone()),
+            kind: action.kind().into(),
+            payload: json!({"code_control":control}),
+        };
+        self.apply(new,None,|tx,event|{
+            let node=get_node(tx,id)?;
+            let status=get_flow_status(tx,&node.flow_instance_id)?;
+            let settling=matches!(action,Action::Settle{..}|Action::Recover);
+            if !settling && (node.status!=NodeStatus::Running||status!=FlowStatus::Running){return Err(Error::Transition);}
+            let current=row(tx,id,node.attempt)?;
+            if current.as_ref().map(|r|hash(&r.ledger)).transpose()?!=before_hash || current.as_ref().map_or(1,|r|r.revision+1)!=revision{return Err(Error::Conflict);}
+            let encoded=event::encode(&after)?;
+            sql(tx.execute("INSERT INTO code_runs(node_instance_id,attempt,ledger_json,revision,last_event_seq) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(node_instance_id,attempt) DO UPDATE SET ledger_json=excluded.ledger_json,revision=excluded.revision,last_event_seq=excluded.last_event_seq",params![id,node.attempt,encoded,i64::try_from(revision).map_err(|_|Error::Corrupt)?,event.seq]))?;
+            Ok(false)
+        })?;
+        Ok(())
+    }
+}
+
+pub(crate) fn verify(store: &Store, flow_id: &str, events: &[Event]) -> Result<()> {
+    let flow = store.flow(flow_id)?;
+    if !flow
+        .definition
+        .definition
+        .nodes
+        .iter()
+        .any(|n| matches!(n, Node::Code(_)))
+    {
+        if events.iter().any(|e| {
+            matches!(
+                e.kind.as_str(),
+                "CodeInitialized"
+                    | "CodeSliceReserved"
+                    | "CodeWorkerOwned"
+                    | "CodeSliceSettled"
+                    | "CodeEpisodeStarted"
+                    | "CodeEpisodeClosed"
+                    | "CodeEpisodeRecovered"
+            )
+        }) {
+            return Err(Error::Corrupt);
+        }
+        if store.schema_version >= 4 {
+            let count: i64 = sql(store.connection.query_row("SELECT COUNT(*) FROM code_runs c JOIN node_instances n ON n.id=c.node_instance_id WHERE n.flow_instance_id=?1",[flow_id],|r|r.get(0)))?;
+            if count != 0 {
+                return Err(Error::Corrupt);
+            }
+        }
+        return Ok(());
+    }
+    let mut expected: BTreeMap<(String, u32), (Ledger, u64, i64)> = BTreeMap::new();
+    for event in events.iter().filter(|e| {
+        matches!(
+            e.kind.as_str(),
+            "CodeInitialized"
+                | "CodeSliceReserved"
+                | "CodeWorkerOwned"
+                | "CodeSliceSettled"
+                | "CodeEpisodeStarted"
+                | "CodeEpisodeClosed"
+                | "CodeEpisodeRecovered"
+        )
+    }) {
+        let id = event.node_instance_id.as_deref().ok_or(Error::Corrupt)?;
+        let node = store.node(id)?;
+        let code = flow
+            .definition
+            .definition
+            .nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Code(c) if c.id == node.node_id => Some(c),
+                _ => None,
+            })
+            .ok_or(Error::Corrupt)?;
+        let control = &event.payload["code_control"];
+        let change: Action =
+            serde_json::from_value(control["change"].clone()).map_err(|_| Error::Corrupt)?;
+        let key = (id.to_string(), node.attempt);
+        let previous = expected.remove(&key);
+        let revision = previous.as_ref().map_or(1, |(_, r, _)| r + 1);
+        let expected_before = previous
+            .as_ref()
+            .map(|(ledger, _, _)| hash(ledger))
+            .transpose()?;
+        if event.kind != change.kind()
+            || event.event_id != change.event_id(id, node.attempt, revision)
+            || control["revision"] != revision
+            || control["before_hash"]
+                != serde_json::to_value(expected_before).map_err(|_| Error::Corrupt)?
+        {
+            return Err(Error::Corrupt);
+        }
+        let next = change
+            .apply(previous.map(|(l, _, _)| l))
+            .map_err(|_| Error::Corrupt)?;
+        if next.limit_ms != code.limits.timeout_ms || control["after_hash"] != hash(&next)? {
+            return Err(Error::Corrupt);
+        }
+        if let Action::CloseEpisode { decision, .. } | Action::RecoverEpisode { decision, .. } =
+            &change
+        {
+            if let Some(kind) = decision.node_kind() {
+                let terminal = events
+                    .iter()
+                    .find(|e| e.seq == event.seq + 1)
+                    .ok_or(Error::Corrupt)?;
+                if terminal.kind != kind
+                    || terminal.event_id != format!("{id}:{}:{kind}", node.attempt)
+                    || terminal.node_instance_id.as_deref() != Some(id)
+                    || terminal.payload["output_hash"].as_str() != decision.output_hash()
+                {
+                    return Err(Error::Corrupt);
+                }
+            } else if next.available()? == 0 {
+                return Err(Error::Corrupt);
+            }
+        }
+        expected.insert(key, (next, revision, event.seq));
+    }
+    let mut query=sql(store.connection.prepare("SELECT c.node_instance_id,c.attempt FROM code_runs c JOIN node_instances n ON n.id=c.node_instance_id WHERE n.flow_instance_id=?1"))?;
+    let keys = sql(query.query_map([flow_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+    }))?
+    .collect::<std::result::Result<Vec<_>, _>>()
+    .map_err(|_| Error::Storage)?;
+    if keys.len() != expected.len() {
+        return Err(Error::Corrupt);
+    }
+    for (id, attempt) in keys {
+        let (ledger, revision, last) = expected
+            .remove(&(id.clone(), attempt))
+            .ok_or(Error::Corrupt)?;
+        let actual = row(&store.connection, &id, attempt)?.ok_or(Error::Corrupt)?;
+        if actual.ledger != ledger || actual.revision != revision || actual.last_seq != last {
+            return Err(Error::Corrupt);
+        }
+    }
+    for node in store.nodes(flow_id)? {
+        if let Some(code) = flow
+            .definition
+            .definition
+            .nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Code(c) if c.id == node.node_id => Some(c),
+                _ => None,
+            })
+            && let Some(snapshot) = &node.input_snapshot
+        {
+            let frozen: FrozenInputs = event::decode(snapshot)?;
+            if flow.status.terminal()
+                || matches!(
+                    node.status,
+                    NodeStatus::Succeeded
+                        | NodeStatus::Failed
+                        | NodeStatus::Cancelled
+                        | NodeStatus::Skipped
+                )
+            {
+                frozen.validate_audit(code)?;
+            } else {
+                frozen.validate(code)?;
+            }
+            if node.status == NodeStatus::Succeeded && store.code_ledger(&node.id)?.is_none() {
+                return Err(Error::Corrupt);
+            }
+            if flow.definition.code_executor.as_deref() == Some(super::EXECUTOR_VERSION)
+                && let Some(ledger) = store.code_ledger(&node.id)?
+            {
+                if node.status == NodeStatus::Succeeded && !ledger.sealed {
+                    return Err(Error::Corrupt);
+                }
+                if ledger.sealed
+                    && !matches!(
+                        node.status,
+                        NodeStatus::Succeeded | NodeStatus::Failed | NodeStatus::Cancelled
+                    )
+                {
+                    return Err(Error::Corrupt);
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -59,6 +59,7 @@ type ProjectionHook = Box<dyn FnOnce(&Transaction<'_>) + Send>;
 pub struct Store {
     pub(crate) connection: Connection,
     path: PathBuf,
+    pub(crate) schema_version: i32,
     #[cfg(feature = "test-hooks")]
     before_projection: Option<ProjectionHook>,
 }
@@ -153,6 +154,14 @@ fn flow_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FlowInstance> {
 pub(crate) fn get_flow(connection: &Connection, id: &str) -> Result<FlowInstance> {
     sql(connection.query_row("SELECT id,def_id,def_version,definition_snapshot,input,workspace,status,current_node_ids,started_at,contract_version FROM flow_instances WHERE id=?1",[id],flow_row))
 }
+pub(crate) fn get_flow_status(connection: &Connection, id: &str) -> Result<FlowStatus> {
+    let status: String = sql(connection.query_row(
+        "SELECT status FROM flow_instances WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    ))?;
+    serde_json::from_value(Value::String(status)).map_err(|_| Error::Corrupt)
+}
 fn get_drivable_flow(connection: &Connection, id: &str) -> Result<FlowInstance> {
     let flow = get_flow(connection, id)?;
     if !flow.status.terminal() && flow.status != FlowStatus::Running {
@@ -192,8 +201,159 @@ pub(crate) fn get_node(connection: &Connection, id: &str) -> Result<NodeInstance
     sql(connection.query_row("SELECT id,flow_instance_id,node_id,attempt,status,input_snapshot,output_envelope,resume_token,error_class,started_at,finished_at,progress_snapshot FROM node_instances WHERE id=?1",[id],node_row))
 }
 
+fn append_uncommitted(
+    tx: &Transaction<'_>,
+    new: &NewEvent,
+    create_secrets: Option<&[String]>,
+) -> Result<Event> {
+    if new.event_id.is_empty()
+        || new.event_id.len() > 512
+        || new.kind.is_empty()
+        || !new.payload.is_object()
+    {
+        return Err(Error::Transition);
+    }
+    if let Some(id) = &new.node_instance_id {
+        let node = get_node(tx, id)?;
+        if node.flow_instance_id != new.flow_instance_id {
+            return Err(Error::Transition);
+        }
+        if [
+            "NodeStart",
+            "NodeComplete",
+            "NodeCancelled",
+            "NodeFailed",
+            "RetryScheduled",
+            "SessionReady",
+            "EdgeSelected",
+        ]
+        .contains(&new.kind.as_str())
+        {
+            let expected = format!("{}:{}:{}", node.id, node.attempt, new.kind);
+            let valid = if new.kind == "SessionReady" {
+                new.event_id.starts_with(&(expected + ":"))
+            } else {
+                new.event_id == expected
+            };
+            if !valid {
+                return Err(Error::Conflict);
+            }
+        }
+    }
+    let code_control = matches!(
+        new.kind.as_str(),
+        "CodeInitialized"
+            | "CodeSliceReserved"
+            | "CodeWorkerOwned"
+            | "CodeSliceSettled"
+            | "CodeEpisodeStarted"
+            | "CodeEpisodeClosed"
+            | "CodeEpisodeRecovered"
+    );
+    // These internal events contain only typed machine control metadata,
+    // restored exactly below. Do not decode the entire frozen schema/input
+    // on every 25ms renewal; it can starve its own authorization window.
+    let (audit_only, secrets) = if code_control {
+        (
+            get_flow_status(tx, &new.flow_instance_id)?.terminal()
+                && !matches!(
+                    new.kind.as_str(),
+                    "CodeEpisodeClosed" | "CodeEpisodeRecovered"
+                ),
+            Vec::new(),
+        )
+    } else {
+        let audit_only = create_secrets.is_none()
+            && new.kind != "NodeCancelled"
+            && get_flow(tx, &new.flow_instance_id)?.status.terminal();
+        let secrets = match create_secrets {
+            Some(s) => s.to_vec(),
+            None => event::secret_values(&get_flow(tx, &new.flow_instance_id)?.input),
+        };
+        (audit_only, secrets)
+    };
+    let previous: Option<(i64, String)> = sql(tx
+        .query_row(
+            "SELECT seq,hash FROM event_log ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional())?;
+    let (seq, prev_hash) = previous
+        .map(|(n, h)| (n + 1, h))
+        .unwrap_or((1, event::GENESIS.into()));
+    let mut payload = event::redact(&new.payload, &secrets);
+    // These values are engine-generated control metadata, not model text.
+    // Masking a short credential must not corrupt a digest or a route ID.
+    let control_keys: &[&str] = match new.kind.as_str() {
+        "Start" => &[
+            "def_version",
+            "input_hash",
+            "snapshot_hash",
+            "workspace_hash",
+            "entry",
+        ],
+        "NodeStart" => &["input_hash"],
+        "NodeComplete" | "NodeCancelled" => &["output_hash"],
+        "NodeFailed" => &["error_class", "output_hash"],
+        "CancelRequested" | "FlowFailed" => &["code_cancel_version", "deferred_code_ids"],
+        "RetryScheduled" => &["next_attempt"],
+        "EdgeSelected" => &["to"],
+        "SessionReady" => &["generation", "owner_hash"],
+        "node_progress" | "session_update" => &["progress_hash", "attempt", "turn_id"],
+        "usage_update" => &["attempt", "turn_id", "source"],
+        "prompt_dispatch" => &["attempt", "turn_id"],
+        "HumanRequested" => &["request_id", "request_hash", "request_kind", "generation"],
+        "HumanInput" => &["request_id", "approved", "decision_hash", "has_comment"],
+        "HumanResumed" | "PermissionConsumed" => &["request_id"],
+        "CodeInitialized"
+        | "CodeSliceReserved"
+        | "CodeWorkerOwned"
+        | "CodeSliceSettled"
+        | "CodeEpisodeStarted"
+        | "CodeEpisodeClosed"
+        | "CodeEpisodeRecovered" => &["code_control"],
+        _ => &[],
+    };
+    for key in control_keys {
+        if let Some(value) = new.payload.get(key) {
+            payload[*key] = value.clone();
+        }
+    }
+    if audit_only && let Some(object) = payload.as_object_mut() {
+        object.insert("_engine_audit_only".into(), Value::Bool(true));
+    }
+    let mut event = Event {
+        seq,
+        event_id: new.event_id.clone(),
+        prev_hash,
+        hash: String::new(),
+        content_hash: new.content_hash()?,
+        ts: event::timestamp(),
+        flow_instance_id: new.flow_instance_id.clone(),
+        node_instance_id: new.node_instance_id.clone(),
+        kind: new.kind.clone(),
+        payload,
+    };
+    event.hash = event.calculate_hash()?;
+    sql(tx.execute("INSERT INTO event_log(seq,event_id,prev_hash,hash,content_hash,ts,flow_instance_id,node_instance_id,kind,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![event.seq,event.event_id,event.prev_hash,event.hash,event.content_hash,event.ts,event.flow_instance_id,event.node_instance_id,event.kind,event::encode(&event.payload)?]))?;
+    Ok(event)
+}
+
 impl Store {
+    pub(crate) fn code_lifetime_path(&self, nonce: &str) -> Result<PathBuf> {
+        crate::code::lifetime::path(&self.path, nonce)
+    }
     pub fn open(path: &Path) -> Result<Self> {
+        if path.exists() {
+            let probe = sql(Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ))?;
+            sql(probe.busy_timeout(Duration::from_secs(5)))?;
+            crate::code::compat::preflight(&probe, true)?;
+        }
+        crate::engine::fault_hook("code-migration-prechecked", "database");
         let connection = sql(Connection::open(path))?;
         sql(connection.busy_timeout(Duration::from_secs(5)))?;
         sql(connection.execute_batch("PRAGMA foreign_keys=ON;"))?;
@@ -201,9 +361,10 @@ impl Store {
         sql(connection.execute_batch("PRAGMA synchronous=FULL;"))?;
         sql(connection.execute_batch("BEGIN IMMEDIATE"))?;
         let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-        if version > 3 {
+        if version > 5 {
             return Err(Error::Corrupt);
         }
+        crate::code::compat::preflight(&connection, true)?;
         if version == 0 {
             sql(connection.execute_batch(include_str!("../migrations/001_initial.sql")))?;
         }
@@ -213,15 +374,45 @@ impl Store {
         if version < 3 {
             sql(connection.execute_batch(include_str!("../migrations/003_m2_core.sql")))?;
         }
+        if version < 4 {
+            sql(connection.execute_batch(include_str!("../migrations/004_code.sql")))?;
+        }
+        if version < 5 {
+            sql(connection.execute_batch(include_str!("../migrations/005_code_episodes.sql")))?;
+        }
         sql(connection.execute_batch("COMMIT"))?;
         let result = Self {
             connection,
             path: path.canonicalize().map_err(|_| Error::Storage)?,
+            schema_version: 5,
             #[cfg(feature = "test-hooks")]
             before_projection: None,
         };
         result.verify_chain()?;
         Ok(result)
+    }
+    /// Observer commands must not upgrade an old executor's database just to
+    /// display its history. OS read-only mode also guards accidental SQL writes.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let connection = sql(Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ))?;
+        sql(connection.busy_timeout(Duration::from_secs(5)))?;
+        let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+        if !(1..=5).contains(&version) {
+            return Err(Error::Corrupt);
+        }
+        crate::code::compat::preflight(&connection, false)?;
+        let store = Self {
+            connection,
+            path: path.canonicalize().map_err(|_| Error::Storage)?,
+            schema_version: version,
+            #[cfg(feature = "test-hooks")]
+            before_projection: None,
+        };
+        store.verify_chain()?;
+        Ok(store)
     }
     pub fn lock_flow(&self, id: &str) -> Result<DriverLock> {
         if !id_valid(id) {
@@ -250,6 +441,9 @@ impl Store {
     pub fn flow(&self, id: &str) -> Result<FlowInstance> {
         get_flow(&self.connection, id)
     }
+    pub(crate) fn flow_status(&self, id: &str) -> Result<FlowStatus> {
+        get_flow_status(&self.connection, id)
+    }
     pub fn latest_sequence(&self) -> Result<i64> {
         sql(self
             .connection
@@ -264,6 +458,9 @@ impl Store {
         sql(sql(stmt.query_map([seq], event_row))?.collect())
     }
     pub fn node(&self, id: &str) -> Result<NodeInstance> {
+        if self.schema_version < 2 {
+            return sql(self.connection.query_row("SELECT id,flow_instance_id,node_id,attempt,status,input_snapshot,output_envelope,resume_token,error_class,started_at,finished_at,NULL FROM node_instances WHERE id=?1",[id],node_row));
+        }
         get_node(&self.connection, id)
     }
     pub fn flows(&self) -> Result<Vec<FlowInstance>> {
@@ -271,7 +468,12 @@ impl Store {
         sql(sql(stmt.query_map([], flow_row))?.collect())
     }
     pub fn nodes(&self, flow: &str) -> Result<Vec<NodeInstance>> {
-        let mut stmt=sql(self.connection.prepare("SELECT id,flow_instance_id,node_id,attempt,status,input_snapshot,output_envelope,resume_token,error_class,started_at,finished_at,progress_snapshot FROM node_instances WHERE flow_instance_id=?1 ORDER BY id"))?;
+        let progress = if self.schema_version < 2 {
+            "NULL"
+        } else {
+            "progress_snapshot"
+        };
+        let mut stmt=sql(self.connection.prepare(&format!("SELECT id,flow_instance_id,node_id,attempt,status,input_snapshot,output_envelope,resume_token,error_class,started_at,finished_at,{progress} FROM node_instances WHERE flow_instance_id=?1 ORDER BY id")))?;
         sql(sql(stmt.query_map([flow], node_row))?.collect())
     }
     pub fn events(&self, flow: Option<&str>) -> Result<Vec<Event>> {
@@ -340,7 +542,9 @@ impl Store {
         {
             return Err(Error::Corrupt);
         }
-        crate::outbox::verify(&self.connection)?;
+        if self.schema_version >= 3 {
+            crate::outbox::verify(&self.connection)?;
+        }
         let mut foreign_keys = sql(self.connection.prepare("PRAGMA foreign_key_check"))?;
         if sql(foreign_keys.query([]))?
             .next()
@@ -360,20 +564,73 @@ impl Store {
         create_secrets: Option<Vec<String>>,
         project: impl FnOnce(&Transaction<'_>, &Event) -> Result<bool>,
     ) -> Result<ApplyOutcome> {
-        if new.event_id.is_empty()
-            || new.event_id.len() > 512
-            || new.kind.is_empty()
-            || !new.payload.is_object()
+        self.apply_events(
+            |_| Ok(vec![new]),
+            create_secrets,
+            |tx, events| project(tx, &events[0]),
+        )
+    }
+    /// Prepare, append, project and enqueue the whole batch under one write
+    /// transaction. In particular cancellation is read before choosing results.
+    pub(crate) fn apply_events(
+        &mut self,
+        build: impl FnOnce(&Transaction<'_>) -> Result<Vec<NewEvent>>,
+        create_secrets: Option<Vec<String>>,
+        project: impl FnOnce(&Transaction<'_>, &[Event]) -> Result<bool>,
+    ) -> Result<ApplyOutcome> {
+        #[cfg(feature = "test-hooks")]
+        let hook = self.before_projection.take();
+        #[cfg(feature = "test-hooks")]
+        crate::code::diagnostics::transaction_point(
+            crate::code::diagnostics::Point::BeginEnter,
+            0,
+            0,
+        );
+        let tx_result = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate);
+        #[cfg(feature = "test-hooks")]
+        crate::code::diagnostics::transaction_point(
+            crate::code::diagnostics::Point::BeginReturn,
+            u64::from(tx_result.is_ok()),
+            0,
+        );
+        let tx = sql(tx_result)?;
+        let batch = build(&tx)?;
+        if batch.is_empty() {
+            return Ok(ApplyOutcome {
+                inserted: false,
+                drive: false,
+            });
+        }
+        if batch
+            .iter()
+            .any(|e| e.flow_instance_id != batch[0].flow_instance_id)
         {
             return Err(Error::Transition);
         }
-        #[cfg(feature = "test-hooks")]
-        let hook = self.before_projection.take();
-        let tx = sql(self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate))?;
-        if let Some(existing) = find_event(&tx, &new.event_id)? {
-            return if existing.same_content(&new) {
+        let mut duplicates = 0;
+        let mut ids = std::collections::BTreeSet::new();
+        for new in &batch {
+            if new.event_id.is_empty()
+                || new.event_id.len() > 512
+                || new.kind.is_empty()
+                || !new.payload.is_object()
+            {
+                return Err(Error::Transition);
+            }
+            if !ids.insert(&new.event_id) {
+                return Err(Error::Conflict);
+            }
+            if let Some(existing) = find_event(&tx, &new.event_id)? {
+                if !existing.same_content(new) {
+                    return Err(Error::Conflict);
+                }
+                duplicates += 1;
+            }
+        }
+        if duplicates != 0 {
+            return if duplicates == batch.len() {
                 Ok(ApplyOutcome {
                     inserted: false,
                     drive: false,
@@ -382,103 +639,73 @@ impl Store {
                 Err(Error::Conflict)
             };
         }
-        if let Some(id) = &new.node_instance_id {
-            let node = get_node(&tx, id)?;
-            if node.flow_instance_id != new.flow_instance_id {
-                return Err(Error::Transition);
-            }
-            if [
-                "NodeStart",
-                "NodeComplete",
-                "NodeFailed",
-                "RetryScheduled",
-                "SessionReady",
-                "EdgeSelected",
-            ]
-            .contains(&new.kind.as_str())
-            {
-                let expected = format!("{}:{}:{}", node.id, node.attempt, new.kind);
-                let valid = if new.kind == "SessionReady" {
-                    new.event_id.starts_with(&(expected + ":"))
-                } else {
-                    new.event_id == expected
-                };
-                if !valid {
-                    return Err(Error::Conflict);
-                }
-            }
-        }
-        let audit_only =
-            create_secrets.is_none() && get_flow(&tx, &new.flow_instance_id)?.status.terminal();
-        let secrets = match create_secrets {
-            Some(s) => s,
-            None => event::secret_values(&get_flow(&tx, &new.flow_instance_id)?.input),
-        };
-        let previous: Option<(i64, String)> = sql(tx
-            .query_row(
-                "SELECT seq,hash FROM event_log ORDER BY seq DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional())?;
-        let (seq, prev_hash) = previous
-            .map(|(n, h)| (n + 1, h))
-            .unwrap_or((1, event::GENESIS.into()));
-        let mut payload = event::redact(&new.payload, &secrets);
-        // These values are engine-generated control metadata, not model text.
-        // Masking a short credential must not corrupt a digest or a route ID.
-        let control_keys: &[&str] = match new.kind.as_str() {
-            "Start" => &[
-                "def_version",
-                "input_hash",
-                "snapshot_hash",
-                "workspace_hash",
-                "entry",
-            ],
-            "NodeStart" => &["input_hash"],
-            "NodeComplete" => &["output_hash"],
-            "NodeFailed" => &["error_class"],
-            "RetryScheduled" => &["next_attempt"],
-            "EdgeSelected" => &["to"],
-            "SessionReady" => &["generation", "owner_hash"],
-            "node_progress" | "session_update" => &["progress_hash", "attempt", "turn_id"],
-            "usage_update" => &["attempt", "turn_id", "source"],
-            "prompt_dispatch" => &["attempt", "turn_id"],
-            "HumanRequested" => &["request_id", "request_hash", "request_kind", "generation"],
-            "HumanInput" => &["request_id", "approved", "decision_hash", "has_comment"],
-            "HumanResumed" | "PermissionConsumed" => &["request_id"],
-            _ => &[],
-        };
-        for key in control_keys {
-            if let Some(value) = new.payload.get(key) {
-                payload[*key] = value.clone();
-            }
-        }
-        if audit_only && let Some(object) = payload.as_object_mut() {
-            object.insert("_engine_audit_only".into(), Value::Bool(true));
-        }
-        let mut event = Event {
-            seq,
-            event_id: new.event_id.clone(),
-            prev_hash,
-            hash: String::new(),
-            content_hash: new.content_hash()?,
-            ts: event::timestamp(),
-            flow_instance_id: new.flow_instance_id.clone(),
-            node_instance_id: new.node_instance_id.clone(),
-            kind: new.kind.clone(),
-            payload,
-        };
-        event.hash = event.calculate_hash()?;
-        sql(tx.execute("INSERT INTO event_log(seq,event_id,prev_hash,hash,content_hash,ts,flow_instance_id,node_instance_id,kind,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![event.seq,event.event_id,event.prev_hash,event.hash,event.content_hash,event.ts,event.flow_instance_id,event.node_instance_id,event.kind,event::encode(&event.payload)?]))?;
+        let events = batch
+            .iter()
+            .map(|new| append_uncommitted(&tx, new, create_secrets.as_deref()))
+            .collect::<Result<Vec<_>>>()?;
         #[cfg(feature = "test-hooks")]
         if let Some(hook) = hook {
             hook(&tx);
         }
-        let drive = project(&tx, &event)?;
-        crate::outbox::enqueue(&tx, &event)?;
-        sql(tx.execute("UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1",params![event.flow_instance_id,event.seq,event.hash,event.ts]))?;
-        sql(tx.commit())?;
+        let drive = project(&tx, &events)?;
+        for event in &events {
+            crate::outbox::enqueue(&tx, event)?;
+            sql(tx.execute("UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1", params![event.flow_instance_id,event.seq,event.hash,event.ts]))?;
+        }
+        #[cfg(feature = "test-hooks")]
+        crate::code::diagnostics::transaction_point(
+            crate::code::diagnostics::Point::CommitEnter,
+            0,
+            0,
+        );
+        if let Some(first) = events.first()
+            && let Some(node) = &first.node_instance_id
+        {
+            match first.kind.as_str() {
+                "CodeEpisodeStarted" => {
+                    crate::engine::fault_hook("code-episode-start-precommit", node)
+                }
+                "CodeEpisodeClosed" => {
+                    crate::engine::fault_hook("code-episode-close-precommit", node)
+                }
+                "CodeEpisodeRecovered" => {
+                    crate::engine::fault_hook("code-episode-recover-precommit", node)
+                }
+                _ => {}
+            }
+        }
+        let committed = tx.commit();
+        #[cfg(feature = "test-hooks")]
+        crate::code::diagnostics::transaction_point(
+            crate::code::diagnostics::Point::CommitReturn,
+            if committed.is_ok() { 1 } else { 2 },
+            0,
+        );
+        sql(committed)?;
+        if events
+            .first()
+            .is_some_and(|e| e.kind == "CodeEpisodeClosed")
+            && events.iter().any(|e| e.kind == "NodeComplete")
+            && let Some(node) = events[0].node_instance_id.as_deref()
+        {
+            crate::engine::fault_hook("code-success-close-postcommit", node);
+        }
+        if let Some(first) = events.first()
+            && let Some(node) = &first.node_instance_id
+        {
+            match first.kind.as_str() {
+                "CodeEpisodeStarted" => {
+                    crate::engine::fault_hook("code-episode-start-postcommit", node)
+                }
+                "CodeEpisodeClosed" => {
+                    crate::engine::fault_hook("code-episode-close-postcommit", node)
+                }
+                "CodeEpisodeRecovered" => {
+                    crate::engine::fault_hook("code-episode-recover-postcommit", node)
+                }
+                _ => {}
+            }
+        }
         Ok(ApplyOutcome {
             inserted: true,
             drive,
@@ -606,6 +833,33 @@ impl Store {
     }
     pub fn complete_node(&mut self, id: &str, output: &Envelope) -> Result<ApplyOutcome> {
         let node = self.node(id)?;
+        if self
+            .flow(&node.flow_instance_id)?
+            .definition
+            .definition
+            .nodes
+            .iter()
+            .any(|n| matches!(n,crate::definition::Node::Code(c)if c.id==node.node_id))
+        {
+            let ledger = self.code_ledger(id)?.ok_or(Error::Corrupt)?;
+            if ledger.owner.is_some()
+                || !ledger.sealed
+                || !ledger.reserved.is_empty()
+                || !output.text.is_empty()
+                || output.stop_reason != crate::envelope::StopReason::EndTurn
+                || output.structured_provenance.as_deref() != Some("code")
+                || !output.artifacts.is_empty()
+                || output.usage
+                    != (crate::envelope::Usage {
+                        input_tokens: Some(0),
+                        output_tokens: Some(0),
+                        cache_read_tokens: Some(0),
+                        cache_write_tokens: Some(0),
+                    })
+            {
+                return Err(Error::Transition);
+            }
+        }
         let approval = self
             .flow(&node.flow_instance_id)?
             .definition
@@ -712,7 +966,7 @@ impl Store {
                     params![id, NodeStatus::Succeeded.as_str(), event.seq],
                 ))?;
             }
-            let loaded = LoadedDefinition::from_frozen(flow.definition)?;
+            let loaded = LoadedDefinition::from_frozen_audit(flow.definition)?;
             if !loaded
                 .definition
                 .edges
@@ -747,6 +1001,10 @@ impl Store {
         if !matches!(status, FlowStatus::Failed | FlowStatus::Cancelled) {
             return Err(Error::Transition);
         }
+        if self.flow(id)?.definition.code_executor.as_deref() == Some(crate::code::EXECUTOR_VERSION)
+        {
+            return self.terminate_code_flow(id, status, reason);
+        }
         let kind = if status == FlowStatus::Cancelled {
             "CancelRequested"
         } else {
@@ -757,14 +1015,74 @@ impl Store {
             flow_instance_id: id.into(),
             node_instance_id: None,
             kind: kind.into(),
-            payload: json!({"reason":reason}),
+            payload: if self.flow(id)?.definition.code_executor.is_some() {
+                json!({"reason":reason,"code_cancel_version":1})
+            } else {
+                json!({"reason":reason})
+            },
         };
-        self.apply(new,None,|tx,_event|{
+        self.apply(new,None,|tx,event|{
             let flow=get_flow(tx,id)?;if flow.status.terminal(){return Ok(false);}
             if !flow.status.allows(status){return Err(Error::Transition);}
+            if flow.definition.code_executor.is_some() {
+                let code_ids=flow.definition.definition.nodes.iter().filter_map(|n|match n{crate::definition::Node::Code(c)=>Some(c.id.as_str()),_=>None}).collect::<std::collections::BTreeSet<_>>();
+                let mut query=sql(tx.prepare("SELECT id FROM node_instances WHERE flow_instance_id=?1 AND status IN ('pending','running')"))?;
+                let ids=sql(query.query_map([id],|r|r.get::<_,String>(0)))?.collect::<std::result::Result<Vec<_>,_>>().map_err(|_|Error::Storage)?;
+                for instance_id in ids {
+                    let instance=get_node(tx,&instance_id)?;
+                    if code_ids.contains(instance.node_id.as_str()) {
+                        let output=Envelope::code(crate::code::envelope_meta(&instance,event.ts.clone()),Value::Null,crate::envelope::StopReason::Cancelled)?;
+                        sql(tx.execute("UPDATE node_instances SET output_envelope=?2 WHERE id=?1",params![instance_id,event::encode(&output)?]))?;
+                    }
+                }
+            }
             sql(tx.execute("UPDATE node_instances SET status=?2 WHERE flow_instance_id=?1 AND status IN (?3,?4,?5)",params![id,NodeStatus::Cancelled.as_str(),NodeStatus::Pending.as_str(),NodeStatus::Running.as_str(),NodeStatus::AwaitingHuman.as_str()]))?;
             sql(tx.execute("UPDATE human_requests SET status='cancelled' WHERE node_instance_id IN (SELECT id FROM node_instances WHERE flow_instance_id=?1) AND status IN ('pending','decided')",[id]))?;
             sql(tx.execute("UPDATE flow_instances SET status=?2,current_node_ids='[]' WHERE id=?1",params![id,status.as_str()]))?;Ok(false)
+        })
+    }
+    fn terminate_code_flow(
+        &mut self,
+        id: &str,
+        status: FlowStatus,
+        reason: &str,
+    ) -> Result<ApplyOutcome> {
+        let kind = if status == FlowStatus::Cancelled {
+            "CancelRequested"
+        } else {
+            "FlowFailed"
+        };
+        self.apply_events(|tx| {
+            let flow = get_flow(tx, id)?;
+            if flow.status.terminal() { return Ok(vec![]); }
+            if !flow.status.allows(status) { return Err(Error::Transition); }
+            let code_ids = flow.definition.definition.nodes.iter().filter_map(|n| match n { crate::definition::Node::Code(c) => Some(c.id.as_str()), _ => None }).collect::<std::collections::BTreeSet<_>>();
+            let mut query = sql(tx.prepare("SELECT id,attempt,node_id FROM node_instances WHERE flow_instance_id=?1 AND status='running'"))?;
+            let candidates = sql(query.query_map([id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,String>(2)?))))?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|Error::Storage)?;
+            let mut deferred = Vec::new();
+            for (instance, attempt, node_id) in candidates {
+                if code_ids.contains(node_id.as_str()) && crate::code::journal::active(tx, &instance, attempt)? { deferred.push(instance); }
+            }
+            Ok(vec![NewEvent { event_id:format!("{id}:{kind}"),flow_instance_id:id.into(),node_instance_id:None,kind:kind.into(),payload:json!({"reason":reason,"code_cancel_version":2,"deferred_code_ids":deferred}) }])
+        }, None, |tx, events| {
+            let event = &events[0];
+            let flow = get_flow(tx, id)?;
+            let deferred: Vec<String> = serde_json::from_value(event.payload["deferred_code_ids"].clone()).map_err(|_|Error::Corrupt)?;
+            let code_ids = flow.definition.definition.nodes.iter().filter_map(|n| match n { crate::definition::Node::Code(c) => Some(c.id.as_str()), _ => None }).collect::<std::collections::BTreeSet<_>>();
+            let mut query = sql(tx.prepare("SELECT id FROM node_instances WHERE flow_instance_id=?1 AND status IN ('pending','running','awaiting_human')"))?;
+            let candidates = sql(query.query_map([id],|r|r.get::<_,String>(0)))?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_|Error::Storage)?;
+            for instance in candidates {
+                if deferred.contains(&instance) { continue; }
+                let node = get_node(tx,&instance)?;
+                if code_ids.contains(node.node_id.as_str()) {
+                    let output = Envelope::code(crate::code::envelope_meta(&node,event.ts.clone()),Value::Null,crate::envelope::StopReason::Cancelled)?;
+                    sql(tx.execute("UPDATE node_instances SET output_envelope=?2 WHERE id=?1",params![instance,event::encode(&output)?]))?;
+                }
+                sql(tx.execute("UPDATE node_instances SET status='cancelled' WHERE id=?1",[&instance]))?;
+            }
+            sql(tx.execute("UPDATE human_requests SET status='cancelled' WHERE node_instance_id IN (SELECT id FROM node_instances WHERE flow_instance_id=?1) AND status IN ('pending','decided')",[id]))?;
+            sql(tx.execute("UPDATE flow_instances SET status=?2,current_node_ids='[]' WHERE id=?1",params![id,status.as_str()]))?;
+            Ok(false)
         })
     }
     pub fn record(&mut self, event: NewEvent) -> Result<ApplyOutcome> {

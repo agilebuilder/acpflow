@@ -335,7 +335,7 @@ async fn run() -> Result<bool> {
         }
         "events" => {
             args.allow(&["--db", "--id", "--after"], 0)?;
-            let store = Store::open(args.path("--db")?)?;
+            let store = Store::open_read_only(args.path("--db")?)?;
             let after = args
                 .optional_text("--after")?
                 .map(|s| s.parse::<i64>().map_err(|_| usage()))
@@ -357,7 +357,7 @@ async fn run() -> Result<bool> {
         }
         "status" => {
             args.allow(&["--db", "--id"], 0)?;
-            let store = Store::open(args.path("--db")?)?;
+            let store = Store::open_read_only(args.path("--db")?)?;
             acpflow::recovery::scan(&store)?;
             let flows = if let Some(id) = args.optional_text("--id")? {
                 vec![store.flow(id)?]

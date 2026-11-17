@@ -1,0 +1,23 @@
+acpflow_version: '1'
+flow: {id: agent-to-code, contract_version: '1'}
+runtimes_file: ./runtimes.yaml
+nodes:
+  - id: extract
+    type: agent
+    runtime: extractor
+    input:
+      template: |
+        将输入金额 {{flow.input.amount}} 原样规范化为整数 amount。
+        不读写文件、不调用工具、不运行 shell。仅输出一个 JSON 代码块，如 {"amount":7}。
+    output_contract: {structured: json_final, schema_ref: ./schema.json}
+    limits: {timeout: 2m, retry: {max_attempts: 1}}
+  - id: double
+    type: code
+    input: {source: nodes.extract.output}
+    code: 'return {amount: input.structured.amount * 2};'
+    limits: {timeout_ms: 3000}
+    output_contract: {schema_ref: ./schema.json}
+edges:
+  - {id: entry, from: start, to: extract}
+  - {id: convert, from: extract, to: double}
+  - {id: done, from: double, to: end}

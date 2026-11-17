@@ -56,11 +56,17 @@ fn scan_snapshot(store: &Store) -> Result<Vec<(String, RecoveryAction)>> {
 pub(crate) fn validate_snapshot(store: &Store, flow: &FlowInstance) -> Result<()> {
     crate::approval::verify(store, &flow.id)?;
     let loaded =
-        LoadedDefinition::from_frozen(flow.definition.clone()).map_err(|_| Error::Corrupt)?;
+        LoadedDefinition::from_frozen_audit(flow.definition.clone()).map_err(
+            |error| match error {
+                Error::Code(crate::code::CodeError::IncompatibleExecutor) => error,
+                _ => Error::Corrupt,
+            },
+        )?;
     if loaded.def_version != flow.def_version {
         return Err(Error::Corrupt);
     }
     let events = store.events(Some(&flow.id))?;
+    crate::code::journal::verify(store, &flow.id, &events)?;
     let start = events
         .iter()
         .find(|e| e.kind == "Start")

@@ -651,15 +651,20 @@ async fn raw_side_effect_checkpoint_survives_death_before_derived_progress() {
     acpflow::recovery::scan(&store).unwrap();
 }
 #[test]
-fn concurrent_first_cli_open_serializes_wal_bootstrap_and_migration() {
+fn concurrent_store_open_serializes_wal_bootstrap_and_migration() {
     let dir = tempfile::tempdir().unwrap();
     for iteration in 0..32 {
         let path = dir.path().join(format!("fresh-{iteration}.db"));
         let spawn = || {
-            std::process::Command::new(env!("CARGO_BIN_EXE_acpflow"))
-                .args(["status", "--db"])
-                .arg(&path)
-                .stdout(std::process::Stdio::null())
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "concurrent_store_open_actor",
+                    "--nocapture",
+                ])
+                .env("ACPFLOW_TEST_OPEN_DB", &path)
+                .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap()
@@ -669,7 +674,10 @@ fn concurrent_first_cli_open_serializes_wal_bootstrap_and_migration() {
         let a = first.wait_with_output().unwrap();
         let b = second.wait_with_output().unwrap();
         assert!(
-            a.status.success() && b.status.success(),
+            a.status.success()
+                && b.status.success()
+                && String::from_utf8_lossy(&a.stdout).contains("concurrent-open-complete")
+                && String::from_utf8_lossy(&b.stdout).contains("concurrent-open-complete"),
             "fresh database {iteration}: a={:?} b={:?}",
             a.status,
             b.status
@@ -681,7 +689,33 @@ fn concurrent_first_cli_open_serializes_wal_bootstrap_and_migration() {
         assert_eq!(
             sql.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            3
+            5
         );
+    }
+}
+
+#[test]
+#[ignore = "subprocess actor explicitly invoked by concurrent Store initialization test"]
+fn concurrent_store_open_actor() {
+    let path = std::env::var_os("ACPFLOW_TEST_OPEN_DB").unwrap();
+    let store = Store::open(Path::new(&path)).unwrap();
+    assert!(store.flows().unwrap().is_empty());
+    store.verify_chain().unwrap();
+    println!("concurrent-open-complete");
+}
+
+#[test]
+fn read_only_cli_observers_do_not_initialize_a_missing_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.db");
+    for command in ["status", "events"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_acpflow"))
+            .args([command, "--db"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

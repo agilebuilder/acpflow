@@ -1,6 +1,7 @@
 //! Durable session-level ACP workflows, deterministic contracts and audit state.
 pub mod acp;
 pub mod approval;
+pub mod code;
 pub mod definition;
 pub mod engine;
 pub mod envelope;
@@ -62,6 +63,13 @@ pub enum Error {
     AwaitingHuman,
     #[error("permission was rejected")]
     PermissionDenied,
+    #[error("code execution failed: {0:?}")]
+    Code(crate::code::CodeError),
+}
+impl From<crate::code::CodeError> for Error {
+    fn from(error: crate::code::CodeError) -> Self {
+        Self::Code(error)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

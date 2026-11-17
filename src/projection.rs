@@ -16,6 +16,7 @@ struct Expected<'a> {
     attempt: u32,
     input_hash: Option<&'a Value>,
     output_hash: Option<&'a Value>,
+    code_cancel: Option<&'a Event>,
     class: Option<ErrorClass>,
     session: Option<&'a Event>,
     started_at: Option<String>,
@@ -29,6 +30,7 @@ impl Expected<'_> {
             attempt: 1,
             input_hash: None,
             output_hash: None,
+            code_cancel: None,
             class: None,
             session: None,
             started_at: None,
@@ -70,7 +72,15 @@ pub(crate) fn validate(
         if event.payload["_engine_audit_only"] == true {
             continue;
         }
-        if flow_status.terminal() {
+        if flow_status.terminal()
+            && matches!(
+                event.kind.as_str(),
+                "CodeEpisodeClosed" | "CodeEpisodeRecovered"
+            )
+        {
+            continue;
+        }
+        if flow_status.terminal() && event.kind != "NodeCancelled" {
             return Err(Error::Corrupt);
         }
         if matches!(event.kind.as_str(), "CancelRequested" | "FlowFailed") {
@@ -80,12 +90,52 @@ pub(crate) fn validate(
                 FlowStatus::Failed
             };
             cursor = None;
-            for node in expected.values_mut() {
+            let deferred: Vec<String> = if event.payload["code_cancel_version"] == 2 {
+                serde_json::from_value(event.payload["deferred_code_ids"].clone())
+                    .map_err(|_| Error::Corrupt)?
+            } else {
+                Vec::new()
+            };
+            if deferred
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != deferred.len()
+                || deferred.iter().any(|id| {
+                    !expected.get(id).is_some_and(|n| {
+                        n.status == NodeStatus::Running
+                            && loaded
+                                .definition
+                                .nodes
+                                .iter()
+                                .any(|node| matches!(node,Node::Code(c) if c.id == n.node_id))
+                    })
+                })
+            {
+                return Err(Error::Corrupt);
+            }
+            for (id, node) in expected.iter_mut() {
+                if deferred.contains(id) {
+                    continue;
+                }
                 if matches!(
                     node.status,
                     NodeStatus::Pending | NodeStatus::Running | NodeStatus::AwaitingHuman
                 ) {
                     node.status = NodeStatus::Cancelled;
+                    if loaded
+                        .definition
+                        .nodes
+                        .iter()
+                        .any(|n| matches!(n,Node::Code(c)if c.id==node.node_id))
+                    {
+                        if event.payload["code_cancel_version"] != 1
+                            && event.payload["code_cancel_version"] != 2
+                        {
+                            return Err(Error::Corrupt);
+                        }
+                        node.code_cancel = Some(event);
+                    }
                 }
             }
             continue;
@@ -96,6 +146,22 @@ pub(crate) fn validate(
         let node = expected.get_mut(id).ok_or(Error::Corrupt)?;
         let scoped = format!("{id}:{}:{}", node.attempt, event.kind);
         match event.kind.as_str() {
+            "NodeCancelled" => {
+                if event.event_id != scoped
+                    || node.status != NodeStatus::Running
+                    || !loaded
+                        .definition
+                        .nodes
+                        .iter()
+                        .any(|n| matches!(n,Node::Code(c) if c.id == node.node_id))
+                {
+                    return Err(Error::Corrupt);
+                }
+                node.status = NodeStatus::Cancelled;
+                node.output_hash = Some(&event.payload["output_hash"]);
+                node.finished_at = Some(event.ts.clone());
+                node.code_cancel = None;
+            }
             "HumanRequested" => {
                 if node.status != NodeStatus::Running
                     || flow_status != FlowStatus::Running
@@ -158,6 +224,17 @@ pub(crate) fn validate(
                     return Err(Error::Corrupt);
                 }
                 node.status = NodeStatus::Failed;
+                if loaded
+                    .definition
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n,Node::Code(c)if c.id==node.node_id))
+                {
+                    if !event.payload["output_hash"].is_string() {
+                        return Err(Error::Corrupt);
+                    }
+                    node.output_hash = Some(&event.payload["output_hash"]);
+                }
                 node.class = Some(
                     serde_json::from_value(event.payload["error_class"].clone())
                         .map_err(|_| Error::Corrupt)?,
@@ -255,11 +332,22 @@ pub(crate) fn validate(
             _ => return Err(Error::Corrupt),
         }
         match (&node.output_envelope, state.output_hash) {
+            (Some(output), None) if state.code_cancel.is_some() => {
+                let cancelled = state.code_cancel.unwrap();
+                let expected = crate::envelope::Envelope::code(
+                    crate::code::envelope_meta(node, cancelled.ts.clone()),
+                    Value::Null,
+                    crate::envelope::StopReason::Cancelled,
+                )?;
+                if event::encode(&expected)? != event::encode(output)? {
+                    return Err(Error::Corrupt);
+                }
+            }
             (Some(output), Some(hash))
                 if output.node_id == node.node_id
                     && output.attempt == node.attempt
                     && *hash == event::digest(event::encode(output)?.as_bytes()) => {}
-            (None, None) => {}
+            (None, None) if state.code_cancel.is_none() => {}
             _ => return Err(Error::Corrupt),
         }
         match (&node.resume_token, state.session) {

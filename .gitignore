@@ -1,5 +1,6 @@
 /target/
 /.acpflow/
+/.verify-evidence/
 .env
 .env.*
 !.env.example

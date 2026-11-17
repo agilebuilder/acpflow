@@ -12,7 +12,7 @@ import signal
 import sqlite3
 import subprocess
 import time
-from diagnostics import ProcessDiagnostics, bounded_probe
+from diagnostics import ProcessDiagnostics, ProbeTrace, bounded_probe
 
 
 class Acceptance:
@@ -37,7 +37,7 @@ class Acceptance:
         self.db = self.root / "state.db"
         self.cases = []
         self.owned = {}
-        self.diagnostics = ProcessDiagnostics()
+        self.diagnostics = ProcessDiagnostics(trace=ProbeTrace())
         (self.root / "logs").mkdir()
 
     def events(self, ident):

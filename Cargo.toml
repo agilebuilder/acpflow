@@ -16,15 +16,20 @@ include = [
     "/examples/scenario-a/input-ready.json", "/examples/scenario-a/input-reject.json",
     "/examples/scenario-a/schemas/*.json", "/examples/scenario-a/workspace/README.md",
     "/examples/approval/flow.yaml", "/examples/approval/runtimes.yaml", "/examples/approval/input.json",
+    "/examples/code/flow.yaml", "/examples/code/input.json", "/examples/code/schema.json",
+    "/examples/code-runtime/flow.yaml", "/examples/code-runtime/input.json", "/examples/code-runtime/schema.json", "/examples/code-runtime/runtimes.yaml",
     "/scripts/check.ps1", "/scripts/acceptance.py", "/scripts/processes.py",
     "/scripts/test_processes.py",
     "/scripts/test_acceptance.py",
     "/scripts/diagnostics.py", "/scripts/test_diagnostics.py",
-    "/migrations/001_initial.sql", "/migrations/002_progress.sql", "/migrations/003_m2_core.sql",
+    "/scripts/test_probe_trace_independent.py",
+    "/migrations/001_initial.sql", "/migrations/002_progress.sql", "/migrations/003_m2_core.sql", "/migrations/004_code.sql",
+    "/migrations/005_code_episodes.sql",
     "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE",
     "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md",
     "/docs/verification.md",
     "/docs/m2-1.1.md",
+    "/docs/m2-1.2.md",
 ]
 
 [dependencies]
@@ -45,6 +50,13 @@ agent-client-protocol = { version = "=5.2.0", features = ["unstable_end_turn_tok
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "signal"] }
 tokio-util = { version = "0.7", features = ["compat", "rt"] }
 uuid = { version = "1", features = ["v4"] }
+rquickjs = { version = "=0.14.0", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_Security"] }
 
 [features]
 test-hooks = ["agent-client-protocol/stdio"]
@@ -52,6 +64,10 @@ test-hooks = ["agent-client-protocol/stdio"]
 [dev-dependencies]
 tempfile = "3"
 agent-client-protocol = { version = "=5.2.0", features = ["stdio", "unstable_end_turn_token_usage"] }
+
+[[bin]]
+name = "acpflow-code-worker"
+path = "src/bin/code_worker.rs"
 
 [[bin]]
 name = "acp-test-agent"

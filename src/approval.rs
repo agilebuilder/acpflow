@@ -351,6 +351,18 @@ impl Store {
 
 pub(crate) fn verify(store: &Store, flow: &str) -> Result<()> {
     let events = store.events(Some(flow))?;
+    if store.schema_version < 3 {
+        return if events.iter().any(|e| {
+            matches!(
+                e.kind.as_str(),
+                "HumanRequested" | "HumanInput" | "HumanResumed" | "PermissionConsumed"
+            )
+        }) {
+            Err(Error::Corrupt)
+        } else {
+            Ok(())
+        };
+    }
     let mut stmt=sql(store.connection.prepare(&format!("SELECT {} FROM human_requests WHERE node_instance_id IN (SELECT id FROM node_instances WHERE flow_instance_id=?1)",COLUMNS)))?;
     let requests: Vec<HumanRequest> = sql(sql(stmt.query_map([flow], row))?.collect())?;
     let count = events
