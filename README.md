@@ -31,7 +31,15 @@ cargo clippy --locked --all-features --all-targets -- -D warnings
 python -m unittest discover -s scripts -p 'test_*.py'
 ```
 
-`test-hooks` 启用测试 peer 与故障注入；普通构建没有暂停 hook。测试使用官方 SDK 的确定性 peer，不调用模型。三平台 CI 已配置，远端结果需由维护者实际运行后确认。
+`test-hooks` 启用测试 peer 与故障注入；普通构建没有暂停 hook。测试使用官方 SDK 的确定性 peer，不调用模型。
+
+### CI-AF-01
+
+push/PR 必过项为 default 三平台测试、fmt、Python、default Clippy/default package，以及公开边界门和聚合门。push 中的 all-features bins 构建仅是配对测试 worker/fixture 前置，不代表执行了 AF 矩阵，也不会移走默认测试中的失败。
+
+完整 AF 三平台测试、AF Clippy 与 AF package 在 [nightly-all-features](.github/workflows/nightly-all-features.yml) 每日 17:00 UTC（次日 02:00 Asia/Tokyo）运行。夜间失败保持红灯，不使用 continue-on-error；push 绿灯不等于 AF 或所有平台资格均已通过。夜间首次 scheduled 结果尚待实际运行。
+
+共享 runner 的资源和调度会限制原生租期/receipt 资格；已观察到的 Mac Store::open 活性问题仍未定因，不能统归资源问题。维护者以已独立核验的 Windows 原生本机记录背书：公开源码基线 `423572b`，default 295 通过/8 ignored、AF 383 通过/17 ignored。本次分类不改 Rust 源码、测试、迁移或 lock；该源级本机签名不代表新 CI 二进制或三平台 AF 已全绿。相关构建/测试记录由维护者保留，未执行的 ignored 不计通过；上述未决事项继续按 **CI-AF-01** 跟踪，参见[验证范围](docs/verification.md)。
 
 发布配置会同时生成`acpflow`与`acpflow-code-worker`，运行code节点时须并排部署。常规门禁按[Windows时序资格政策](docs/m2-1.2.md)明确ignored八项实时资格，保留原体和断言，不计为通过。生产契约冻结v0.4.6；最新完整三平台CI和100继续M2总体验收，见[验证范围](docs/verification.md)。
 

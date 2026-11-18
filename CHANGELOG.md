@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- CI-AF-01: push/PR requires the default three-platform matrix and public-boundary aggregate gate. Full all-features tests, Clippy and package checks run in `nightly-all-features` at 17:00 UTC daily (02:00 Asia/Tokyo next day); failures remain failures, with no continue-on-error. Test bodies, assertions, limits and existing Windows ignores are unchanged.
+- Shared hosted-runner resources can prevent native lease/receipt qualification. The observed macOS Store::open liveness issue is unresolved, not assigned a resource-only cause. Independently verified native Windows source baseline `423572b` passed default 295/8 ignored and AF 383/17 ignored; this local record does not certify new CI binaries or a green three-platform AF matrix. The first scheduled nightly result remains unverified; follow CI-AF-01 in README.
+
 ## v0.1.0
 
 Initial source version; registry publication remains disabled. Public visibility and version tags are separate maintainer actions.

@@ -2,6 +2,7 @@
   "files": [
     ".gitattributes",
     ".github/workflows/ci.yml",
+    ".github/workflows/nightly-all-features.yml",
     ".gitignore",
     "CHANGELOG.md",
     "CONTRIBUTING.md",

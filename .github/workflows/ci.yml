@@ -27,7 +27,8 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - run: cargo +stable fmt --check
       - run: python -m unittest discover -s scripts -p 'test_*.py'
-      - run: cargo +stable build --locked --all-features --bins
+      - name: Build paired worker and test fixtures
+        run: cargo +stable build --locked --all-features --bins
       - run: cargo +stable test --locked --no-fail-fast -- --test-threads=1
         timeout-minutes: 15
       - name: Diagnose code worker limits after a failure
@@ -72,14 +73,9 @@ jobs:
               reader.join(1)
               print(json.dumps(dict(memory_mb=memory, exit=code, **result)))
           PY
-      - run: cargo +stable test --locked --all-features --no-fail-fast -- --test-threads=1
-        timeout-minutes: 15
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
-      - run: cargo +stable clippy --locked --all-features --all-targets -- -D warnings
       - name: Verify crate package
         run: cargo +stable package --locked
-      - name: Verify all-features crate package
-        run: cargo +stable package --locked --all-features
 
   public-boundary:
     runs-on: ubuntu-latest
