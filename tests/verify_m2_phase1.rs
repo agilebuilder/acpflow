@@ -537,7 +537,7 @@ fn independent_legacy_v2_migration_keeps_event_and_snapshot_bytes() {
             r.get(0)
         })
         .unwrap();
-    db.execute_batch("DROP TABLE human_requests; DROP TABLE outbox; DROP TABLE outbox_consumers; DROP TABLE engine_meta; PRAGMA user_version=2;").unwrap();
+    db.execute_batch("DROP TABLE loop_role_owners; DROP TABLE loop_rounds; DROP TABLE fan_out_failures; DROP TABLE fan_out_children; DROP TABLE human_requests; DROP TABLE outbox; DROP TABLE outbox_consumers; DROP TABLE engine_meta; PRAGMA user_version=2;").unwrap();
     let mut migrated = Store::open(&dir.path().join("database.db")).unwrap();
     assert_eq!(
         migrated
@@ -558,7 +558,7 @@ fn independent_legacy_v2_migration_keeps_event_and_snapshot_bytes() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        5
+        7
     );
     assert_eq!(migrated.outbox_claim("local", 128).unwrap().len(), 2);
     recovery::scan(&migrated).unwrap();

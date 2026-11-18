@@ -1,0 +1,31 @@
+acpflow_version: '1'
+flow: {id: agent-review-loop, contract_version: '1'}
+runtimes_file: ./runtimes.yaml
+loop_region:
+  id: refine
+  max_iterations: 3
+  exit_gate: nodes.review.output.structured.pass == true
+  body: [nodes.dev, nodes.review]
+  on_exhausted: exhausted
+nodes:
+  - id: dev
+    type: agent
+    runtime: developer
+    input:
+      template: |
+        当前轮输入编号是 {{flow.input.structured.round}}。
+        严格原样返回这个整数为 JSON 对象的 round 字段，不加减、不沿用旧消息编号。
+        不调用工具，不读写文件，不运行 shell。仅输出 JSON 代码块。
+    output_contract: {structured: json_final, schema_ref: ./proposal.schema.json}
+    limits: {timeout: 2m, retry: {max_attempts: 1}}
+  - id: review
+    type: code
+    input: {source: nodes.dev.output}
+    code: 'return {round: input.structured.round + 1, pass: input.structured.round >= 1};'
+    limits: {timeout_ms: 3000}
+    output_contract: {schema_ref: ./review.schema.json}
+edges:
+  - {id: enter, from: start, to: dev}
+  - {id: assess, from: dev, to: review}
+  - {id: done, from: review, to: end}
+  - {id: exhausted, from: review, to: end}

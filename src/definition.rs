@@ -24,6 +24,8 @@ pub struct Definition {
     pub runtimes_file: Option<PathBuf>,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_region: Option<crate::loop_region::LoopRegion>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +80,24 @@ pub struct AgentNode {
     pub limits: Limits,
     #[serde(default)]
     pub permission: Permission,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_out: Option<FanOut>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FanOut {
+    pub items: String,
+    pub max_items: usize,
+    pub concurrency: usize,
+    #[serde(default)]
+    pub failure_policy: FanOutFailurePolicy,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FanOutFailurePolicy {
+    #[default]
+    FailFast,
+    Collect,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -242,7 +262,7 @@ pub fn parse(yaml: &str) -> Result<Definition> {
 fn invalid(message: &str) -> Error {
     Error::Definition(message.into())
 }
-fn identifier(s: &str) -> bool {
+pub(crate) fn identifier(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
@@ -315,6 +335,17 @@ impl Definition {
                 }
             }
             if let Node::Agent(agent) = node {
+                if let Some(fan) = &agent.fan_out {
+                    if fan.max_items == 0 || !(1..=16).contains(&fan.concurrency) {
+                        return Err(invalid(
+                            "fan_out requires positive max_items and concurrency 1..16",
+                        ));
+                    }
+                    template::collection_reference(&fan.items)?;
+                    template::fan_out_references(&agent.input.template)?;
+                } else {
+                    template::references(&agent.input.template)?;
+                }
                 if !runtimes.contains_key(&agent.runtime) {
                     return Err(invalid("unknown runtime"));
                 }
@@ -364,6 +395,20 @@ impl Definition {
         for node in &self.nodes {
             let edges = &outgoing[node.id()];
             match node {
+                Node::Agent(_) | Node::Code(_)
+                    if self.loop_region.as_ref().is_some_and(|r| {
+                        r.body
+                            .last()
+                            .is_some_and(|id| id == &format!("nodes.{}", node.id()))
+                    }) =>
+                {
+                    if edges.is_empty() || edges.len() > 2 || edges.iter().any(|e| e.when.is_some())
+                    {
+                        return Err(invalid(
+                            "loop exit data node needs one or two unconditional exit edges",
+                        ));
+                    }
+                }
                 Node::Agent(_) | Node::Code(_) if edges.len() != 1 => {
                     return Err(invalid("data node needs one sequential edge"));
                 }
@@ -479,11 +524,27 @@ impl Definition {
         }
         for node in &self.nodes {
             let refs = match node {
-                Node::Agent(a) => template::references(&a.input.template)?
-                    .into_iter()
-                    .filter(|p| p.starts_with("nodes."))
-                    .map(template::output_ref)
-                    .collect::<Result<Vec<_>>>()?,
+                Node::Agent(a) => {
+                    let mut paths = if a.fan_out.is_some() {
+                        template::fan_out_references(&a.input.template)?
+                    } else {
+                        template::references(&a.input.template)?
+                    };
+                    if let Some(fan) = &a.fan_out {
+                        paths.push(&fan.items);
+                    }
+                    paths
+                        .into_iter()
+                        .filter(|p| p.starts_with("nodes."))
+                        .map(template::output_ref)
+                        .collect::<Result<Vec<_>>>()?
+                }
+                Node::Gate(g)
+                    if g.input.source == "flow.input"
+                        && self.loop_region.as_ref().is_some_and(|r| r.contains(&g.id)) =>
+                {
+                    vec![]
+                }
                 Node::Gate(g) => vec![template::output_ref(&g.input.source)?],
                 Node::Code(c) => {
                     if c.input.source == "flow.input" {
@@ -499,6 +560,15 @@ impl Definition {
                     .collect::<Result<Vec<_>>>()?,
             };
             for reference in refs {
+                if self
+                    .loop_region
+                    .as_ref()
+                    .is_some_and(|r| r.contains(node.id()) && !r.contains(&reference.node_id))
+                {
+                    return Err(invalid(
+                        "loop body output references must stay in the current region",
+                    ));
+                }
                 if reference.node_id == node.id()
                     || !(if matches!(node, Node::Code(_)) {
                         &ancestors[node.id()]
@@ -524,6 +594,7 @@ impl Definition {
                 }
             }
         }
+        crate::loop_region::validate(self)?;
         Ok(())
     }
 }
@@ -748,6 +819,36 @@ impl LoadedDefinition {
             def_version,
         })
     }
+    pub(crate) fn fan_out_child(&self, agent: &AgentNode) -> Result<Self> {
+        let mut child = agent.clone();
+        child.fan_out = None;
+        child.limits.retry.max_attempts = 1;
+        child.input.template = "{{flow.input.prompt}}".into();
+        let mut definition = self.definition.clone();
+        definition.flow.input_schema = None;
+        definition.loop_region = None;
+        definition.nodes = vec![Node::Agent(child)];
+        definition.edges = serde_json::from_value(serde_json::json!([
+            {"id":"fan_entry","from":"start","to":agent.id},
+            {"id":"fan_exit","from":agent.id,"to":"end"}
+        ]))
+        .map_err(|_| Error::Corrupt)?;
+        let mut loaded = Self {
+            definition,
+            runtimes: self.runtimes.clone(),
+            schemas: self
+                .schemas
+                .iter()
+                .filter(|(id, _)| *id == &agent.id)
+                .map(|(id, s)| (id.clone(), s.clone()))
+                .collect(),
+            input_schema: None,
+            def_version: String::new(),
+        };
+        loaded.definition.validate(&loaded.runtimes)?;
+        loaded.def_version = loaded.content_version(crate::code::EXECUTOR_VERSION)?;
+        Ok(loaded)
+    }
     pub fn validate_input(&self, input: &Value) -> Result<()> {
         if self
             .input_schema
@@ -782,16 +883,31 @@ impl LoadedDefinition {
         gate: &GateNode,
         completed: &BTreeMap<String, Envelope>,
     ) -> Result<RouteDecision> {
-        let source_ref = template::output_ref(&gate.input.source)?;
-        let upstream = completed
-            .get(&source_ref.node_id)
-            .ok_or(Error::MissingOutput)?;
-        let requested=self.definition.nodes.iter().any(|n|matches!(n,Node::Agent(a) if a.id==source_ref.node_id&&a.output_contract.structured==Structured::JsonFinal));
-        let envelope = upstream.as_value()?;
-        let source = template::lookup(&envelope, &source_ref.fields)
-            .cloned()
-            .unwrap_or(Value::Null);
-        if upstream.extraction_status(requested) == ExtractionStatus::Failed {
+        self.route_scoped(gate, completed, None)
+    }
+    pub(crate) fn route_scoped(
+        &self,
+        gate: &GateNode,
+        completed: &BTreeMap<String, Envelope>,
+        input: Option<&Value>,
+    ) -> Result<RouteDecision> {
+        let (source, extraction_failed) = if gate.input.source == "flow.input" {
+            (input.cloned().ok_or(Error::MissingOutput)?, false)
+        } else {
+            let source_ref = template::output_ref(&gate.input.source)?;
+            let upstream = completed
+                .get(&source_ref.node_id)
+                .ok_or(Error::MissingOutput)?;
+            let requested=self.definition.nodes.iter().any(|n|matches!(n,Node::Agent(a) if a.id==source_ref.node_id && a.output_contract.structured==Structured::JsonFinal));
+            let envelope = upstream.as_value()?;
+            (
+                template::lookup(&envelope, &source_ref.fields)
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                upstream.extraction_status(requested) == ExtractionStatus::Failed,
+            )
+        };
+        if extraction_failed {
             let edge = gate.fallback_edge.clone().ok_or(Error::MissingFallback)?;
             return Ok(RouteDecision {
                 edge,

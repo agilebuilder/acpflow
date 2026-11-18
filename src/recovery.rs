@@ -55,6 +55,8 @@ fn scan_snapshot(store: &Store) -> Result<Vec<(String, RecoveryAction)>> {
 }
 pub(crate) fn validate_snapshot(store: &Store, flow: &FlowInstance) -> Result<()> {
     crate::approval::verify(store, &flow.id)?;
+    crate::fan_out::verify(store, &flow.id)?;
+    crate::loop_region::verify(store, &flow.id)?;
     let loaded =
         LoadedDefinition::from_frozen_audit(flow.definition.clone()).map_err(
             |error| match error {
@@ -95,6 +97,7 @@ pub(crate) fn validate_snapshot(store: &Store, flow: &FlowInstance) -> Result<()
         }
     }
     crate::projection::validate(&loaded, flow, &nodes, &events)?;
+    crate::loop_region::verify_sessions(store, &flow.id)?;
     let ids: std::collections::BTreeSet<_> = nodes.iter().map(|n| n.id.as_str()).collect();
     for event in &events {
         if let Some(id) = event.node_instance_id.as_deref()

@@ -98,8 +98,11 @@ impl Store {
     pub fn pending_approvals(&self, flow: Option<&str>) -> Result<Vec<RequestSummary>> {
         self.consistent_read(|store|{
             crate::recovery::scan(store)?;
-            let mut stmt=sql(store.connection.prepare("SELECT h.request_id,h.node_instance_id,n.flow_instance_id,h.kind,h.status,h.generation FROM human_requests h JOIN node_instances n ON n.id=h.node_instance_id WHERE h.status='pending' AND (?1 IS NULL OR n.flow_instance_id=?1) ORDER BY h.requested_at,h.request_id"))?;
-            sql(sql(stmt.query_map([flow],|r|Ok(RequestSummary{request_id:r.get(0)?,node_instance_id:r.get(1)?,flow_instance_id:r.get(2)?,kind:r.get(3)?,status:r.get(4)?,generation:r.get(5)?})))?.collect())
+            let mut scope=flow.map(|id|vec![id.to_owned()]);
+            if let (Some(id),Some(scope))=(flow,scope.as_mut()) { scope.extend(store.descendant_flows(id)?); }
+            let mut stmt=sql(store.connection.prepare("SELECT h.request_id,h.node_instance_id,n.flow_instance_id,h.kind,h.status,h.generation FROM human_requests h JOIN node_instances n ON n.id=h.node_instance_id WHERE h.status='pending' ORDER BY h.requested_at,h.request_id"))?;
+            let requests:Vec<RequestSummary>=sql(sql(stmt.query_map([],|r|Ok(RequestSummary{request_id:r.get(0)?,node_instance_id:r.get(1)?,flow_instance_id:r.get(2)?,kind:r.get(3)?,status:r.get(4)?,generation:r.get(5)?})))?.collect())?;
+            Ok(requests.into_iter().filter(|r|scope.as_ref().is_none_or(|ids|ids.contains(&r.flow_instance_id))).collect())
         })
     }
 

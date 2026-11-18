@@ -116,6 +116,13 @@ impl Pool {
         );
         Ok(session)
     }
+    /// Remove one execution's connection and wait for its OS child to be reaped.
+    pub(crate) async fn close_key(&self, key: (&str, &str)) {
+        let mut entries = self.inner.entries.lock().await;
+        if let Some(entry) = entries.remove(&(key.0.to_owned(), key.1.to_owned())) {
+            entry.session.close().await;
+        }
+    }
     pub async fn reap_idle(&self) {
         reap(&self.inner, false).await;
     }

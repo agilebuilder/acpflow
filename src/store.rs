@@ -34,6 +34,10 @@ pub struct NodeInstance {
     pub id: String,
     pub flow_instance_id: String,
     pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration: Option<u32>,
     pub attempt: u32,
     pub status: NodeStatus,
     pub input_snapshot: Option<String>,
@@ -43,6 +47,16 @@ pub struct NodeInstance {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub progress_snapshot: Option<crate::progress::ProgressSnapshot>,
+}
+impl NodeInstance {
+    pub(crate) fn event_node_key(&self) -> String {
+        match (&self.region_id, self.iteration) {
+            (Some(region), Some(iteration)) => {
+                crate::loop_region::physical(region, iteration, &self.node_id)
+            }
+            _ => self.node_id.clone(),
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApplyOutcome {
@@ -173,10 +187,19 @@ fn node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NodeInstance> {
     let output: Option<String> = row.get(6)?;
     let class: Option<String> = row.get(8)?;
     let progress: Option<String> = row.get(11)?;
+    let physical: String = row.get(2)?;
+    let occurrence =
+        crate::loop_region::occurrence(&physical).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let (region_id, iteration, node_id) = match occurrence {
+        Some((region, iteration, node)) => (Some(region), Some(iteration), node),
+        None => (None, None, physical),
+    };
     Ok(NodeInstance {
         id: row.get(0)?,
         flow_instance_id: row.get(1)?,
-        node_id: row.get(2)?,
+        node_id,
+        region_id,
+        iteration,
         attempt: row.get(3)?,
         status: serde_json::from_value(Value::String(row.get(4)?))
             .map_err(|_| rusqlite::Error::InvalidQuery)?,
@@ -294,6 +317,29 @@ fn append_uncommitted(
             "entry",
         ],
         "NodeStart" => &["input_hash"],
+        "FanOutChildStarted" => &["index", "child_flow_id"],
+        "FanOutFailed" => &["error_class"],
+        "FanOutWaiting" | "FanOutResumed" => &["generation"],
+        "LoopSessionTransfer" => &[
+            "role_key",
+            "runtime_fingerprint",
+            "old_node_id",
+            "old_attempt",
+            "old_owner_hash",
+            "new_owner_hash",
+            "hint_hash",
+        ],
+        "recovery_summary" => &["loop_iteration", "loop_input_hash", "input_hash"],
+        "LoopNextIteration" | "LoopRoundClosed" => &[
+            "region_id",
+            "iteration",
+            "next_iteration",
+            "exit_gate_result",
+            "edge_id",
+            "round_hash",
+            "plan_hash",
+            "input_hash",
+        ],
         "NodeComplete" | "NodeCancelled" => &["output_hash"],
         "NodeFailed" => &["error_class", "output_hash"],
         "CancelRequested" | "FlowFailed" => &["code_cancel_version", "deferred_code_ids"],
@@ -361,7 +407,7 @@ impl Store {
         sql(connection.execute_batch("PRAGMA synchronous=FULL;"))?;
         sql(connection.execute_batch("BEGIN IMMEDIATE"))?;
         let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-        if version > 5 {
+        if version > 7 {
             return Err(Error::Corrupt);
         }
         crate::code::compat::preflight(&connection, true)?;
@@ -380,11 +426,17 @@ impl Store {
         if version < 5 {
             sql(connection.execute_batch(include_str!("../migrations/005_code_episodes.sql")))?;
         }
+        if version < 6 {
+            sql(connection.execute_batch(include_str!("../migrations/006_fan_out.sql")))?;
+        }
+        if version < 7 {
+            sql(connection.execute_batch(include_str!("../migrations/007_loop_region.sql")))?;
+        }
         sql(connection.execute_batch("COMMIT"))?;
         let result = Self {
             connection,
             path: path.canonicalize().map_err(|_| Error::Storage)?,
-            schema_version: 5,
+            schema_version: 7,
             #[cfg(feature = "test-hooks")]
             before_projection: None,
         };
@@ -400,7 +452,7 @@ impl Store {
         ))?;
         sql(connection.busy_timeout(Duration::from_secs(5)))?;
         let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-        if !(1..=5).contains(&version) {
+        if !(1..=7).contains(&version) {
             return Err(Error::Corrupt);
         }
         crate::code::compat::preflight(&connection, false)?;
@@ -603,9 +655,15 @@ impl Store {
                 drive: false,
             });
         }
-        if batch
-            .iter()
-            .any(|e| e.flow_instance_id != batch[0].flow_instance_id)
+        let fan_out_start = batch.len() == 2
+            && batch[0].kind == "FanOutChildStarted"
+            && batch[1].kind == "Start"
+            && batch[0].payload["child_flow_id"] == batch[1].flow_instance_id
+            && batch[1].node_instance_id.is_none();
+        if !fan_out_start
+            && batch
+                .iter()
+                .any(|e| e.flow_instance_id != batch[0].flow_instance_id)
         {
             return Err(Error::Transition);
         }
@@ -747,7 +805,8 @@ impl Store {
         let frozen = event::encode(&snapshot)?;
         let input_json = event::encode(input)?;
         let workspace = workspace.to_str().ok_or(Error::Storage)?.to_owned();
-        let instance = node_instance_id(id, &entry);
+        let physical_entry = crate::loop_region::initial_key(&definition.definition, &entry);
+        let instance = node_instance_id(id, &physical_entry);
         let new = NewEvent {
             event_id: format!("{id}:start"),
             flow_instance_id: id.into(),
@@ -757,7 +816,7 @@ impl Store {
         };
         self.apply(new,Some(event::secret_values(input)),|tx,event|{
             sql(tx.execute("INSERT INTO flow_instances(id,def_id,def_version,contract_version,definition_snapshot,input,workspace,status,current_node_ids,started_at,updated_at,last_event_seq,last_event_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?11,?12)",params![id,definition.definition.flow.id,definition.def_version,definition.definition.flow.contract_version,frozen,input_json,workspace,FlowStatus::Running.as_str(),event::encode(&vec![&instance])?,event.ts,event.seq,event.hash]))?;
-            insert_pending(tx,id,&entry,&instance,event.seq)?;Ok(true)
+            insert_pending(tx,id,&physical_entry,&instance,event.seq)?;Ok(true)
         })
     }
     pub fn start_node(&mut self, id: &str, input: &str) -> Result<ApplyOutcome> {
@@ -808,6 +867,7 @@ impl Store {
                 "UPDATE node_instances SET resume_token=?2,last_event_seq=?3 WHERE id=?1",
                 params![id, session, event.seq],
             ))?;
+            crate::loop_region::register_session(tx, &node, session, event)?;
             Ok(false)
         })
     }
@@ -982,8 +1042,9 @@ impl Store {
                 ))?;
                 Ok(false)
             } else {
-                let next_id = node_instance_id(&flow.id, next);
-                insert_pending(tx, &flow.id, next, &next_id, event.seq)?;
+                let physical = crate::loop_region::next_key(tx, &flow.id, next)?;
+                let next_id = node_instance_id(&flow.id, &physical);
+                insert_pending(tx, &flow.id, &physical, &next_id, event.seq)?;
                 sql(tx.execute(
                     "UPDATE flow_instances SET current_node_ids=?2 WHERE id=?1",
                     params![flow.id, event::encode(&vec![&next_id])?],
@@ -1118,11 +1179,12 @@ impl Store {
             crate::recovery::validate_snapshot(store, &store.flow(flow)?)?;
             let events = store.events(Some(flow))?;
             let mut outputs = BTreeMap::new();
-            for node in store
-                .nodes(flow)?
-                .into_iter()
-                .filter(|n| n.status == NodeStatus::Succeeded)
-            {
+            let instances = store.nodes(flow)?;
+            let latest_iteration = instances.iter().filter_map(|n| n.iteration).max();
+            for node in instances.into_iter().filter(|n| {
+                n.status == NodeStatus::Succeeded
+                    && (n.region_id.is_none() || n.iteration == latest_iteration)
+            }) {
                 crate::recovery::validate_node_snapshot(&events, &node)?;
                 outputs.insert(node.node_id, node.output_envelope.ok_or(Error::Corrupt)?);
             }
@@ -1161,11 +1223,18 @@ impl Store {
         })
     }
 }
-fn insert_pending(tx: &Transaction<'_>, flow: &str, node: &str, id: &str, seq: i64) -> Result<()> {
+pub(crate) fn insert_pending(
+    tx: &Transaction<'_>,
+    flow: &str,
+    node: &str,
+    id: &str,
+    seq: i64,
+) -> Result<()> {
     sql(tx.execute("INSERT INTO node_instances(id,flow_instance_id,node_id,attempt,status,last_event_seq) VALUES(?1,?2,?3,1,?4,?5)",params![id,flow,node,NodeStatus::Pending.as_str(),seq]))?;
+    crate::loop_region::register_pending(tx, flow, node, id)?;
     Ok(())
 }
-fn node_event(node: &NodeInstance, kind: &str, payload: Value) -> NewEvent {
+pub(crate) fn node_event(node: &NodeInstance, kind: &str, payload: Value) -> NewEvent {
     NewEvent {
         event_id: format!("{}:{}:{kind}", node.id, node.attempt),
         flow_instance_id: node.flow_instance_id.clone(),

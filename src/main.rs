@@ -127,7 +127,16 @@ async fn execute(args: &Args, create: bool) -> Result<bool> {
     } else {
         acpflow::recovery::scan(&store)?
             .into_iter()
-            .map(|(id, _)| id)
+            .map(|(id, _)| {
+                Ok(if store.fan_out_parent(&id)?.is_none() {
+                    Some(id)
+                } else {
+                    None
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
             .collect()
     };
     if !create && args.options.contains_key("--output") && !args.options.contains_key("--id") {

@@ -66,7 +66,7 @@ pub fn resolve<'a>(path: &str, ctx: &'a Context<'_>) -> Result<&'a Value> {
 }
 
 /// Parse interpolation boundaries once; malformed braces and unsupported scopes fail early.
-pub fn references(template: &str) -> Result<Vec<&str>> {
+fn parse_references(template: &str, fan_out: bool) -> Result<Vec<&str>> {
     let mut rest = template;
     let mut result = Vec::new();
     while let Some(start) = rest.find("{{") {
@@ -78,7 +78,9 @@ pub fn references(template: &str) -> Result<Vec<&str>> {
         let path = rest[..end].trim();
         let parts = path_parts(path)?;
         let valid_input = parts.len() >= 3 && parts[..2] == ["flow", "input"];
-        if !valid_input && output_ref(path)?.fields.is_empty() {
+        if !(valid_input || fan_out && (parts[0] == "item" || path == "index"))
+            && output_ref(path)?.fields.is_empty()
+        {
             return Err(Error::Template);
         }
         result.push(path);
@@ -88,6 +90,73 @@ pub fn references(template: &str) -> Result<Vec<&str>> {
         return Err(Error::Template);
     }
     Ok(result)
+}
+
+pub fn references(template: &str) -> Result<Vec<&str>> {
+    parse_references(template, false)
+}
+pub fn fan_out_references(template: &str) -> Result<Vec<&str>> {
+    parse_references(template, true)
+}
+pub fn collection_reference(path: &str) -> Result<()> {
+    let parts = path_parts(path)?;
+    if parts.len() >= 3 && parts[..2] == ["flow", "input"] {
+        return Ok(());
+    }
+    output_ref(path).map(|_| ())
+}
+pub fn collection(path: &str, ctx: &Context<'_>) -> Result<Value> {
+    collection_reference(path)?;
+    if path.starts_with("flow.input.") {
+        return resolve(path, ctx).cloned();
+    }
+    let reference = output_ref(path)?;
+    lookup(
+        ctx.completed
+            .get(&reference.node_id)
+            .ok_or(Error::Template)?,
+        &reference.fields,
+    )
+    .cloned()
+    .ok_or(Error::Template)
+}
+/// Resolve each original interpolation once; inserted business data is never reparsed.
+pub fn render_item(
+    template: &str,
+    ctx: &Context<'_>,
+    item: &Value,
+    index: usize,
+) -> Result<String> {
+    fan_out_references(template)?;
+    let mut output = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        output.push_str(&rest[..start]);
+        rest = &rest[start + 2..];
+        let end = rest.find("}}").ok_or(Error::Template)?;
+        let path = rest[..end].trim();
+        let value = if path == "index" {
+            Value::from(index)
+        } else if path == "item" {
+            item.clone()
+        } else if let Some(fields) = path.strip_prefix("item.") {
+            lookup(
+                item,
+                &fields.split('.').map(String::from).collect::<Vec<_>>(),
+            )
+            .cloned()
+            .ok_or(Error::Template)?
+        } else {
+            resolve(path, ctx)?.clone()
+        };
+        match value {
+            Value::String(s) => output.push_str(&s),
+            v => output.push_str(&v.to_string()),
+        }
+        rest = &rest[end + 2..];
+    }
+    output.push_str(rest);
+    Ok(output)
 }
 
 pub fn render(template: &str, ctx: &Context<'_>) -> Result<String> {

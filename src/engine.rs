@@ -1,3 +1,4 @@
+mod fan_out;
 #[cfg(test)]
 #[path = "../tests/support/independent_renew_parent.rs"]
 mod independent_renew_parent;
@@ -341,6 +342,7 @@ impl State {
         Ok(result)
     }
 }
+#[derive(Clone)]
 pub struct Engine {
     state: Arc<State>,
     pool: Pool,
@@ -456,8 +458,16 @@ impl Engine {
     pub fn cancel(&self, id: &str) -> Result<()> {
         self.state
             .write(|store| store.terminate(id, FlowStatus::Cancelled, "external_cancel"))?;
-        if let Some(token) = self.active.lock().unwrap().get(id) {
-            token.cancel();
+        let descendants = self.state.store.lock().unwrap().descendant_flows(id)?;
+        for child in &descendants {
+            self.state
+                .write(|store| store.terminate(child, FlowStatus::Cancelled, "parent_cancel"))?;
+        }
+        let active = self.active.lock().unwrap();
+        for flow in std::iter::once(id).chain(descendants.iter().map(String::as_str)) {
+            if let Some(token) = active.get(flow) {
+                token.cancel();
+            }
         }
         Ok(())
     }
@@ -469,7 +479,31 @@ impl Engine {
         }
         self.pool.shutdown().await;
     }
-    pub async fn drive(&self, id: &str) -> Result<Outcome> {
+    pub fn drive<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Outcome>> + Send + 'a>> {
+        Box::pin(async move {
+            if self
+                .state
+                .store
+                .lock()
+                .unwrap()
+                .fan_out_parent(id)?
+                .is_some()
+            {
+                return Err(Error::Transition);
+            }
+            self.drive_inner(id).await
+        })
+    }
+    fn drive_child<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Outcome>> + Send + 'a>> {
+        Box::pin(self.drive_inner(id))
+    }
+    async fn drive_inner(&self, id: &str) -> Result<Outcome> {
         let drive_lock = Arc::new(self.state.store.lock().unwrap().lock_flow(id)?);
         {
             let store = self.state.store.lock().unwrap();
@@ -486,6 +520,17 @@ impl Engine {
             if flow.status.terminal() {
                 self.close_terminal_code_episodes(id, &drive_lock).await?;
                 return self.outcome(id);
+            }
+            if flow.status == FlowStatus::WaitingHuman {
+                let coordinator = flow
+                    .current_node_ids
+                    .first()
+                    .map(|id| self.state.store.lock().unwrap().node(id))
+                    .transpose()?;
+                if let Some(coordinator) = coordinator.filter(|n| n.status==NodeStatus::Running && flow.definition.definition.nodes.iter().any(|d|matches!(d,Node::Agent(a) if a.id==n.node_id && a.fan_out.is_some()))) {
+                self.state.write(|store|store.fan_out_waiting(&coordinator,false))?;
+                continue;
+            }
             }
             if matches!(
                 flow.status,
@@ -602,6 +647,10 @@ impl Engine {
                     envelope.structured_provenance = Some("human_input".into());
                     Ok(envelope)
                 }
+                Node::Agent(agent) if agent.fan_out.is_some() => {
+                    self.fan_out(&definition, agent, &instance, token.clone())
+                        .await
+                }
                 Node::Agent(agent) => {
                     let execution = self.agent(
                         &definition,
@@ -622,19 +671,22 @@ impl Engine {
                     }
                 }
                 Node::Gate(gate) => {
-                    let outputs = self.state.store.lock().unwrap().completed_outputs(id)?;
-                    definition.route(gate, &outputs).and_then(|decision| {
-                        let mut envelope = Envelope::normalize(
-                            meta(&instance),
-                            String::new(),
-                            StopReason::EndTurn,
-                            zero_usage(),
-                            None,
-                        )?;
-                        envelope.structured =
-                            serde_json::to_value(decision).map_err(|_| Error::Storage)?;
-                        Ok(envelope)
-                    })
+                    let outputs = self.state.store.lock().unwrap().scoped_outputs(&instance)?;
+                    let input = self.state.store.lock().unwrap().scoped_input(&instance)?;
+                    definition
+                        .route_scoped(gate, &outputs, Some(&input))
+                        .and_then(|decision| {
+                            let mut envelope = Envelope::normalize(
+                                meta(&instance),
+                                String::new(),
+                                StopReason::EndTurn,
+                                zero_usage(),
+                                None,
+                            )?;
+                            envelope.structured =
+                                serde_json::to_value(decision).map_err(|_| Error::Storage)?;
+                            Ok(envelope)
+                        })
                 }
             };
             if matches!(node, Node::Code(_))
@@ -649,6 +701,16 @@ impl Engine {
                 continue;
             }
             match result {
+                Err(Error::AwaitingHuman) if matches!(node, Node::Agent(a) if a.fan_out.is_some()) =>
+                {
+                    self.state
+                        .write(|store| store.fan_out_waiting(&instance, true))?;
+                    return Ok(Outcome {
+                        id: id.into(),
+                        status: FlowStatus::WaitingHuman,
+                        output: None,
+                    });
+                }
                 Err(Error::AwaitingHuman) => continue,
                 Ok(envelope) => {
                     self.state
@@ -671,7 +733,9 @@ impl Engine {
                         }
                         let machine = match error {
                             Error::Code(reason) => reason,
-                            Error::Storage | Error::Corrupt | Error::Conflict => return Err(error),
+                            Error::Storage | Error::Corrupt | Error::Conflict => {
+                                return Err(error);
+                            }
                             _ => crate::code::CodeError::Worker,
                         };
                         self.state
@@ -701,17 +765,14 @@ impl Engine {
         definition: &LoadedDefinition,
         node: &Node,
         instance: &NodeInstance,
-        input: &Value,
+        _input: &Value,
     ) -> Result<String> {
         if let Some(input) = &instance.input_snapshot {
             return Ok(input.clone());
         }
-        let outputs = self
-            .state
-            .store
-            .lock()
-            .unwrap()
-            .completed_outputs(&instance.flow_instance_id)?;
+        let outputs = self.state.store.lock().unwrap().scoped_outputs(instance)?;
+        let scoped_input = self.state.store.lock().unwrap().scoped_input(instance)?;
+        let input = &scoped_input;
         match node {
             Node::Code(code) => {
                 let value = if code.input.source == "flow.input" {
@@ -750,6 +811,19 @@ impl Engine {
                     .iter()
                     .map(|(id, e)| Ok((id.clone(), e.as_value()?)))
                     .collect::<Result<_>>()?;
+                if agent.fan_out.is_some() {
+                    return match crate::fan_out::FrozenBatch::prepare(
+                        agent,
+                        &template::Context {
+                            flow_input: input,
+                            completed: &values,
+                        },
+                    ) {
+                        Ok(input) => Ok(input),
+                        Err(Error::Template) => crate::fan_out::FrozenBatch::failed(),
+                        Err(error) => Err(error),
+                    };
+                }
                 definition.prepare_input(
                     agent,
                     &template::Context {
@@ -759,6 +833,9 @@ impl Engine {
                 )
             }
             Node::Gate(gate) => {
+                if gate.input.source == "flow.input" {
+                    return event::encode(input);
+                }
                 let reference = template::output_ref(&gate.input.source)?;
                 let upstream = outputs
                     .get(&reference.node_id)
@@ -824,6 +901,23 @@ impl Engine {
         node: &Node,
         instance: &NodeInstance,
     ) -> Result<()> {
+        if let Some(action) = self.state.write(|store| store.advance_loop(instance))? {
+            match action {
+                crate::loop_region::LoopAdvance::Continue => return Ok(()),
+                crate::loop_region::LoopAdvance::Route(id) => {
+                    let edge = definition
+                        .definition
+                        .edges
+                        .iter()
+                        .find(|e| e.id == id && e.from == instance.node_id)
+                        .ok_or(Error::Corrupt)?;
+                    self.state.write(|store| {
+                        store.advance(&instance.id, &edge.to, json!({"loop_edge":id}))
+                    })?;
+                    return Ok(());
+                }
+            }
+        }
         let envelope = instance.output_envelope.as_ref().ok_or(Error::Corrupt)?;
         let (edge, decision) = match node {
             Node::Agent(_) | Node::Code(_) => (
@@ -1125,6 +1219,20 @@ impl Engine {
             }
             self.state.write(|store| store.resume_human(request))?;
         }
+        let grant = if node.region_id.is_some() {
+            self.state.write(|store| store.loop_session_grant(node))?
+        } else {
+            crate::loop_region::Grant {
+                affinity: node.id.clone(),
+                hint: node.resume_token.clone(),
+                reset: false,
+                transferred: false,
+            }
+        };
+        if grant.reset {
+            self.pool.close_key((&agent.runtime, &grant.affinity)).await;
+        }
+        let use_resume = recovering || grant.transferred;
         let sink = self.sink(node, workspace, &agent.workdir_policy.deny)?;
         sink(
             "usage_update",
@@ -1159,7 +1267,7 @@ impl Engine {
                 match self
                     .pool
                     .get_or_spawn(
-                        (&agent.runtime, &node.id),
+                        (&agent.runtime, &grant.affinity),
                         runtime,
                         workspace,
                         &agent.workdir_policy.deny,
@@ -1176,8 +1284,8 @@ impl Engine {
             let mut input = node.input_snapshot.clone().ok_or(Error::Corrupt)?;
             let result = session
                 .open(
-                    if recovering {
-                        node.resume_token.as_deref()
+                    if use_resume {
+                        grant.hint.as_deref()
                     } else {
                         None
                     },
@@ -1193,6 +1301,29 @@ impl Engine {
                         json!({"strategy":"rebuild","attempt":node.attempt}),
                     )?;
                     session.open(None, sink.clone(), ready).await?;
+                    if let Some(iteration) = node.iteration {
+                        let round = self
+                            .state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .loop_round(node)?
+                            .ok_or(Error::Corrupt)?;
+                        let previous = if iteration > 1 {
+                            Some(&round.input)
+                        } else {
+                            None
+                        };
+                        input.push_str("\n<!-- acpflow-loop-rebuild:v1 -->\n");
+                        input.push_str(
+                            &json!({"iteration":iteration,"previous_envelope":previous})
+                                .to_string(),
+                        );
+                        sink(
+                            "recovery_summary",
+                            json!({"loop_iteration":iteration,"loop_input_hash":event::digest(event::encode(&round.input)?.as_bytes()),"input_hash":event::digest(node.input_snapshot.as_deref().ok_or(Error::Corrupt)?.as_bytes())}),
+                        )?;
+                    }
                     if let Some(progress) = &node.progress_snapshot {
                         input.push_str(&progress.injection()?);
                         sink(
@@ -1466,7 +1597,9 @@ fn meta(node: &NodeInstance) -> EnvelopeMeta {
         attempt: node.attempt,
         events_ref: format!(
             "eventlog://{}/{}/{}",
-            node.flow_instance_id, node.node_id, node.attempt
+            node.flow_instance_id,
+            node.event_node_key(),
+            node.attempt
         ),
         started_at: node.started_at.clone().unwrap_or_default(),
         finished_at: event::timestamp(),

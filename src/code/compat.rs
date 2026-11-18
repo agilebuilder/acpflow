@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 pub(crate) fn preflight(connection: &Connection, writing: bool) -> Result<()> {
     let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-    if !(0..=5).contains(&version) {
+    if !(0..=7).contains(&version) {
         return Err(Error::Corrupt);
     }
     if version == 0 {

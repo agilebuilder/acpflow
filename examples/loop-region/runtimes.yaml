@@ -1,0 +1,2 @@
+runtimes:
+  developer: {command: claude-agent-acp, args: [], idle_ttl: 5m}

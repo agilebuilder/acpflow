@@ -1,0 +1,28 @@
+acpflow_version: '1'
+flow: {id: foreach-to-code, contract_version: '1'}
+runtimes_file: ./runtimes.yaml
+nodes:
+  - id: extract
+    type: agent
+    runtime: extractor
+    fan_out:
+      items: flow.input.items
+      max_items: 4
+      concurrency: 2
+      failure_policy: fail_fast
+    input:
+      template: |
+        将当前元素的整数 value 原样返回为 JSON 对象。元素：{{item}}，索引：{{index}}。
+        不调用工具，不读写文件，不运行 shell。仅输出 JSON 代码块，例如 {"value":7}。
+    output_contract: {structured: json_final, schema_ref: ./value.schema.json}
+    limits: {timeout: 2m, retry: {max_attempts: 1}}
+  - id: sum
+    type: code
+    input: {source: nodes.extract.output}
+    code: 'return {count: input.structured.length, sum: input.structured.reduce((n, e) => n + e.structured.value, 0)};'
+    limits: {timeout_ms: 3000}
+    output_contract: {schema_ref: ./sum.schema.json}
+edges:
+  - {id: enter, from: start, to: extract}
+  - {id: aggregate, from: extract, to: sum}
+  - {id: done, from: sum, to: end}

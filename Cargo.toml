@@ -9,13 +9,20 @@ default-run = "acpflow"
 readme = "README.md"
 # Enable registry publishing only after public repository and release review exist.
 publish = false
+repository = "https://github.com/agilebuilder/acpflow"
+homepage = "https://github.com/agilebuilder/acpflow"
 include = [
+    "/scripts/public_gate.py", "/scripts/public-files.json",
     "/src/**/*.rs", "/tests/**/*.rs",
+    "/tests/support/verify_m2_fan_out_peer.py",
+    "/tests/support/verify_m2_loop_region_peer.py",
     "/examples/acp_probe.rs", "/examples/scenario-a/flow.yaml",
     "/examples/scenario-a/runtimes.yaml", "/examples/scenario-a/input.json",
     "/examples/scenario-a/input-ready.json", "/examples/scenario-a/input-reject.json",
     "/examples/scenario-a/schemas/*.json", "/examples/scenario-a/workspace/README.md",
     "/examples/approval/flow.yaml", "/examples/approval/runtimes.yaml", "/examples/approval/input.json",
+    "/examples/loop-region/*.yaml", "/examples/loop-region/*.json",
+    "/examples/fan-out/*.yaml", "/examples/fan-out/*.json",
     "/examples/code/flow.yaml", "/examples/code/input.json", "/examples/code/schema.json",
     "/examples/code-runtime/flow.yaml", "/examples/code-runtime/input.json", "/examples/code-runtime/schema.json", "/examples/code-runtime/runtimes.yaml",
     "/scripts/check.ps1", "/scripts/acceptance.py", "/scripts/processes.py",
@@ -24,12 +31,13 @@ include = [
     "/scripts/diagnostics.py", "/scripts/test_diagnostics.py",
     "/scripts/test_probe_trace_independent.py",
     "/migrations/001_initial.sql", "/migrations/002_progress.sql", "/migrations/003_m2_core.sql", "/migrations/004_code.sql",
-    "/migrations/005_code_episodes.sql",
+    "/migrations/005_code_episodes.sql", "/migrations/006_fan_out.sql", "/migrations/007_loop_region.sql",
     "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE",
     "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md",
     "/docs/verification.md",
     "/docs/m2-1.1.md",
     "/docs/m2-1.2.md",
+    "/docs/m2-1.3.md",
 ]
 
 [dependencies]

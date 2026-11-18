@@ -87,7 +87,9 @@ pub(crate) fn envelope_meta(
         attempt: node.attempt,
         events_ref: format!(
             "eventlog://{}/{}/{}",
-            node.flow_instance_id, node.node_id, node.attempt
+            node.flow_instance_id,
+            node.event_node_key(),
+            node.attempt
         ),
         started_at: node.started_at.clone().unwrap_or_default(),
         finished_at,

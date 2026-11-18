@@ -1,11 +1,13 @@
-# Security
+# Security policy
 
-This is an unreleased development snapshot. There are no maintained production releases or published support commitments yet.
+Do not put credentials, customer data or live execution databases in public issues.
 
-Workspace path constraints apply only to requests passing through the ACP client's protocol handlers. They do not restrict Agent-native shell commands or other local tools. Path checking also does not eliminate races with another process replacing a filesystem link between validation and access.
+When this repository becomes public, the repository owner must enable GitHub Private vulnerability reporting and verify the **Security → Advisories → Report a vulnerability** channel. Until that channel is visibly available, use an existing confidential channel with the maintainer; do not assume that private reporting has already been enabled. The owner verifies this during the visibility change, separately from the initial private push.
 
-Keep runtime configuration and execution data outside the source repository. SQLite recovery state contains plaintext inputs, outputs, session credentials and progress excerpts; restrict filesystem access to it. Audit text/raw tool payloads and recognized sensitive fields are redacted, but this is not encrypted storage or a secrets vault. A requested output-envelope file is business data, not a redacted diagnostic log.
+The JavaScript worker has no network, undeclared filesystem or host-environment access and enforces its configured resource controls. These controls do not sandbox Agent-native shell commands or tools. Workspace path validation is not an OS containment boundary and cannot eliminate every race involving another process replacing filesystem objects.
 
-Recovery may resend an unfinished prompt. It does not provide exactly-once Agent side effects. Use task-level idempotency conventions where side effects matter. Process-tree acceptance records observed descendants and creation identities; it is not an OS containment mechanism.
+SQLite execution state contains sensitive inputs, outputs, session credentials and progress. Keep it and lifetime-state files outside source control with restricted filesystem access. Redaction is not encrypted storage or a secrets vault; exact matching cannot recognize all encoded or derived values. Requested business output files are not redacted diagnostic logs.
 
-Do not include secrets, customer data, or live credentials in issue reports. A public repository and confidential vulnerability-reporting channel have not been established. Before any public release, maintainers must configure private vulnerability reporting or publish a verified security contact, and update this document. Until then, report sensitive issues only through an existing confidential communication channel with the maintainer.
+Recovery may resend unfinished work. Agent side effects are at-least-once; use application-level idempotency. Process diagnostics record observed descendants and creation identities and do not constitute full OS containment or a complete exit proof.
+
+This early version has no production support or vulnerability-response SLA. Report the affected source version, platform and a synthetic reproducer without secrets.

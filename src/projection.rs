@@ -64,7 +64,15 @@ pub(crate) fn validate(
         .find(|e| e.from == "start")
         .ok_or(Error::Corrupt)?
         .to;
-    let first_id = node_instance_id(&flow.id, entry);
+    let first_key = crate::loop_region::initial_key(&loaded.definition, entry);
+    let first_id = node_instance_id(&flow.id, &first_key);
+    let mut loop_iteration = loaded
+        .definition
+        .loop_region
+        .as_ref()
+        .filter(|r| r.contains(entry))
+        .map(|_| 1u32);
+    let mut loop_closed = false;
     let mut expected = BTreeMap::from([(first_id.clone(), Expected::pending(entry))]);
     let mut cursor = Some(first_id);
     let mut flow_status = FlowStatus::Running;
@@ -161,6 +169,28 @@ pub(crate) fn validate(
                 node.output_hash = Some(&event.payload["output_hash"]);
                 node.finished_at = Some(event.ts.clone());
                 node.code_cancel = None;
+            }
+            "FanOutWaiting" | "FanOutResumed" => {
+                let waiting = event.kind == "FanOutWaiting";
+                if node.status != NodeStatus::Running
+                    || cursor.as_deref() != Some(id)
+                    || flow_status
+                        != if waiting {
+                            FlowStatus::Running
+                        } else {
+                            FlowStatus::WaitingHuman
+                        }
+                    || !loaded.definition.nodes.iter().any(
+                        |n| matches!(n,Node::Agent(a) if a.id==node.node_id && a.fan_out.is_some()),
+                    )
+                {
+                    return Err(Error::Corrupt);
+                }
+                flow_status = if waiting {
+                    FlowStatus::WaitingHuman
+                } else {
+                    FlowStatus::Running
+                };
             }
             "HumanRequested" => {
                 if node.status != NodeStatus::Running
@@ -267,6 +297,51 @@ pub(crate) fn validate(
                 node.session = None;
                 node.finished_at = None;
             }
+            "LoopNextIteration" | "LoopRoundClosed" => {
+                let region = loaded
+                    .definition
+                    .loop_region
+                    .as_ref()
+                    .ok_or(Error::Corrupt)?;
+                let iteration = loop_iteration.ok_or(Error::Corrupt)?;
+                if event.event_id != scoped
+                    || cursor.as_deref() != Some(id)
+                    || node.status != NodeStatus::Succeeded
+                    || region.last()? != node.node_id
+                    || loop_closed
+                    || event.payload["region_id"] != region.id
+                    || event.payload["iteration"] != iteration
+                {
+                    return Err(Error::Corrupt);
+                }
+                let exit = event.payload["exit_gate_result"]
+                    .as_bool()
+                    .ok_or(Error::Corrupt)?;
+                if event.kind == "LoopNextIteration" {
+                    if exit
+                        || iteration >= region.max_iterations
+                        || event.payload["next_iteration"] != iteration + 1
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    let key =
+                        crate::loop_region::physical(&region.id, iteration + 1, region.first()?);
+                    let next_id = node_instance_id(&flow.id, &key);
+                    if expected
+                        .insert(next_id.clone(), Expected::pending(region.first()?))
+                        .is_some()
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    cursor = Some(next_id);
+                    loop_iteration = Some(iteration + 1);
+                } else {
+                    if !exit && iteration != region.max_iterations {
+                        return Err(Error::Corrupt);
+                    }
+                    loop_closed = true;
+                }
+            }
             "EdgeSelected" => {
                 if event.event_id != scoped
                     || node.status != NodeStatus::Succeeded
@@ -287,7 +362,32 @@ pub(crate) fn validate(
                     cursor = None;
                     flow_status = FlowStatus::Succeeded;
                 } else {
-                    let next_id = node_instance_id(&flow.id, next);
+                    let key = if let Some(region) = loaded
+                        .definition
+                        .loop_region
+                        .as_ref()
+                        .filter(|r| r.contains(next))
+                    {
+                        let iteration = if let Some(iteration) = loop_iteration {
+                            iteration
+                        } else {
+                            if next != region.first()? {
+                                return Err(Error::Corrupt);
+                            }
+                            loop_iteration = Some(1);
+                            loop_closed = false;
+                            1
+                        };
+                        if loop_closed {
+                            return Err(Error::Corrupt);
+                        }
+                        crate::loop_region::physical(&region.id, iteration, next)
+                    } else {
+                        loop_iteration = None;
+                        loop_closed = false;
+                        next.to_owned()
+                    };
+                    let next_id = node_instance_id(&flow.id, &key);
                     if expected
                         .insert(next_id.clone(), Expected::pending(next))
                         .is_some()
@@ -310,7 +410,14 @@ pub(crate) fn validate(
     }
     for node in nodes {
         let state = expected.get(&node.id).ok_or(Error::Corrupt)?;
-        if node.id != node_instance_id(&flow.id, &node.node_id)
+        let key = match (&node.region_id, node.iteration) {
+            (Some(region), Some(iteration)) => {
+                crate::loop_region::physical(region, iteration, &node.node_id)
+            }
+            (None, None) => node.node_id.clone(),
+            _ => return Err(Error::Corrupt),
+        };
+        if node.id != node_instance_id(&flow.id, &key)
             || state.node_id != node.node_id
             || node.flow_instance_id != flow.id
             || node.attempt != state.attempt

@@ -63,7 +63,7 @@ fn three_tables_and_atomic_idempotent_transitions() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 8); // M1 projections/log + M2 identity/delivery/requests/code ledger.
+    assert_eq!(tables, 12); // Existing eight tables plus fan_out and loop projections.
     let node = node_instance_id("flow1", "check");
     assert!(store.start_node(&node, "frozen input").unwrap().drive);
     assert!(!store.start_node(&node, "frozen input").unwrap().inserted);

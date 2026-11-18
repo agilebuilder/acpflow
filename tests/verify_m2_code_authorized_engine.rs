@@ -225,10 +225,9 @@ async fn b_read_only_terminal_and_marker_migration_preserve_business_rows() {
     assert_eq!(e.drive(FLOW).await.unwrap().status, FlowStatus::Succeeded);
     e.shutdown().await;
     let db = d.path().join("state.db");
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .pragma_update(None, "user_version", 4)
-        .unwrap();
+    rusqlite::Connection::open(&db).unwrap().execute_batch(
+        "DROP TABLE loop_role_owners; DROP TABLE loop_rounds; DROP TABLE fan_out_failures; DROP TABLE fan_out_children; PRAGMA user_version=4;"
+    ).unwrap();
     let before = logical_snapshot(&db);
     let s = Store::open_read_only(&db).unwrap();
     assert_eq!(s.flow(FLOW).unwrap().status, FlowStatus::Succeeded);
@@ -238,19 +237,40 @@ async fn b_read_only_terminal_and_marker_migration_preserve_business_rows() {
     // A controlled version-marker fixture, not a claimed genuine old-v3 row.
     let s = Store::open(&db).unwrap();
     drop(s);
-    let mut after = logical_snapshot(&db);
-    let mut expected = before;
-    expected
-        .iter_mut()
-        .find(|x| x.0 == "pragma_user_version")
-        .unwrap()
-        .1 = vec![vec!["5".into()]];
-    after.sort_by(|a, b| a.0.cmp(&b.0));
-    expected.sort_by(|a, b| a.0.cmp(&b.0));
-    assert!(
-        after == expected,
-        "structural migration rewrote business state"
-    );
+    let after = logical_snapshot(&db);
+    let additions = [
+        "fan_out_children",
+        "fan_out_failures",
+        "loop_rounds",
+        "loop_role_owners",
+    ];
+    for (name, rows) in &before {
+        let actual = &after.iter().find(|(n, _)| n == name).unwrap().1;
+        if name == "pragma_user_version" {
+            assert_eq!(actual, &vec![vec!["7".to_owned()]]);
+        } else if name == "sqlite_master" {
+            assert!(
+                rows.iter().all(|row| actual.contains(row)),
+                "migration changed an existing schema object"
+            );
+            assert!(
+                actual
+                    .iter()
+                    .filter(|row| !rows.contains(row))
+                    .all(|row| additions.contains(&row[2].as_str())),
+                "migration created an unexpected schema object"
+            );
+        } else {
+            assert!(actual == rows, "migration rewrote existing business state");
+        }
+    }
+    assert_eq!(after.len(), before.len() + additions.len());
+    for name in additions {
+        assert!(
+            after.iter().find(|(n, _)| n == name).unwrap().1.is_empty(),
+            "new projections must start empty"
+        );
+    }
 }
 
 #[tokio::test]

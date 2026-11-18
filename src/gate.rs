@@ -389,6 +389,31 @@ impl Expression {
         }
         Ok(Self(expr))
     }
+    pub(crate) fn paths(&self) -> Vec<Vec<String>> {
+        fn operand(value: &Operand, out: &mut Vec<Vec<String>>) {
+            if let Operand::Path(p) = value {
+                out.push(p.clone());
+            }
+        }
+        fn walk(expr: &Expr, out: &mut Vec<Vec<String>>) {
+            match expr {
+                Expr::Bool(value) | Expr::In(value, _) => operand(value, out),
+                Expr::Compare(a, _, b) => {
+                    operand(a, out);
+                    operand(b, out);
+                }
+                Expr::Exists(p) => out.push(p.clone()),
+                Expr::Not(e) => walk(e, out),
+                Expr::And(a, b) | Expr::Or(a, b) => {
+                    walk(a, out);
+                    walk(b, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.0, &mut out);
+        out
+    }
     pub fn matches(&self, source: &Value) -> bool {
         self.0.eval(source) == Some(true)
     }

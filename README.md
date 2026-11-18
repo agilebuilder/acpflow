@@ -2,9 +2,9 @@
 
 以一次 ACP 会话作为一个 Agent 节点的 Rust 流程引擎。结构在 graph，智慧在 node。Apache-2.0。
 
-当前M2开发中，尚未发布。1.1与1.2已按各自验收边界关闭，提供本机DAG/CLI、冻结输入、审计链/恢复、approval/权限/outbox及独立JS code节点；见[1.1说明](docs/m2-1.1.md)、[code说明](docs/m2-1.2.md)和[验证范围](docs/verification.md)。画布、并行/循环等后续能力未交付；M2总体未完成。未知YAML字段直接报错。
+早期开发者版本，支持本机DAG/CLI、冻结输入、审计链与恢复、approval/权限/outbox、JS code、fan_out和loop_region。用法见[审批](docs/m2-1.1.md)、[code](docs/m2-1.2.md)、[迭代](docs/m2-1.3.md)与[验证范围](docs/verification.md)。画布、on_failure、outputs和完整密钥库尚未交付。未知YAML字段直接报错。
 
-1.2加入F-8凭据模式脱敏，覆盖新事件元数据中的Bearer、敏感赋值、PEM私钥块及sk前缀；[验证范围](docs/verification.md)保留原版本范围，完整密钥库仍属1.4。
+凭据模式脱敏覆盖新事件中的Bearer、敏感赋值、PEM私钥块和常见令牌模式；不改写历史日志，不保证识别所有编码或派生秘密。
 
 ## 构建与质量门
 
@@ -22,11 +22,11 @@ Windows 的原生生命周期验证须显式指定上一步构建的 worker，�
 $env:ACPFLOW_VERIFY_ACTIVE_WORKER = (Resolve-Path target/debug/acpflow-code-worker.exe).Path
 ```
 
-然后执行：
+`scripts/check.ps1`会在未显式配置时选择当前target的配对worker，尊重并恢复已有配置；本机和CI默认串行运行测试。手工检查可执行：
 
 ```sh
-cargo test --locked
-cargo test --locked --all-features
+cargo test --locked -- --test-threads=1
+cargo test --locked --all-features -- --test-threads=1
 cargo clippy --locked --all-features --all-targets -- -D warnings
 python -m unittest discover -s scripts -p 'test_*.py'
 ```
@@ -111,19 +111,19 @@ acpflow cancel --db <state.db> --id <instance-id>
 
 SQLite 是事实源。stdout/`--events` 是便捷观察出口，不代表投递确认；独立 outbox 提供按消费者的租约/确认/死信追踪，消费者仍按 event_id 去重。`events --after` 可查阅事件。库使用者结束运行后应调用 `Engine::shutdown().await` 等待资源回收。
 
-多进程语义限同机本地 SQLite：同一数据库中的同一流程实例由文件锁保护，跨进程重复驱动返回 Busy；不同流程实例可由不同进程并发驱动，但 `BEGIN IMMEDIATE` 写事务串行化。SQLite 锁争用等待配置为 5 秒，首次启用 WAL 的 Busy/Locked 另做总计约 5 秒的有界重试；这不是单次流程的总超时，也不保证高争用时全部操作成功。M1 不支持多设备通过网络文件系统共享该数据库；大规模并发和分布式存储需另行设计。
+多进程语义限同机本地 SQLite：同一数据库中的同一流程实例由文件锁保护，跨进程重复驱动返回 Busy；不同根流程实例可由不同进程并发驱动，但 `BEGIN IMMEDIATE` 写事务串行化。SQLite 锁争用等待配置为 5 秒，首次启用 WAL 的 Busy/Locked 另做总计约 5 秒的有界重试；这不是单次流程的总超时，也不保证高争用时全部操作成功。M1 不支持多设备通过网络文件系统共享该数据库；大规模并发和分布式存储需另行设计。
 
-ACP 会话协调锁是进程内锁；同流程的跨进程驱动由上述文件锁保护，但它不提供跨实例、跨数据库共享同一 Agent 会话的全局互斥。M1 不支持这种共享用法，也不保证 adapter 会拒绝重复 resume。
+ACP 会话协调锁是进程内锁；同流程的跨进程驱动由上述文件锁保护，但它不提供跨流程实例、跨数据库共享同一 Agent 会话的全局互斥；这种共享不受支持，也不保证adapter会拒绝重复resume。loop_region仅在同一流程内按角色显式LoopSessionTransfer转交节点owner，仍受文件锁和唯一owner校验约束。
 
 ## 定义与输出规则
 
-- 接受 agent/gate/approval，无隐式环；保留 start/end。条件仅在 `edges[].when`，相对 gate.input.source 解析，按顺序首个命中；唯一无条件出边必须是 default_edge。
+- 接受 agent/gate/approval/code，agent可声明fan_out、顶层可声明有界loop_region，无隐式环；保留 start/end。条件仅在 `edges[].when`，相对 gate.input.source 解析，按顺序首个命中；唯一无条件出边必须是 default_edge。
 - `fallback_edge` 属于 gate，与 default_edge 并列，只引用其出边。JSON 抽取失败产生 structured=null，Agent 仍成功；缺 fallback 则流程失败，绝不为抽取失败重跑 Agent。
 - 插值支持 `{{flow.input.*}}` 与 `{{nodes.<id>.output.*}}`。缺失输入报错，对象转 JSON，不二次展开注入值中的模板。
 - json_final 取累积 agent_message_chunk 文本的最后一个 JSON 代码块，按本地 draft-07 schema 校验。合法 JSON null 与抽取失败可区分。thought/tool 文本不混入最终文本。
 - DSL 支持比较、and/or/not、in 字面量列表、exists、括号；缺失/null 比较为未知，not 不把未知变成通过。无函数调用、赋值或外部 IO。
 - 实例冻结定义、runtime、schema 和输入。瞬态错误才 attempt+1，input_snapshot 不变；终态不可变，迟到事件只追加审计。当前未完成请求在恢复时可能重发，Agent 侧是 at-least-once；副作用幂等由节点任务约定承担，`dev.done` 只是演示约定。
-- M1 的 `limits` 只支持 timeout 和 retry；采集 token usage 不等于预算控制。token/成本预算告警与熔断未实现，显式配置 `limits.budget` 会在校验期报错；预算能力留待后续产品化设计。
+- M1 的 `limits` 只支持 timeout 和 retry；采集 token usage 不等于预算控制。口径已按F-2定稿，token/成本告警与面板留2.2，M2不实现引擎财务熔断；显式 `limits.budget` 在校验期报错。实际turn聚合读取flow_metering，未知分量保留完整度，父子不双计。
 
 ## 事件与计量
 

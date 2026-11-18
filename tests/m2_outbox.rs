@@ -147,7 +147,7 @@ fn missing_delivery_references_fail_closed_and_legacy_migration_preserves_hashes
     let events = store.events(None).unwrap();
     drop(store);
     let sql = rusqlite::Connection::open(&path).unwrap();
-    sql.execute_batch("DROP TABLE human_requests; DROP TABLE outbox; DROP TABLE outbox_consumers; DROP TABLE engine_meta; PRAGMA user_version=2;").unwrap();
+    sql.execute_batch("DROP TABLE loop_role_owners; DROP TABLE loop_rounds; DROP TABLE fan_out_failures; DROP TABLE fan_out_children; DROP TABLE human_requests; DROP TABLE outbox; DROP TABLE outbox_consumers; DROP TABLE engine_meta; PRAGMA user_version=2;").unwrap();
     let mut store = Store::open(&path).unwrap();
     let delivery = store.outbox_claim("local", 1).unwrap().pop().unwrap();
     assert_eq!(delivery.event.hash, events[0].hash);
