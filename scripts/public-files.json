@@ -210,6 +210,7 @@
     "tests/support/mac_worker_process.rs",
     "tests/support/verify_m2_fan_out_peer.py",
     "tests/support/verify_m2_loop_region_peer.py",
+    "tests/url_origin_security.rs",
     "tests/vault_bindings.rs",
     "tests/vault_cli.rs",
     "tests/vault_registry.rs",
