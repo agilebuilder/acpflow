@@ -1,6 +1,6 @@
 //! Developer engine integration checks; independent phase verification is separate.
 use acpflow::{
-    code::{CodeError, SecretProvider, frozen::FrozenInputs},
+    code::{CodeError, frozen::FrozenInputs},
     definition::{LoadedDefinition, Node},
     engine::Engine,
     envelope::StopReason,
@@ -184,19 +184,6 @@ async fn frozen_artifact_and_schema_survive_removed_sources() {
     );
     recovery::scan(&Store::open(&root.join("db.sqlite")).unwrap()).unwrap();
 }
-struct FakeProvider;
-impl SecretProvider for FakeProvider {
-    fn version(&self, _: &str) -> acpflow::code::CodeResult<String> {
-        Ok("frozen-v1".into())
-    }
-    fn resolve(&self, _: &str, version: &str) -> acpflow::code::CodeResult<String> {
-        if version == "frozen-v1" {
-            Ok("declared-private-canary".into())
-        } else {
-            Err(CodeError::ProviderMissing)
-        }
-    }
-}
 #[tokio::test]
 async fn secret_failures_have_atomic_failed_envelopes_and_no_value_on_disk() {
     for (source, provider) in [
@@ -208,8 +195,18 @@ async fn secret_failures_have_atomic_failed_envelopes_and_no_value_on_disk() {
         let root = dir.path();
         let definition = definition(root, source, "    secrets: [KEY]");
         let mut engine = make_engine(root);
+        let canonical = root.canonicalize().unwrap();
+        let key = dunce::simplified(&canonical).join("private/keyring.json");
+        let vault = acpflow::vault::Vault::new(&root.join("db.sqlite"), &key).unwrap();
+        let pass = b"public-code-vault-fixture-password";
+        vault.initialize(pass).unwrap();
+        vault
+            .register("KEY", "declared-private-canary", pass)
+            .unwrap();
         if provider {
-            engine = engine.with_secret_provider(Arc::new(FakeProvider));
+            engine = engine
+                .with_vault(Arc::new(vault.unlock(pass).unwrap()))
+                .unwrap();
         }
         engine
             .create("secret", &definition, &json!({}), &root.join("work"))

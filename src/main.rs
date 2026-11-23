@@ -1,3 +1,4 @@
+mod cli_secrets;
 use acpflow::{
     Error, Result,
     definition::LoadedDefinition,
@@ -15,7 +16,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 fn usage() -> Error {
-    Error::Definition("usage: acpflow validate <flow> [--input <json>] | run <flow> --input <json> --db <db> --id <id> --workspace <dir> [--events <jsonl>] [--output <json>] | resume --db <db> [--id <id>] [--events <jsonl>] [--output <json>] | status/events/cancel --db <db> [--id <id>]".into())
+    Error::Definition("usage: acpflow vm-check --agent-vm-profiles <absolute-candidate> --runtime <name> --out <new-absolute-file> | validate <flow> [--input <json>] | run <flow> --input <json> --db <db> --id <id> --workspace <dir> [--events <jsonl>] [--output <json>] [--agent-cgroup-root <absolute-domain>] [--agent-vm-profiles <absolute-file>] | resume --db <db> [--id <id>] [--events <jsonl>] [--output <json>] [--key-file <absolute-keyring>] [--agent-cgroup-root <absolute-domain>] [--agent-vm-profiles <absolute-file>] | secrets init/set/list/rotate-key/retire-key/change-password --db <db> --key-file <absolute-keyring> [--name <name>] [--epoch <epoch>] | status/events/cancel --db <db> [--id <id>]".into())
 }
 struct Args {
     positional: Vec<OsString>,
@@ -111,6 +112,10 @@ fn result(outcome: &Outcome, output: Option<&OsString>) -> Result<bool> {
     ))
 }
 async fn execute(args: &Args, create: bool) -> Result<bool> {
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    if args.options.contains_key("--agent-vm-profiles") {
+        return Err(Error::Configuration);
+    }
     let loaded = if create {
         let loaded = LoadedDefinition::load(Path::new(&args.positional[0]))?;
         let input = json_file(args.path("--input")?)?;
@@ -170,8 +175,43 @@ async fn execute(args: &Args, create: bool) -> Result<bool> {
     } else {
         acpflow::permission::ExecutionPolicy::default()
     };
-    let engine =
-        Arc::new(Engine::new(store, observer(args.options.get("--events"))?).with_policy(policy));
+    let needs_vault = if let Some((definition, _)) = &loaded {
+        definition.definition.nodes.iter().any(|node| match node {
+            acpflow::definition::Node::Code(code) => !code.secrets.is_empty(),
+            acpflow::definition::Node::Agent(agent) => !agent.secrets.is_empty(),
+            _ => false,
+        })
+    } else {
+        ids.iter()
+            .map(|id| {
+                store
+                    .flow(id)
+                    .map(|flow| flow.definition.secret_bindings.is_some())
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .any(|value| value)
+    };
+    let capability = if needs_vault {
+        args.options
+            .get("--key-file")
+            .map(|key| cli_secrets::LazyVault::new(args.path("--db")?, Path::new(key)))
+            .transpose()?
+    } else {
+        None
+    };
+    let mut engine =
+        Engine::new(store, observer(args.options.get("--events"))?).with_policy(policy);
+    if let Some(vault) = capability {
+        engine = engine.with_vault_resolver(Arc::new(vault))?;
+    }
+    if let Some(root) = args.options.get("--agent-cgroup-root") {
+        engine = engine.with_agent_cgroup_root(Path::new(root));
+    }
+    if let Some(path) = args.options.get("--agent-vm-profiles") {
+        engine = engine.with_agent_vm_profiles(Path::new(path))?;
+    }
+    let engine = Arc::new(engine);
     if let Some((definition, input)) = loaded {
         engine.create(&ids[0], &definition, &input, args.path("--workspace")?)?;
     }
@@ -203,6 +243,26 @@ async fn run() -> Result<bool> {
     let command = values.next().ok_or_else(usage)?;
     let args = Args::parse(values)?;
     match command.to_str().ok_or_else(usage)? {
+        "vm-check" => {
+            args.allow(&["--agent-vm-profiles", "--runtime", "--out"], 0)?;
+            let candidate = args.path("--agent-vm-profiles")?;
+            let runtime = args.text("--runtime")?;
+            let out = args.path("--out")?;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let asset =
+                    acpflow::agent_process::macos_check_run::run(candidate, runtime, out).await?;
+                print(&asset)?;
+                Ok(true)
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                let _ = (candidate, runtime, out);
+                Err(Error::Configuration)
+            }
+        }
+
+        "secrets" => cli_secrets::manage(&args),
         "approvals" => {
             args.allow(&["--db", "--id", "--request", "--details"], 0)?;
             let store = Store::open(args.path("--db")?)?;
@@ -329,6 +389,9 @@ async fn run() -> Result<bool> {
                     "--output",
                     "--permission-policy",
                     "--simulate-host",
+                    "--key-file",
+                    "--agent-cgroup-root",
+                    "--agent-vm-profiles",
                 ],
                 1,
             )?;
@@ -339,7 +402,18 @@ async fn run() -> Result<bool> {
             execute(&args, true).await
         }
         "resume" => {
-            args.allow(&["--db", "--id", "--events", "--output"], 0)?;
+            args.allow(
+                &[
+                    "--db",
+                    "--id",
+                    "--events",
+                    "--output",
+                    "--key-file",
+                    "--agent-cgroup-root",
+                    "--agent-vm-profiles",
+                ],
+                0,
+            )?;
             execute(&args, false).await
         }
         "events" => {
@@ -383,12 +457,9 @@ async fn run() -> Result<bool> {
         }
         "cancel" => {
             args.allow(&["--db", "--id"], 0)?;
-            let mut store = Store::open(args.path("--db")?)?;
-            let before = store.latest_sequence()?;
-            store.terminate(args.text("--id")?, FlowStatus::Cancelled, "external_cancel")?;
-            for event in store.events_after(before)? {
-                print(&event)?;
-            }
+            let engine = Engine::new(Store::open(args.path("--db")?)?, observer(None)?);
+            engine.cancel(args.text("--id")?)?;
+            engine.shutdown().await;
             Ok(true)
         }
         _ => Err(usage()),

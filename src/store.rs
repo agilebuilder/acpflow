@@ -42,6 +42,8 @@ pub struct NodeInstance {
     pub status: NodeStatus,
     pub input_snapshot: Option<String>,
     pub output_envelope: Option<Envelope>,
+    #[serde(skip)]
+    raw_output_envelope: Option<String>,
     pub resume_token: Option<String>,
     pub error_class: Option<ErrorClass>,
     pub started_at: Option<String>,
@@ -49,6 +51,14 @@ pub struct NodeInstance {
     pub progress_snapshot: Option<crate::progress::ProgressSnapshot>,
 }
 impl NodeInstance {
+    /// Hash/export the committed bytes, never a re-serialized logical view.
+    pub fn raw_output_envelope(&self) -> Option<&str> {
+        self.raw_output_envelope.as_deref()
+    }
+    pub fn output_hash(&self) -> Option<String> {
+        self.raw_output_envelope()
+            .map(|raw| event::digest(raw.as_bytes()))
+    }
     pub(crate) fn event_node_key(&self) -> String {
         match (&self.region_id, self.iteration) {
             (Some(region), Some(iteration)) => {
@@ -74,6 +84,7 @@ pub struct Store {
     pub(crate) connection: Connection,
     path: PathBuf,
     pub(crate) schema_version: i32,
+    pub(crate) agent_privacy: crate::agent_process::privacy::Contexts,
     #[cfg(feature = "test-hooks")]
     before_projection: Option<ProjectionHook>,
 }
@@ -134,6 +145,84 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
         payload: serde_json::from_str(&payload).map_err(|_| rusqlite::Error::InvalidQuery)?,
     })
 }
+/// Authenticate persisted machine evidence within the caller's existing SQL
+/// snapshot. Kept separate from Agent replay to avoid recursive verification.
+pub(crate) fn verified_events(connection: &Connection, version: i32) -> Result<Vec<Event>> {
+    if !(1..=9).contains(&version)
+        || sql(connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)))? != version
+    {
+        return Err(Error::Corrupt);
+    }
+
+    if version >= 8 {
+        let invalid: i64 = sql(connection.query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_check",
+            [],
+            |r| r.get(0),
+        ))?;
+        if invalid != 0 {
+            return Err(Error::Corrupt);
+        }
+    }
+    let mut event_query = sql(connection.prepare(&format!(
+        "SELECT {EVENT_COLUMNS} FROM event_log ORDER BY seq"
+    )))?;
+    let events = sql(event_query.query_map([], event_row))?
+        .collect::<rusqlite::Result<Vec<Event>>>()
+        .map_err(|_| Error::Corrupt)?;
+    let mut previous = event::GENESIS.to_owned();
+    for (index, event) in events.iter().enumerate() {
+        if event.seq != index as i64 + 1
+            || event.prev_hash != previous
+            || event.calculate_hash()? != event.hash
+        {
+            return Err(Error::Corrupt);
+        }
+        previous = event.hash.clone();
+    }
+    let mut stmt =
+        sql(connection.prepare("SELECT id,last_event_seq,last_event_hash FROM flow_instances"))?;
+    let anchors = sql(stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    }))?;
+    let mut flow_ids = std::collections::BTreeSet::new();
+    for anchor in anchors {
+        let (id, seq, hash) = sql(anchor)?;
+        flow_ids.insert(id.clone());
+        let latest = events
+            .iter()
+            .rev()
+            .find(|e| e.flow_instance_id == id)
+            .ok_or(Error::Corrupt)?;
+        if latest.seq != seq || latest.hash != hash {
+            return Err(Error::Corrupt);
+        }
+    }
+    if events
+        .iter()
+        .any(|e| !flow_ids.contains(&e.flow_instance_id))
+    {
+        return Err(Error::Corrupt);
+    }
+    if version >= 3 {
+        crate::outbox::verify(connection)?;
+    }
+    let mut foreign_keys = sql(connection.prepare("PRAGMA foreign_key_check"))?;
+    if sql(foreign_keys.query([]))?
+        .next()
+        .map_err(|_| Error::Storage)?
+        .is_some()
+    {
+        return Err(Error::Corrupt);
+    }
+    crate::agent_process::privacy::verify_events(connection, &events)?;
+    Ok(events)
+}
+
 pub(crate) fn find_event(connection: &Connection, id: &str) -> Result<Option<Event>> {
     sql(connection
         .query_row(
@@ -176,7 +265,7 @@ pub(crate) fn get_flow_status(connection: &Connection, id: &str) -> Result<FlowS
     ))?;
     serde_json::from_value(Value::String(status)).map_err(|_| Error::Corrupt)
 }
-fn get_drivable_flow(connection: &Connection, id: &str) -> Result<FlowInstance> {
+pub(crate) fn get_drivable_flow(connection: &Connection, id: &str) -> Result<FlowInstance> {
     let flow = get_flow(connection, id)?;
     if !flow.status.terminal() && flow.status != FlowStatus::Running {
         return Err(Error::Transition);
@@ -205,8 +294,10 @@ fn node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NodeInstance> {
             .map_err(|_| rusqlite::Error::InvalidQuery)?,
         input_snapshot: row.get(5)?,
         output_envelope: output
-            .map(|s| serde_json::from_str(&s).map_err(|_| rusqlite::Error::InvalidQuery))
+            .as_ref()
+            .map(|s| serde_json::from_str(s).map_err(|_| rusqlite::Error::InvalidQuery))
             .transpose()?,
+        raw_output_envelope: output,
         resume_token: row.get(7)?,
         error_class: class
             .map(|s| {
@@ -224,7 +315,7 @@ pub(crate) fn get_node(connection: &Connection, id: &str) -> Result<NodeInstance
     sql(connection.query_row("SELECT id,flow_instance_id,node_id,attempt,status,input_snapshot,output_envelope,resume_token,error_class,started_at,finished_at,progress_snapshot FROM node_instances WHERE id=?1",[id],node_row))
 }
 
-fn append_uncommitted(
+pub(crate) fn append_uncommitted(
     tx: &Transaction<'_>,
     new: &NewEvent,
     create_secrets: Option<&[String]>,
@@ -305,10 +396,25 @@ fn append_uncommitted(
     let (seq, prev_hash) = previous
         .map(|(n, h)| (n + 1, h))
         .unwrap_or((1, event::GENESIS.into()));
-    let mut payload = event::redact(&new.payload, &secrets);
+    let protected = crate::agent_process::privacy::protected_node(tx, new)?.is_some();
+    if protected
+        && new.payload[crate::agent_process::privacy::SCOPE_KEY]
+            != crate::agent_process::privacy::SCOPE
+    {
+        return Err(Error::Corrupt);
+    }
+    // Protected payloads have already passed their single normalization boundary
+    // BEFORE idempotency. A second redaction can rewrite an existing mask.
+    let mut payload = if protected {
+        new.payload.clone()
+    } else {
+        event::redact(&new.payload, &secrets)
+    };
     // These values are engine-generated control metadata, not model text.
     // Masking a short credential must not corrupt a digest or a route ID.
     let control_keys: &[&str] = match new.kind.as_str() {
+        "SecretPinsReleased" => &["revisions"],
+        "AgentSecretGuardStarted" => &["references_hash"],
         "Start" => &[
             "def_version",
             "input_hash",
@@ -316,7 +422,19 @@ fn append_uncommitted(
             "workspace_hash",
             "entry",
         ],
-        "NodeStart" => &["input_hash"],
+        "NodeStart" => &["input_hash", "preparation_failed"],
+        "FlowOutputsEvaluated" => &[
+            "output_hash",
+            "sources_hash",
+            "sources",
+            "usage_through_seq",
+        ],
+        "FlowOutputFailed" => &[
+            "code",
+            "usage_through_seq",
+            "rejected_output_hash",
+            "rejected_finished_at",
+        ],
         "FanOutChildStarted" => &["index", "child_flow_id"],
         "FanOutFailed" => &["error_class"],
         "FanOutWaiting" | "FanOutResumed" => &["generation"],
@@ -341,11 +459,35 @@ fn append_uncommitted(
             "input_hash",
         ],
         "NodeComplete" | "NodeCancelled" => &["output_hash"],
-        "NodeFailed" => &["error_class", "output_hash"],
+        "NodeFailed" => &[
+            "error_class",
+            "output_hash",
+            "failure_fact_version",
+            "secret_preparation_failed",
+        ],
+        "NodeFailedRouted" | "NodeFailureDefaulted" => &[
+            "failed_event_id",
+            "original_output_hash",
+            "error_class",
+            "effective_hash",
+            "edge_id",
+        ],
         "CancelRequested" | "FlowFailed" => &["code_cancel_version", "deferred_code_ids"],
         "RetryScheduled" => &["next_attempt"],
         "EdgeSelected" => &["to"],
-        "SessionReady" => &["generation", "owner_hash"],
+        "SessionReady" => &[
+            "generation",
+            "owner_hash",
+            "role_history_version",
+            "agent_launch_nonce",
+        ],
+        "LoopSessionRebuilt" => &[
+            "role_key",
+            "runtime_fingerprint",
+            "old_owner",
+            "fences",
+            "new_owner_hash",
+        ],
         "node_progress" | "session_update" => &["progress_hash", "attempt", "turn_id"],
         "usage_update" => &["attempt", "turn_id", "source"],
         "prompt_dispatch" => &["attempt", "turn_id"],
@@ -359,11 +501,28 @@ fn append_uncommitted(
         | "CodeEpisodeStarted"
         | "CodeEpisodeClosed"
         | "CodeEpisodeRecovered" => &["code_control"],
+        "AgentLaunchStarted"
+        | "AgentLaunchOwned"
+        | "AgentLaunchAuthorized"
+        | "AgentLaunchRevoked"
+        | "AgentLaunchClosed" => &["agent_control"],
         _ => &[],
     };
     for key in control_keys {
         if let Some(value) = new.payload.get(key) {
             payload[*key] = value.clone();
+        }
+    }
+    // Restore only the engine's exact nested routing references. Free text
+    // beside these fields, and same-named Agent/schema metadata, stays masked.
+    if new.kind == "EdgeSelected"
+        && let Some(original) = new.payload.get("decision").and_then(Value::as_object)
+        && let Some(decision) = payload.get_mut("decision").and_then(Value::as_object_mut)
+    {
+        for key in ["failure_event", "edge", "loop_edge"] {
+            if let Some(value) = original.get(key) {
+                decision.insert(key.into(), value.clone());
+            }
         }
     }
     if audit_only && let Some(object) = payload.as_object_mut() {
@@ -387,6 +546,9 @@ fn append_uncommitted(
 }
 
 impl Store {
+    pub(crate) fn database_path(&self) -> &Path {
+        &self.path
+    }
     pub(crate) fn code_lifetime_path(&self, nonce: &str) -> Result<PathBuf> {
         crate::code::lifetime::path(&self.path, nonce)
     }
@@ -407,7 +569,7 @@ impl Store {
         sql(connection.execute_batch("PRAGMA synchronous=FULL;"))?;
         sql(connection.execute_batch("BEGIN IMMEDIATE"))?;
         let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-        if version > 7 {
+        if version > 9 {
             return Err(Error::Corrupt);
         }
         crate::code::compat::preflight(&connection, true)?;
@@ -432,11 +594,21 @@ impl Store {
         if version < 7 {
             sql(connection.execute_batch(include_str!("../migrations/007_loop_region.sql")))?;
         }
+        if version < 8 {
+            sql(connection
+                .execute_batch(include_str!("../migrations/008_failure_outputs_vault.sql")))?;
+        }
+        if version < 9 {
+            sql(connection.execute_batch(include_str!(
+                "../migrations/009_failure_facts_session_history.sql"
+            )))?;
+        }
         sql(connection.execute_batch("COMMIT"))?;
         let result = Self {
             connection,
             path: path.canonicalize().map_err(|_| Error::Storage)?,
-            schema_version: 7,
+            schema_version: 9,
+            agent_privacy: Default::default(),
             #[cfg(feature = "test-hooks")]
             before_projection: None,
         };
@@ -452,7 +624,7 @@ impl Store {
         ))?;
         sql(connection.busy_timeout(Duration::from_secs(5)))?;
         let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-        if !(1..=7).contains(&version) {
+        if !(1..=9).contains(&version) {
             return Err(Error::Corrupt);
         }
         crate::code::compat::preflight(&connection, false)?;
@@ -460,6 +632,7 @@ impl Store {
             connection,
             path: path.canonicalize().map_err(|_| Error::Storage)?,
             schema_version: version,
+            agent_privacy: Default::default(),
             #[cfg(feature = "test-hooks")]
             before_projection: None,
         };
@@ -554,58 +727,8 @@ impl Store {
         Ok(result)
     }
     fn verify_chain_snapshot(&self) -> Result<()> {
-        let events = self.events(None).map_err(|_| Error::Corrupt)?;
-        let mut previous = event::GENESIS.to_owned();
-        for (index, event) in events.iter().enumerate() {
-            if event.seq != index as i64 + 1
-                || event.prev_hash != previous
-                || event.calculate_hash()? != event.hash
-            {
-                return Err(Error::Corrupt);
-            }
-            previous = event.hash.clone();
-        }
-        let mut stmt = sql(self
-            .connection
-            .prepare("SELECT id,last_event_seq,last_event_hash FROM flow_instances"))?;
-        let anchors = sql(stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        }))?;
-        let mut flow_ids = std::collections::BTreeSet::new();
-        for anchor in anchors {
-            let (id, seq, hash) = sql(anchor)?;
-            flow_ids.insert(id.clone());
-            let latest = events
-                .iter()
-                .rev()
-                .find(|e| e.flow_instance_id == id)
-                .ok_or(Error::Corrupt)?;
-            if latest.seq != seq || latest.hash != hash {
-                return Err(Error::Corrupt);
-            }
-        }
-        if events
-            .iter()
-            .any(|e| !flow_ids.contains(&e.flow_instance_id))
-        {
-            return Err(Error::Corrupt);
-        }
-        if self.schema_version >= 3 {
-            crate::outbox::verify(&self.connection)?;
-        }
-        let mut foreign_keys = sql(self.connection.prepare("PRAGMA foreign_key_check"))?;
-        if sql(foreign_keys.query([]))?
-            .next()
-            .map_err(|_| Error::Storage)?
-            .is_some()
-        {
-            return Err(Error::Corrupt);
-        }
-        Ok(())
+        let events = verified_events(&self.connection, self.schema_version)?;
+        crate::agent_process::journal::verify_events(&self.connection, &events)
     }
 
     /// Append + projection commit is the only write boundary. External actions
@@ -648,14 +771,21 @@ impl Store {
             0,
         );
         let tx = sql(tx_result)?;
-        let batch = build(&tx)?;
+        let batch = build(&tx)?
+            .into_iter()
+            .map(|event| crate::agent_process::privacy::prepare(&tx, event, &self.agent_privacy))
+            .collect::<Result<Vec<_>>>()?;
         if batch.is_empty() {
             return Ok(ApplyOutcome {
                 inserted: false,
                 drive: false,
             });
         }
-        let fan_out_start = batch.len() == 2
+        let fan_out_start = (batch.len() == 2
+            || (batch.len() == 3
+                && batch[2].kind == "SecretBindingsFrozen"
+                && batch[2].flow_instance_id == batch[1].flow_instance_id
+                && batch[2].node_instance_id.is_none()))
             && batch[0].kind == "FanOutChildStarted"
             && batch[1].kind == "Start"
             && batch[0].payload["child_flow_id"] == batch[1].flow_instance_id
@@ -779,6 +909,16 @@ impl Store {
     ) -> Result<ApplyOutcome> {
         self.create_flow_with_policy(id, definition, input, workspace, None)
     }
+    /// A read-only hint, never creation authentication or the final decision.
+    /// The transaction below must still authenticate any intervening winner.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn has_flow_creation(&self, id: &str) -> Result<bool> {
+        sql(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM flow_instances WHERE id=?1)",
+            [id],
+            |row| row.get(0),
+        ))
+    }
     pub fn create_flow_with_policy(
         &mut self,
         id: &str,
@@ -786,6 +926,19 @@ impl Store {
         input: &Value,
         workspace: &Path,
         policy: Option<crate::permission::ExecutionPolicy>,
+    ) -> Result<ApplyOutcome> {
+        self.create_flow_prepared(id, definition, input, workspace, policy, |_| Ok(()))
+    }
+    /// Preparation is fresh-only and transaction-scoped. Existing creations
+    /// authenticate and reuse their frozen bytes without consulting new names.
+    pub(crate) fn create_flow_prepared(
+        &mut self,
+        id: &str,
+        definition: &LoadedDefinition,
+        input: &Value,
+        workspace: &Path,
+        policy: Option<crate::permission::ExecutionPolicy>,
+        prepare: impl FnOnce(&mut FrozenDefinition) -> Result<()>,
     ) -> Result<ApplyOutcome> {
         if !id_valid(id) {
             return Err(Error::Transition);
@@ -802,30 +955,77 @@ impl Store {
             .clone();
         let mut snapshot = definition.freeze();
         snapshot.execution_policy = policy;
-        let frozen = event::encode(&snapshot)?;
         let input_json = event::encode(input)?;
         let workspace = workspace.to_str().ok_or(Error::Storage)?.to_owned();
         let physical_entry = crate::loop_region::initial_key(&definition.definition, &entry);
         let instance = node_instance_id(id, &physical_entry);
-        let new = NewEvent {
-            event_id: format!("{id}:start"),
-            flow_instance_id: id.into(),
-            node_instance_id: None,
-            kind: "Start".into(),
-            payload: json!({"def_version":definition.def_version,"input_hash":event::digest(input_json.as_bytes()),"snapshot_hash":event::digest(frozen.as_bytes()),"entry":entry,"workspace_hash":event::digest(workspace.as_bytes())}),
-        };
-        self.apply(new,Some(event::secret_values(input)),|tx,event|{
+        let planned = std::cell::RefCell::new(None);
+        self.apply_events(|tx| {
+            // Authenticate the existing creation before consulting mutable names.
+            let existing: bool = sql(tx.query_row("SELECT EXISTS(SELECT 1 FROM flow_instances WHERE id=?1)",[id],|r|r.get(0)))?;
+            if existing {
+                let flow = get_flow(tx,id)?;
+                let events = events_for(tx,id)?;
+                let start = events.first().filter(|e|e.kind=="Start").ok_or(Error::Corrupt)?;
+                if start.payload["snapshot_hash"] != event::digest(event::encode(&flow.definition)?.as_bytes()) { return Err(Error::Corrupt); }
+                crate::vault::bindings::verify(tx,&flow)?;
+                snapshot.secret_bindings = flow.definition.secret_bindings.clone();
+                snapshot.engine_semantics = flow.definition.engine_semantics.clone();
+                snapshot.code_executor = flow.definition.code_executor.clone();
+                snapshot.agent_executor = flow.definition.agent_executor.clone();
+                snapshot.event_privacy = flow.definition.event_privacy.clone();
+                snapshot.agent_vm_profiles = flow.definition.agent_vm_profiles.clone();
+            } else {
+                crate::vault::bindings::freeze(tx,&mut snapshot)?;
+                prepare(&mut snapshot)?;
+                LoadedDefinition::from_frozen(snapshot.clone()).map_err(|_| Error::Corrupt)?;
+                // No fresh protected flow may commit a foreign executor. In
+                // particular, Mac callers must use explicit profile preparation
+                // rather than the legacy default producer.
+                if snapshot.agent_executor.as_deref().is_some_and(|protocol|
+                    !crate::agent_process::native_supported_protocol(protocol)) {
+                    return Err(crate::code::CodeError::IncompatibleExecutor.into());
+                }
+            }
+            let frozen = event::encode(&snapshot)?;
+            let mut events = vec![NewEvent {
+                event_id: format!("{id}:start"),flow_instance_id:id.into(),node_instance_id:None,kind:"Start".into(),
+                payload:json!({"def_version":definition.def_version,"input_hash":event::digest(input_json.as_bytes()),"snapshot_hash":event::digest(frozen.as_bytes()),"entry":entry,"workspace_hash":event::digest(workspace.as_bytes())}),
+            }];
+            if let Some(event) = crate::vault::bindings::frozen_event(id,&snapshot)? { events.push(event); }
+            *planned.borrow_mut() = Some((frozen,snapshot.clone()));
+            Ok(events)
+        },Some(event::secret_values(input)),|tx,events|{
+            let event = &events[0];
+            let planned = planned.borrow();
+            let (frozen,snapshot) = planned.as_ref().ok_or(Error::Corrupt)?;
             sql(tx.execute("INSERT INTO flow_instances(id,def_id,def_version,contract_version,definition_snapshot,input,workspace,status,current_node_ids,started_at,updated_at,last_event_seq,last_event_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?11,?12)",params![id,definition.definition.flow.id,definition.def_version,definition.definition.flow.contract_version,frozen,input_json,workspace,FlowStatus::Running.as_str(),event::encode(&vec![&instance])?,event.ts,event.seq,event.hash]))?;
+            crate::vault::bindings::insert(tx,id,snapshot)?;
             insert_pending(tx,id,&physical_entry,&instance,event.seq)?;Ok(true)
         })
     }
+
     pub fn start_node(&mut self, id: &str, input: &str) -> Result<ApplyOutcome> {
+        self.start_node_mode(id, input, false)
+    }
+    pub(crate) fn start_preparation_failure(&mut self, id: &str) -> Result<ApplyOutcome> {
+        self.start_node_mode(id, "{}", true)
+    }
+    fn start_node_mode(
+        &mut self,
+        id: &str,
+        input: &str,
+        preparation_failed: bool,
+    ) -> Result<ApplyOutcome> {
         let node = self.node(id)?;
-        let new = node_event(
+        let mut new = node_event(
             &node,
             "NodeStart",
             json!({"input_hash":event::digest(input.as_bytes())}),
         );
+        if preparation_failed {
+            new.payload["preparation_failed"] = json!(true);
+        }
         self.apply(new,None,|tx,event|{
             let node=get_node(tx,id)?;let flow=get_drivable_flow(tx, &node.flow_instance_id)?;
             if flow.status.terminal(){return Ok(false);}
@@ -840,8 +1040,31 @@ impl Store {
         session: &str,
         generation: u64,
     ) -> Result<ApplyOutcome> {
+        self.set_session_for_launch(id, session, generation, None)
+    }
+    pub(crate) fn set_session_for_launch(
+        &mut self,
+        id: &str,
+        session: &str,
+        generation: u64,
+        nonce: Option<&str>,
+    ) -> Result<ApplyOutcome> {
         let node = self.node(id)?;
+        if let Some(outcome) = self.set_loop_session_rebuilt(&node, session, generation, nonce)? {
+            return Ok(outcome);
+        }
         let mut payload = json!({"session_id":session,"generation":generation});
+        if let Some(nonce) = nonce {
+            payload["agent_launch_nonce"] = json!(nonce);
+        }
+        if self
+            .flow(&node.flow_instance_id)?
+            .definition
+            .engine_semantics
+            .is_some()
+        {
+            payload["role_history_version"] = json!(1);
+        }
         if self
             .flow(&node.flow_instance_id)?
             .definition
@@ -852,47 +1075,52 @@ impl Store {
         }
         let mut new = node_event(&node, "SessionReady", payload);
         new.event_id.push_str(&format!(":{generation}"));
-        self.apply(new, None, |tx, event| {
-            let node = get_node(tx, id)?;
-            if get_drivable_flow(tx, &node.flow_instance_id)?
-                .status
-                .terminal()
-            {
-                return Ok(false);
-            }
-            if node.status != NodeStatus::Running {
-                return Err(Error::Transition);
-            }
-            sql(tx.execute(
-                "UPDATE node_instances SET resume_token=?2,last_event_seq=?3 WHERE id=?1",
-                params![id, session, event.seq],
-            ))?;
-            crate::loop_region::register_session(tx, &node, session, event)?;
-            Ok(false)
-        })
+        self.apply_events(
+            |tx| {
+                let node = get_node(tx, id)?;
+                crate::agent_process::journal::validate_session_link(tx, &node, nonce)?;
+                Ok(vec![new])
+            },
+            None,
+            |tx, events| {
+                let event = &events[0];
+                let node = get_node(tx, id)?;
+                if get_drivable_flow(tx, &node.flow_instance_id)?
+                    .status
+                    .terminal()
+                {
+                    return Ok(false);
+                }
+                if node.status != NodeStatus::Running {
+                    return Err(Error::Transition);
+                }
+                sql(tx.execute(
+                    "UPDATE node_instances SET resume_token=?2,last_event_seq=?3 WHERE id=?1",
+                    params![id, session, event.seq],
+                ))?;
+                crate::loop_region::register_session(tx, &node, session, event)?;
+                Ok(false)
+            },
+        )
     }
     pub(crate) fn session_owner(&self, node: &NodeInstance) -> Result<String> {
-        let database_id: String = sql(self.connection.query_row(
-            "SELECT database_id FROM engine_meta WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        ))?;
-        let flow = self.flow(&node.flow_instance_id)?;
-        Ok(event::digest(
-            event::canonical_encode(&(
-                "session-owner:v1",
-                database_id,
-                &flow.id,
-                &node.id,
-                node.attempt,
-                &flow.definition.runtimes,
-                &flow.workspace,
-            ))?
-            .as_bytes(),
-        ))
+        session_owner_for(&self.connection, node)
     }
     pub fn complete_node(&mut self, id: &str, output: &Envelope) -> Result<ApplyOutcome> {
         let node = self.node(id)?;
+        if output.error_class.is_some()
+            || output.stop_reason == crate::envelope::StopReason::CodeError
+            || output.structured_provenance.as_deref() == Some("degraded")
+        {
+            return Err(Error::Transition);
+        }
+        let output = envelope_codec(
+            &self.connection,
+            &node.flow_instance_id,
+            output.clone(),
+            None,
+        )?;
+        let output = &output;
         if self
             .flow(&node.flow_instance_id)?
             .definition
@@ -968,17 +1196,60 @@ impl Store {
         })
     }
     pub fn fail_node(&mut self, id: &str, class: ErrorClass, code: &str) -> Result<ApplyOutcome> {
+        self.fail_node_inner(id, class, code, false)
+    }
+    pub(crate) fn fail_agent_preparation(&mut self, id: &str) -> Result<ApplyOutcome> {
+        self.fail_node_inner(id, ErrorClass::Permanent, "secret_preparation", true)
+    }
+    fn fail_node_inner(
+        &mut self,
+        id: &str,
+        class: ErrorClass,
+        code: &str,
+        preparation: bool,
+    ) -> Result<ApplyOutcome> {
         let node = self.node(id)?;
-        let new = node_event(
-            &node,
-            "NodeFailed",
-            json!({"error_class":class,"code":code}),
-        );
-        self.apply(new,None,|tx,event|{
-            let node=get_node(tx,id)?;
-            if get_drivable_flow(tx, &node.flow_instance_id)?.status.terminal(){return Ok(false);}
-            if !node.status.allows(NodeStatus::Failed,false){return Err(Error::Transition);}
-            sql(tx.execute("UPDATE node_instances SET status=?2,error_class=?3,finished_at=?4,last_event_seq=?5 WHERE id=?1",params![id,NodeStatus::Failed.as_str(),class.as_str(),event.ts,event.seq]))?;Ok(false)
+        let protected = std::cell::RefCell::new(None::<String>);
+        self.apply_events(|tx| {
+            let current = get_node(tx, id)?;
+            let flow = get_drivable_flow(tx, &current.flow_instance_id)?;
+            if flow.status.terminal() { return Ok(vec![]); }
+            let mut payload = json!({"error_class":class,"code":code});
+            if preparation {
+                if !flow.definition.definition.nodes.iter().any(|n|matches!(n,crate::definition::Node::Agent(a) if a.id==current.node_id && !a.secrets.is_empty())) {return Err(Error::Transition);}
+                // The exemption is deliberately conservative: after any native
+                // authorization this flow must recover its complete value guard.
+                if !events_for(tx,&flow.id)?.iter().any(|e|matches!(e.kind.as_str(),"AgentSecretGuardStarted"|"AgentLaunchAuthorized")) {
+                    payload["secret_preparation_failed"]=json!(true);
+                }
+            }
+            if flow.definition.engine_semantics.as_deref() == Some(crate::outputs::SEMANTICS) {
+                if flow.definition.definition.nodes.iter().any(|n| matches!(n,crate::definition::Node::Code(c) if c.id == current.node_id)) {
+                    return Err(Error::Transition);
+                }
+                let events = events_for(tx, &flow.id)?.into_iter().filter(|e| e.node_instance_id.as_deref() == Some(id) && e.payload["attempt"].as_u64() == Some(u64::from(current.attempt)));
+                let totals = crate::metering::aggregate(events)?;
+                let usage = crate::metering::reported_usage(&totals);
+                let mut output = Envelope::normalize(crate::envelope::EnvelopeMeta {
+                    node_id:current.node_id.clone(),attempt:current.attempt,events_ref:format!("eventlog://{}/{id}:{}:NodeFailed",flow.id,current.attempt),
+                    started_at:current.started_at.clone().ok_or(Error::Transition)?,finished_at:event::timestamp(),
+                },String::new(),crate::envelope::StopReason::Error,usage,None)?;
+                output.mark_m2_14(Some(class));
+                let raw = event::encode(&output)?;
+                payload["output_hash"] = json!(event::digest(raw.as_bytes()));
+                payload["failure_fact_version"] = json!(1);
+                *protected.borrow_mut() = Some(raw);
+            }
+            Ok(vec![node_event(&node, "NodeFailed", payload)])
+        },None,|tx,events| {
+            let event = &events[0];
+            let current=get_node(tx,id)?;
+            if get_drivable_flow(tx, &current.flow_instance_id)?.status.terminal(){return Ok(false);}
+            if !current.status.allows(NodeStatus::Failed,false){return Err(Error::Transition);}
+            let raw = protected.borrow_mut().take();
+            sql(tx.execute("UPDATE node_instances SET status='failed',error_class=?2,output_envelope=COALESCE(?3,output_envelope),finished_at=?4,last_event_seq=?5 WHERE id=?1",params![id,class.as_str(),raw,event.ts,event.seq]))?;
+            if let Some(raw) = raw { crate::failure::record_fact(tx,&current,&raw,event)?; }
+            Ok(false)
         })
     }
     pub fn retry_node(&mut self, id: &str, max_attempts: u32) -> Result<ApplyOutcome> {
@@ -994,11 +1265,29 @@ impl Store {
             let flow=get_drivable_flow(tx, &node.flow_instance_id)?;
             let configured=flow.definition.definition.nodes.iter().find_map(|n|match n{crate::definition::Node::Agent(a)if a.id==node.node_id=>Some(a.limits.retry.max_attempts),_=>None}).unwrap_or(1);
             if !node.status.allows(NodeStatus::Pending,node.error_class==Some(ErrorClass::Transient))||node.attempt>=max_attempts.min(configured){return Err(Error::Transition);}
-            sql(tx.execute("UPDATE node_instances SET status=?2,attempt=attempt+1,resume_token=NULL,error_class=NULL,finished_at=NULL,last_event_seq=?3 WHERE id=?1",params![id,NodeStatus::Pending.as_str(),event.seq]))?;Ok(true)
+            sql(tx.execute("UPDATE node_instances SET status=?2,attempt=attempt+1,resume_token=NULL,error_class=NULL,output_envelope=NULL,finished_at=NULL,last_event_seq=?3 WHERE id=?1",params![id,NodeStatus::Pending.as_str(),event.seq]))?;Ok(true)
         })
     }
     pub fn advance(&mut self, id: &str, next: &str, decision: Value) -> Result<ApplyOutcome> {
+        self.advance_guarded(id, next, decision, &[])
+    }
+    pub(crate) fn advance_guarded(
+        &mut self,
+        id: &str,
+        next: &str,
+        decision: Value,
+        known_secrets: &[String],
+    ) -> Result<ApplyOutcome> {
         let node = self.node(id)?;
+        if self
+            .flow(&node.flow_instance_id)?
+            .definition
+            .engine_semantics
+            .is_some()
+            && next == "end"
+        {
+            return self.finish_with_outputs(id, decision, known_secrets);
+        }
         let new = node_event(
             &node,
             "EdgeSelected",
@@ -1015,9 +1304,8 @@ impl Store {
             }
             let completion = find_event(tx, &format!("{}:{}:NodeComplete", node.id, node.attempt))?
                 .ok_or(Error::Transition)?;
-            let output = node.output_envelope.as_ref().ok_or(Error::Corrupt)?;
-            if completion.payload["output_hash"] != event::digest(event::encode(output)?.as_bytes())
-            {
+            node.output_envelope.as_ref().ok_or(Error::Corrupt)?;
+            if completion.payload["output_hash"] != node.output_hash().ok_or(Error::Corrupt)? {
                 return Err(Error::Corrupt);
             }
             if node.status != NodeStatus::Succeeded {
@@ -1027,12 +1315,9 @@ impl Store {
                 ))?;
             }
             let loaded = LoadedDefinition::from_frozen_audit(flow.definition)?;
-            if !loaded
-                .definition
-                .edges
-                .iter()
-                .any(|e| e.from == node.node_id && e.to == next)
-            {
+            if !loaded.definition.edges.iter().any(|e| {
+                e.from == node.node_id && e.to == next && !loaded.definition.failure_edge(e)
+            }) {
                 return Err(Error::Transition);
             }
             if next == "end" {
@@ -1092,7 +1377,7 @@ impl Store {
                 for instance_id in ids {
                     let instance=get_node(tx,&instance_id)?;
                     if code_ids.contains(instance.node_id.as_str()) {
-                        let output=Envelope::code(crate::code::envelope_meta(&instance,event.ts.clone()),Value::Null,crate::envelope::StopReason::Cancelled)?;
+                        let output=envelope_codec(tx,&instance.flow_instance_id,Envelope::code(crate::code::envelope_meta(&instance,event.ts.clone()),Value::Null,crate::envelope::StopReason::Cancelled)?,None)?;
                         sql(tx.execute("UPDATE node_instances SET output_envelope=?2 WHERE id=?1",params![instance_id,event::encode(&output)?]))?;
                     }
                 }
@@ -1136,7 +1421,7 @@ impl Store {
                 if deferred.contains(&instance) { continue; }
                 let node = get_node(tx,&instance)?;
                 if code_ids.contains(node.node_id.as_str()) {
-                    let output = Envelope::code(crate::code::envelope_meta(&node,event.ts.clone()),Value::Null,crate::envelope::StopReason::Cancelled)?;
+                    let output = envelope_codec(tx,&node.flow_instance_id,Envelope::code(crate::code::envelope_meta(&node,event.ts.clone()),Value::Null,crate::envelope::StopReason::Cancelled)?,None)?;
                     sql(tx.execute("UPDATE node_instances SET output_envelope=?2 WHERE id=?1",params![instance,event::encode(&output)?]))?;
                 }
                 sql(tx.execute("UPDATE node_instances SET status='cancelled' WHERE id=?1",[&instance]))?;
@@ -1181,12 +1466,16 @@ impl Store {
             let mut outputs = BTreeMap::new();
             let instances = store.nodes(flow)?;
             let latest_iteration = instances.iter().filter_map(|n| n.iteration).max();
-            for node in instances.into_iter().filter(|n| {
-                n.status == NodeStatus::Succeeded
-                    && (n.region_id.is_none() || n.iteration == latest_iteration)
-            }) {
-                crate::recovery::validate_node_snapshot(&events, &node)?;
-                outputs.insert(node.node_id, node.output_envelope.ok_or(Error::Corrupt)?);
+            for node in instances
+                .into_iter()
+                .filter(|n| n.region_id.is_none() || n.iteration == latest_iteration)
+            {
+                if let Some(output) =
+                    crate::failure::logical_output(&store.connection, &node, false)?
+                {
+                    crate::recovery::validate_node_snapshot(&events, &node)?;
+                    outputs.insert(node.node_id, output);
+                }
             }
             Ok(outputs)
         })
@@ -1202,7 +1491,8 @@ impl Store {
         {
             return Err(Error::Transition);
         }
-        let original = event::encode(progress)?;
+        let progress = self.protected_progress(&event, progress)?;
+        let original = event::encode(&progress)?;
         event.payload["progress_hash"] = Value::String(event::digest(original.as_bytes()));
         self.apply(event, None, |tx, event| {
             let id = event.node_instance_id.as_ref().ok_or(Error::Transition)?;
@@ -1241,5 +1531,65 @@ pub(crate) fn node_event(node: &NodeInstance, kind: &str, payload: Value) -> New
         node_instance_id: Some(node.id.clone()),
         kind: kind.into(),
         payload,
+    }
+}
+
+/// Select the codec from the original frozen instance, never from the current binary alone.
+pub(crate) fn envelope_codec(
+    connection: &Connection,
+    flow: &str,
+    mut output: Envelope,
+    class: Option<ErrorClass>,
+) -> Result<Envelope> {
+    if get_flow(connection, flow)?
+        .definition
+        .engine_semantics
+        .as_deref()
+        == Some(crate::outputs::SEMANTICS)
+    {
+        output.mark_m2_14(class);
+    }
+    Ok(output)
+}
+
+pub(crate) fn events_for(connection: &Connection, flow: &str) -> Result<Vec<Event>> {
+    let mut query = sql(connection.prepare(&format!(
+        "SELECT {EVENT_COLUMNS} FROM event_log WHERE flow_instance_id=?1 ORDER BY seq"
+    )))?;
+    sql(sql(query.query_map([flow], event_row))?.collect())
+}
+
+pub(crate) fn session_owner_for(connection: &Connection, node: &NodeInstance) -> Result<String> {
+    let database_id: String = sql(connection.query_row(
+        "SELECT database_id FROM engine_meta WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    ))?;
+    let flow = get_flow(connection, &node.flow_instance_id)?;
+    let original = event::digest(
+        event::canonical_encode(&(
+            "session-owner:v1",
+            database_id,
+            &flow.id,
+            &node.id,
+            node.attempt,
+            &flow.definition.runtimes,
+            &flow.workspace,
+        ))?
+        .as_bytes(),
+    );
+    if let Some(agent) = flow
+        .definition
+        .definition
+        .nodes
+        .iter()
+        .find_map(|kind| match kind {
+            crate::definition::Node::Agent(agent) if agent.id == node.node_id => Some(agent),
+            _ => None,
+        })
+    {
+        crate::agent_process::privacy::bind_fingerprint(&flow.definition, agent, &original)
+    } else {
+        Ok(original)
     }
 }

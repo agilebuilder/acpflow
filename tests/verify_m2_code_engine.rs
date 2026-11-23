@@ -1,4 +1,7 @@
 //! Independent contract verification; no developer test helpers or fixtures.
+//! v0.6 maintenance: legacy cases use schema007 data; original assertions remain.
+#[path = "support/legacy_schema7.rs"]
+mod legacy_schema7;
 use acpflow::{
     code::{CodeError, CodeResult, SecretProvider},
     definition::LoadedDefinition,
@@ -208,9 +211,14 @@ async fn secret_output_keys_escapes_numbers_exceptions_never_persist() {
             value: value.into(),
             calls: Mutex::new(vec![]),
         });
+        legacy_schema7::create_engine(
+            &d.path().join("state.db"),
+            "case",
+            &def,
+            &json!({}),
+            &d.path().join("work"),
+        );
         let e = engine(&d.path().join("state.db")).with_secret_provider(provider.clone());
-        e.create("case", &def, &json!({}), &d.path().join("work"))
-            .unwrap();
         let out = e.drive("case").await.unwrap();
         assert_eq!(out.status, FlowStatus::Failed);
         e.shutdown().await;
@@ -241,6 +249,13 @@ async fn provider_missing_short_oversized_rejected_before_spawn() {
     for secret in [None, Some("short".to_string()), Some("v".repeat(16385))] {
         let d = tempfile::tempdir().unwrap();
         let def = definition(d.path(), "return 1;", json!({"secrets":["DECLARED"]}));
+        legacy_schema7::create_engine(
+            &d.path().join("state.db"),
+            "case",
+            &def,
+            &json!({}),
+            &d.path().join("work"),
+        );
         let e = engine(&d.path().join("state.db"));
         let e = if let Some(value) = secret {
             e.with_secret_provider(Arc::new(Provider {
@@ -250,8 +265,6 @@ async fn provider_missing_short_oversized_rejected_before_spawn() {
         } else {
             e
         };
-        e.create("case", &def, &json!({}), &d.path().join("work"))
-            .unwrap();
         assert_eq!(e.drive("case").await.unwrap().status, FlowStatus::Failed);
         e.shutdown().await;
         let s = Store::open(&d.path().join("state.db")).unwrap();
@@ -434,10 +447,14 @@ async fn frozen_provider_reference_survives_rotation_and_missing_version_fails()
         );
         let workspace = d.path().join("work");
         fs::create_dir(&workspace).unwrap();
+        legacy_schema7::create(
+            &d.path().join("state.db"),
+            "case",
+            &def,
+            &json!({}),
+            &workspace,
+        );
         let mut store = Store::open(&d.path().join("state.db")).unwrap();
-        store
-            .create_flow("case", &def, &json!({}), &workspace)
-            .unwrap();
         let acpflow::definition::Node::Code(code) = &def.definition.nodes[0] else {
             panic!()
         };

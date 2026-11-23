@@ -33,7 +33,7 @@ def prompt(request):
             wire({'jsonrpc':'2.0','id':'independent-permission','method':'session/request_permission','params':{'sessionId':params['sessionId'],'toolCall':{'toolCallId':'independent-tool','title':'Independent approval','kind':'edit','status':'pending','locations':[{'path':os.path.join(os.getcwd(),'independent.txt')}],'rawInput':{'path':os.path.join(os.getcwd(),'independent.txt'),'content':'independent-write'}},'options':[{'optionId':'allow','name':'Allow once','kind':'allow_once'},{'optionId':'deny','name':'Deny once','kind':'reject_once'}]}})
             continue
         if command['op']=='success':
-            wire({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':params['sessionId'],'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':text}}}})
+            wire({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':params['sessionId'],'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':command.get('text', text)}}}})
             response(request,{'stopReason':'end_turn','usage':{'totalTokens':command.get('input',11)+command.get('output',7),'inputTokens':command.get('input',11),'outputTokens':command.get('output',7),'cachedReadTokens':2,'cachedWriteTokens':3},'_meta':{'usage':{'inputTokens':command.get('input',11),'outputTokens':command.get('output',7),'cachedReadTokens':2,'cachedWriteTokens':3}}})
             break
         if command['op']=='fail':

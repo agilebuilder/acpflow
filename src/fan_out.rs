@@ -109,6 +109,9 @@ impl Store {
         let input_json = event::encode(&input)?;
         let mut snapshot = definition.freeze();
         snapshot.execution_policy = flow.definition.execution_policy.clone();
+        snapshot.engine_semantics = flow.definition.engine_semantics.clone();
+        crate::vault::bindings::inherit(&flow.definition, &mut snapshot)?;
+        crate::agent_process::macos_bindings::inherit(&flow.definition, &mut snapshot)?;
         let frozen = event::encode(&snapshot)?;
         let entry = definition
             .definition
@@ -141,10 +144,14 @@ impl Store {
             let parent_definition = store::get_flow(tx,&parent.flow_instance_id)?;
             let fail_fast = parent_definition.definition.definition.nodes.iter().any(|n|matches!(n,crate::definition::Node::Agent(a) if a.id==parent.node_id && a.fan_out.as_ref().is_some_and(|f|f.failure_policy==crate::definition::FanOutFailurePolicy::FailFast)));
             if failed || fail_fast && bad_child { return Err(Error::Transition); }
-            Ok(vec![authorization,start])
+            crate::vault::bindings::verify(tx,&current_flow)?;
+            let mut events = vec![authorization,start];
+            if let Some(event) = crate::vault::bindings::frozen_event(&id,&snapshot)? { events.push(event); }
+            Ok(events)
         },Some(event::secret_values(&input)),|tx,events| {
             let event = &events[1];
             sql(tx.execute("INSERT INTO flow_instances(id,def_id,def_version,contract_version,definition_snapshot,input,workspace,status,current_node_ids,started_at,updated_at,last_event_seq,last_event_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,'running',?8,?9,?9,?10,?11)",params![id,definition.definition.flow.id,definition.def_version,definition.definition.flow.contract_version,frozen,input_json,workspace,event::encode(&vec![&instance])?,event.ts,event.seq,event.hash]))?;
+            crate::vault::bindings::insert(tx,&id,&snapshot)?;
             store::insert_pending(tx,&id,entry,&instance,event.seq)?;
             sql(tx.execute("INSERT INTO fan_out_children VALUES(?1,?2,?3,?4)",params![parent.id,parent.attempt,i64::try_from(index).map_err(|_|Error::Corrupt)?,id]))?;
             Ok(true)
@@ -277,7 +284,9 @@ pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
                     .ok_or(Error::Corrupt)?;
                 let expected_definition = original.fan_out_child(agent)?;
                 let frozen = FrozenBatch::read(&node)?;
-                if child.def_version != expected_definition.def_version
+                if child.definition.engine_semantics
+                    != store.flow(flow_id)?.definition.engine_semantics
+                    || child.def_version != expected_definition.def_version
                     || child.input["prompt"] != *frozen.prompts.get(index).ok_or(Error::Corrupt)?
                     || child.workspace != store.flow(flow_id)?.workspace
                 {

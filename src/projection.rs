@@ -73,23 +73,50 @@ pub(crate) fn validate(
         .filter(|r| r.contains(entry))
         .map(|_| 1u32);
     let mut loop_closed = false;
+    let mut resolved = BTreeMap::<String, String>::new();
     let mut expected = BTreeMap::from([(first_id.clone(), Expected::pending(entry))]);
     let mut cursor = Some(first_id);
     let mut flow_status = FlowStatus::Running;
     for event in events.iter().skip(1) {
+        // The binding verifier checks exact content, position and SQL projection.
+        if event.kind == "SecretBindingsFrozen" {
+            continue;
+        }
         if event.payload["_engine_audit_only"] == true {
             continue;
         }
         if flow_status.terminal()
             && matches!(
                 event.kind.as_str(),
-                "CodeEpisodeClosed" | "CodeEpisodeRecovered"
+                "CodeEpisodeClosed"
+                    | "CodeEpisodeRecovered"
+                    | "AgentLaunchClosed"
+                    | "SecretPinsReleased"
             )
         {
             continue;
         }
         if flow_status.terminal() && event.kind != "NodeCancelled" {
             return Err(Error::Corrupt);
+        }
+        if matches!(
+            event.kind.as_str(),
+            "FlowOutputsEvaluated" | "FlowOutputFailed"
+        ) {
+            if flow.definition.engine_semantics.as_deref() != Some(crate::outputs::SEMANTICS)
+                || cursor.is_some()
+                || flow_status != FlowStatus::Running
+                || event.node_instance_id.is_some()
+                || event.event_id != format!("{}:{}", flow.id, event.kind)
+            {
+                return Err(Error::Corrupt);
+            }
+            flow_status = if event.kind == "FlowOutputsEvaluated" {
+                FlowStatus::Succeeded
+            } else {
+                FlowStatus::Failed
+            };
+            continue;
         }
         if matches!(event.kind.as_str(), "CancelRequested" | "FlowFailed") {
             flow_status = if event.kind == "CancelRequested" {
@@ -254,11 +281,12 @@ pub(crate) fn validate(
                     return Err(Error::Corrupt);
                 }
                 node.status = NodeStatus::Failed;
-                if loaded
-                    .definition
-                    .nodes
-                    .iter()
-                    .any(|n| matches!(n,Node::Code(c)if c.id==node.node_id))
+                if event.payload["failure_fact_version"] == 1
+                    || loaded
+                        .definition
+                        .nodes
+                        .iter()
+                        .any(|n| matches!(n,Node::Code(c)if c.id==node.node_id))
                 {
                     if !event.payload["output_hash"].is_string() {
                         return Err(Error::Corrupt);
@@ -270,6 +298,19 @@ pub(crate) fn validate(
                         .map_err(|_| Error::Corrupt)?,
                 );
                 node.finished_at = Some(event.ts.clone());
+            }
+            "NodeFailedRouted" | "NodeFailureDefaulted" => {
+                if flow.definition.engine_semantics.is_none()
+                    || node.status != NodeStatus::Failed
+                    || cursor.as_deref() != Some(id)
+                    || event.event_id != scoped
+                    || event.payload["failed_event_id"]
+                        != format!("{id}:{}:NodeFailed", node.attempt)
+                    || node.output_hash != Some(&event.payload["original_output_hash"])
+                    || resolved.insert(id.to_owned(), event.kind.clone()).is_some()
+                {
+                    return Err(Error::Corrupt);
+                }
             }
             "RetryScheduled" => {
                 let max = loaded
@@ -293,6 +334,7 @@ pub(crate) fn validate(
                     return Err(Error::Corrupt);
                 }
                 node.status = NodeStatus::Pending;
+                node.output_hash = None;
                 node.class = None;
                 node.session = None;
                 node.finished_at = None;
@@ -306,7 +348,10 @@ pub(crate) fn validate(
                 let iteration = loop_iteration.ok_or(Error::Corrupt)?;
                 if event.event_id != scoped
                     || cursor.as_deref() != Some(id)
-                    || node.status != NodeStatus::Succeeded
+                    || !(node.status == NodeStatus::Succeeded
+                        || resolved
+                            .get(id)
+                            .is_some_and(|kind| kind == "NodeFailureDefaulted"))
                     || region.last()? != node.node_id
                     || loop_closed
                     || event.payload["region_id"] != region.id
@@ -344,7 +389,7 @@ pub(crate) fn validate(
             }
             "EdgeSelected" => {
                 if event.event_id != scoped
-                    || node.status != NodeStatus::Succeeded
+                    || !(node.status == NodeStatus::Succeeded || resolved.contains_key(id))
                     || cursor.as_deref() != Some(id)
                 {
                     return Err(Error::Corrupt);
@@ -360,7 +405,9 @@ pub(crate) fn validate(
                 }
                 if next == "end" {
                     cursor = None;
-                    flow_status = FlowStatus::Succeeded;
+                    if flow.definition.engine_semantics.is_none() {
+                        flow_status = FlowStatus::Succeeded;
+                    }
                 } else {
                     let key = if let Some(region) = loaded
                         .definition
@@ -446,14 +493,20 @@ pub(crate) fn validate(
                     Value::Null,
                     crate::envelope::StopReason::Cancelled,
                 )?;
-                if event::encode(&expected)? != event::encode(output)? {
+                let mut expected = expected;
+                if flow.definition.engine_semantics.is_some() {
+                    expected.mark_m2_14(None);
+                }
+                if event::encode(&expected)? != event::encode(output)?
+                    || node.raw_output_envelope() != Some(event::encode(&expected)?.as_str())
+                {
                     return Err(Error::Corrupt);
                 }
             }
             (Some(output), Some(hash))
                 if output.node_id == node.node_id
                     && output.attempt == node.attempt
-                    && *hash == event::digest(event::encode(output)?.as_bytes()) => {}
+                    && node.output_hash().is_some_and(|actual| *hash == actual) => {}
             (None, None) if state.code_cancel.is_none() => {}
             _ => return Err(Error::Corrupt),
         }
@@ -468,6 +521,12 @@ pub(crate) fn validate(
                 };
                 if flow.definition.execution_policy.is_some() {
                     original.payload["owner_hash"] = event.payload["owner_hash"].clone();
+                }
+                if event.payload["role_history_version"] == 1 {
+                    original.payload["role_history_version"] = json!(1);
+                }
+                if let Some(nonce) = event.payload.get("agent_launch_nonce") {
+                    original.payload["agent_launch_nonce"] = nonce.clone();
                 }
                 if original.content_hash()? != event.content_hash {
                     return Err(Error::Corrupt);

@@ -2,8 +2,16 @@
 
 ## Unreleased
 
+- Add node failure routing/default outputs, atomic flow outputs, and the local encrypted vault/CLI with frozen named revisions. Windows/Linux lifecycle and arm64 macOS fixed-VM qualification have separate, bounded verification records. macOS secret-Agent execution requires an explicit officially qualified VM profile. See `docs/secrets.md` and `docs/verification.md`. These engine-core additions remain Unreleased; the M2 visual editor, management UI and scheduler are not complete, and these changes are not part of the historical v0.1.0 import.
+
+- Linux late-fan-out and loop-restart binding tests require an explicitly delegated test cgroup root. Ordinary test discovery labels these two capability-required cases ignored; neither that label nor a passing refusal test certifies their positive assertions. These are separate from Windows timing qualifications and private actors.
+
+- T-14: separately isolate the Windows qualification that a newly copied Unicode/space-path worker succeeds within the original 3000ms. The current candidate has not obtained that qualification; only historical positive records exist. The test body, expected result and limit are unchanged, and ignored is not passed. The original eight qualifications remain separate; hard resource ceilings, memory and cleanup checks remain mandatory. No unique environmental cause is claimed.
+
+- Security: update bundled SQLite to 3.54.1 through rusqlite 0.41.0 / libsqlite3-sys 0.39.1 for RUSTSEC-2026-0459. The minimum supported Rust version is now 1.89; database schema and historical event bytes are preserved.
+
 - CI-AF-01: push/PR requires the default three-platform matrix and public-boundary aggregate gate. Full all-features tests, Clippy and package checks run in `nightly-all-features` at 17:00 UTC daily (02:00 Asia/Tokyo next day); failures remain failures, with no continue-on-error. Test bodies, assertions, limits and existing Windows ignores are unchanged.
-- Shared hosted-runner resources can prevent native lease/receipt qualification. The observed macOS Store::open liveness issue is unresolved, not assigned a resource-only cause. Independently verified native Windows source baseline `423572b` passed default 295/8 ignored and AF 383/17 ignored; this local record does not certify new CI binaries or a green three-platform AF matrix. The first scheduled nightly result remains unverified; follow CI-AF-01 in README.
+- Shared hosted-runner resources can prevent native lease/receipt qualification. The observed macOS Store::open liveness issue is unresolved, not assigned a resource-only cause. Independently verified native Windows source baseline `423572b` passed default 295/8 ignored and AF 383/17 ignored; this local record does not certify new CI binaries. The observed scheduled [nightly run 44418535570](https://github.com/agilebuilder/acpflow/actions/runs/44418535570), for `2c55396`, reported successful jobs and steps on all three platforms. The local observation has no raw job logs or test-count audit; this historical result does not resolve the earlier default failure or certify a later working tree. Follow CI-AF-01 in README.
 
 ## v0.1.0
 

@@ -1,5 +1,8 @@
 //! Independently authored from approved v0.4.5 and the pre-implementation plan.
+//! v0.6 maintenance: migration cases import actual schema007 text artifacts.
 //! No developer test/model imports. CLI faults require test-hooks explicitly.
+#[path = "support/legacy_schema7.rs"]
+mod legacy_schema7;
 use acpflow::{
     code::CodeError,
     definition::LoadedDefinition,
@@ -218,36 +221,39 @@ fn unchanged(before: &[(String, Vec<Vec<String>>)], root: &Path) {
 #[tokio::test]
 async fn b_read_only_terminal_and_marker_migration_preserve_business_rows() {
     let d = tempfile::tempdir().unwrap();
-    let def = definition(d.path(), false);
-    let e = engine(d.path());
-    e.create(FLOW, &def, &json!({"value":26}), &d.path().join("work"))
-        .unwrap();
-    assert_eq!(e.drive(FLOW).await.unwrap().status, FlowStatus::Succeeded);
-    e.shutdown().await;
+    definition(d.path(), false);
     let db = d.path().join("state.db");
-    rusqlite::Connection::open(&db).unwrap().execute_batch(
-        "DROP TABLE loop_role_owners; DROP TABLE loop_rounds; DROP TABLE fan_out_failures; DROP TABLE fan_out_children; PRAGMA user_version=4;"
-    ).unwrap();
+    // Actual schema007 CLI output, imported before any current Store is opened.
+    legacy_schema7::from_template(&db, &d.path().join("work"), true);
     let before = logical_snapshot(&db);
     let s = Store::open_read_only(&db).unwrap();
     assert_eq!(s.flow(FLOW).unwrap().status, FlowStatus::Succeeded);
     s.events(Some(FLOW)).unwrap();
     drop(s);
     unchanged(&before, d.path());
-    // A controlled version-marker fixture, not a claimed genuine old-v3 row.
+    // A genuine schema007 artifact; no current row was down-versioned.
     let s = Store::open(&db).unwrap();
     drop(s);
     let after = logical_snapshot(&db);
     let additions = [
-        "fan_out_children",
-        "fan_out_failures",
-        "loop_rounds",
-        "loop_role_owners",
+        "failure_resolutions",
+        "flow_results",
+        "loop_role_reset_fences",
+        "vault_meta",
+        "vault_epochs",
+        "vault_revisions",
+        "vault_names",
+        "secret_bindings",
+        "secret_pins",
+        "vault_rotation",
+        "vault_audit",
+        "node_failure_facts",
+        "loop_session_history",
     ];
     for (name, rows) in &before {
         let actual = &after.iter().find(|(n, _)| n == name).unwrap().1;
         if name == "pragma_user_version" {
-            assert_eq!(actual, &vec![vec!["7".to_owned()]]);
+            assert_eq!(actual, &vec![vec!["9".to_owned()]]);
         } else if name == "sqlite_master" {
             assert!(
                 rows.iter().all(|row| actual.contains(row)),
@@ -276,16 +282,9 @@ async fn b_read_only_terminal_and_marker_migration_preserve_business_rows() {
 #[tokio::test]
 async fn b_whole_db_preflight_rejects_pending_without_ledger_before_schema_upgrade() {
     let d = tempfile::tempdir().unwrap();
-    let def = definition(d.path(), true);
-    let e = engine(d.path());
-    e.create(FLOW, &def, &json!({"value":26}), &d.path().join("work"))
-        .unwrap();
-    assert_eq!(
-        e.drive(FLOW).await.unwrap().status,
-        FlowStatus::WaitingHuman
-    );
-    e.shutdown().await;
+    definition(d.path(), true);
     let db = d.path().join("state.db");
+    legacy_schema7::from_template(&db, &d.path().join("work"), false);
     let c = rusqlite::Connection::open(&db).unwrap();
     let raw: String = c
         .query_row(
@@ -309,7 +308,6 @@ async fn b_whole_db_preflight_rejects_pending_without_ledger_before_schema_upgra
             rusqlite::params![serde_json::to_string(&frozen).unwrap(), FLOW],
         )
         .unwrap();
-        c.pragma_update(None, "user_version", 4).unwrap();
         let count: i64 = c
             .query_row("SELECT count(*) FROM code_runs", [], |r| r.get(0))
             .unwrap();
@@ -604,18 +602,10 @@ fn b_migration_rechecks_committed_incompatible_metadata_after_read_only_prefligh
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _context = runtime.enter();
     let d = tempfile::tempdir().unwrap();
-    let def = definition(d.path(), true);
-    let e = engine(d.path());
-    e.create(FLOW, &def, &json!({"value":26}), &d.path().join("work"))
-        .unwrap();
-    assert_eq!(
-        runtime.block_on(e.drive(FLOW)).unwrap().status,
-        FlowStatus::WaitingHuman
-    );
-    runtime.block_on(e.shutdown());
+    definition(d.path(), true);
     let db = d.path().join("state.db");
+    legacy_schema7::from_template(&db, &d.path().join("work"), false);
     let c = rusqlite::Connection::open(&db).unwrap();
-    c.pragma_update(None, "user_version", 4).unwrap();
     let mut driver = Driver::spawn(d.path(), "code-migration-prechecked", true);
     driver.pause(d.path());
     let raw: String = c

@@ -35,7 +35,7 @@ fn total(values: impl Iterator<Item = (Option<u64>, bool)>) -> Result<TokenTotal
     }
     Ok(result)
 }
-fn aggregate(events: impl Iterator<Item = Event>) -> Result<TokenTotals> {
+pub(crate) fn aggregate(events: impl Iterator<Item = Event>) -> Result<TokenTotals> {
     // A response replaces the snapshot for this actual dispatch; repeated
     // reports and replay never create another billable turn.
     let mut turns = BTreeMap::<(String, String, u64, String), (Usage, Usage)>::new();
@@ -119,6 +119,27 @@ impl Store {
             events.sort_by_key(|e| e.seq);
             aggregate(events.into_iter())
         })
+    }
+}
+
+pub(crate) fn reported_usage(totals: &TokenTotals) -> Usage {
+    Usage {
+        input_tokens: totals
+            .input_tokens
+            .complete
+            .then_some(totals.input_tokens.known_sum),
+        output_tokens: totals
+            .output_tokens
+            .complete
+            .then_some(totals.output_tokens.known_sum),
+        cache_read_tokens: totals
+            .cache_read_tokens
+            .complete
+            .then_some(totals.cache_read_tokens.known_sum),
+        cache_write_tokens: totals
+            .cache_write_tokens
+            .complete
+            .then_some(totals.cache_write_tokens.known_sum),
     }
 }
 

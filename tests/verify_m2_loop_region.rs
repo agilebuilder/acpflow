@@ -1,8 +1,11 @@
-//! Independent loop contract acceptance, based on the preimplementation plan.
-//! Does not import implementation-author tests or fixtures.
+//! Loop contract acceptance originally authored independently.
+//! SQLite snapshot preparation is amended by the implementation author; the
+//! original corruption mutations and rejection oracles require independent revalidation.
 use acpflow::{definition::LoadedDefinition, engine::Engine, state::FlowStatus, store::Store};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
+#[path = "support/legacy_schema7.rs"]
+mod legacy_schema7;
 fn step(id: &str, source: &str, body: &str) -> Value {
     json!({"id":id,"type":"code","input":{"source":source},"code":body,"limits":{"timeout_ms":3000}})
 }
@@ -893,9 +896,59 @@ async fn independent_cancel_after_committed_transfer_never_dispatches_new_owner(
     e.shutdown().await;
 }
 
+fn owner_fault_database_image(
+    path: &Path,
+) -> std::collections::BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
+    let connection =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    connection.execute_batch("BEGIN").unwrap();
+    let tables: Vec<String> = connection.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").unwrap()
+        .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    let mut result = std::collections::BTreeMap::new();
+    for table in tables {
+        let query = format!("SELECT * FROM \"{}\"", table.replace('"', "\"\""));
+        let mut statement = connection.prepare(&query).unwrap();
+        let columns = statement.column_count();
+        let mut rows: Vec<Vec<rusqlite::types::Value>> = statement
+            .query_map([], |row| {
+                (0..columns)
+                    .map(|index| row.get(index))
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        rows.sort_by_cached_key(|row| format!("{row:?}"));
+        result.insert(table, rows);
+    }
+    connection.execute_batch("COMMIT").unwrap();
+    result
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn independent_role_owner_foreign_identity_token_and_database_tampering_fail_closed() {
-    let dir = tempfile::tempdir().unwrap();
+    // Keep the actual source and all mutation copies if this single controlled
+    // verification fails; successful tests retain the usual tempfile cleanup.
+    struct Evidence(Option<tempfile::TempDir>);
+    impl Evidence {
+        fn path(&self) -> &Path {
+            self.0.as_ref().unwrap().path()
+        }
+    }
+    impl Drop for Evidence {
+        fn drop(&mut self) {
+            if std::thread::panicking()
+                && let Some(directory) = self.0.take()
+            {
+                eprintln!(
+                    "loop owner fixture evidence retained: {}",
+                    directory.keep().display()
+                );
+            }
+        }
+    }
+    let dir = Evidence(Some(tempfile::tempdir().unwrap()));
     let db = dir.path().join("state.db");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let definition = roles_loop(dir.path(), listener.local_addr().unwrap().port(), false);
@@ -916,7 +969,19 @@ async fn independent_role_owner_foreign_identity_token_and_database_tampering_fa
     assert_eq!(task.await.unwrap().unwrap().status, FlowStatus::Succeeded);
     e.shutdown().await;
     drop(e);
-    for mutation in [
+    let source = rusqlite::Connection::open(&db).unwrap();
+    let integrity: String = source
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        integrity, "ok",
+        "source database is corrupt before any fixture mutation"
+    );
+    let original = Store::open_read_only(&db).unwrap();
+    acpflow::recovery::scan(&original).unwrap();
+    drop(original);
+    let source_image = owner_fault_database_image(&db);
+    for (index, mutation) in [
         "DELETE FROM loop_role_owners",
         "UPDATE loop_role_owners SET owner_node_id='foreign-node'",
         "UPDATE loop_role_owners SET owner_attempt=99",
@@ -924,10 +989,32 @@ async fn independent_role_owner_foreign_identity_token_and_database_tampering_fa
         "UPDATE loop_role_owners SET resume_token='foreign-token'",
         "UPDATE loop_role_owners SET flow_instance_id='foreign-flow'",
         "UPDATE engine_meta SET database_id='foreign-database'",
-    ] {
-        let copy = dir.path().join("corrupt-copy.db");
-        fs::copy(&db, &copy).unwrap();
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let copy = dir.path().join(format!("corrupt-copy-{index}.db"));
+        // SQLite snapshots include committed WAL state. Each mutation gets a
+        // fresh destination so no previous copy's WAL/SHM can be reused.
+        source
+            .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        assert_eq!(
+            owner_fault_database_image(&copy),
+            source_image,
+            "copy must match all original table values before mutation"
+        );
+        let pristine = Store::open_read_only(&copy).unwrap();
+        acpflow::recovery::scan(&pristine).unwrap();
+        drop(pristine);
         let c = rusqlite::Connection::open(&copy).unwrap();
+        let integrity: String = c
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            integrity, "ok",
+            "mutation fixture must start from a healthy snapshot"
+        );
         c.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
         c.execute_batch(mutation).unwrap();
         drop(c);
@@ -944,6 +1031,11 @@ async fn independent_role_owner_foreign_identity_token_and_database_tampering_fa
         }
         fs::remove_file(&copy).unwrap();
     }
+    assert_eq!(
+        owner_fault_database_image(&db),
+        source_image,
+        "fixture mutations must not alter the source database"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1365,29 +1457,43 @@ fn independent_schema6_real_fanout_history_preserves_every_old_table_byte_value_
     }
     assert_eq!(Sha256::digest(fs::read(source).unwrap()), digest);
 }
-#[tokio::test]
-async fn independent_schema7_migration_failure_rolls_back_new_round_table_and_old_bytes() {
+#[test]
+fn independent_schema7_migration_failure_rolls_back_new_round_table_and_old_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state.db");
     let mut doc = code_loop(1, "true == true");
     doc.as_object_mut().unwrap().remove("loop_region");
     doc["edges"].as_array_mut().unwrap().pop();
     let definition = load(dir.path(), &doc).unwrap();
-    let e = engine(&db);
-    e.create(
+    legacy_schema7::create_schema6(
+        &db,
         "old",
         &definition,
         &json!({"n":0}),
         &dir.path().join("workspace"),
-    )
-    .unwrap();
-    e.shutdown().await;
-    drop(e);
+    );
+    // Prove this same genuine pre-loop database passes compatibility checks
+    // and migrates normally before adding the intentional second-DDL clash.
     let c = rusqlite::Connection::open(&db).unwrap();
-    c.execute_batch("DROP TABLE loop_role_owners; DROP TABLE loop_rounds; CREATE TABLE loop_role_owners(sentinel TEXT); PRAGMA user_version=6").unwrap();
+    let control = dir.path().join("migration-control.db");
+    c.execute("VACUUM INTO ?1", [control.to_str().unwrap()])
+        .unwrap();
+    let original = history_bytes(&db);
+    let store = Store::open(&control).unwrap();
+    assert!(acpflow::recovery::scan(&store).is_ok());
+    drop(store);
+    let migrated = history_bytes(&control);
+    for (table, rows) in &original {
+        assert_eq!(
+            &migrated.iter().find(|(name, _)| name == table).unwrap().1,
+            rows
+        );
+    }
+    c.execute_batch("CREATE TABLE loop_role_owners(sentinel TEXT)")
+        .unwrap();
     drop(c);
     let before = history_bytes(&db);
-    assert!(Store::open(&db).is_err());
+    assert!(matches!(Store::open(&db), Err(acpflow::Error::Storage)));
     assert_eq!(history_bytes(&db), before);
     let c = rusqlite::Connection::open(&db).unwrap();
     assert_eq!(

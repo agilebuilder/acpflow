@@ -12,6 +12,15 @@ use tokio::sync::Mutex;
 struct Entry {
     session: Arc<Session>,
     fingerprint: String,
+    flow_id: Option<String>,
+}
+struct Launch<'a> {
+    runtime: &'a Runtime,
+    workspace: &'a Path,
+    deny: &'a [String],
+    permission: &'a Permission,
+    sink: EventSink,
+    context: Option<Arc<super::injected::Context>>,
 }
 struct Inner {
     entries: Mutex<BTreeMap<(String, String), Entry>>,
@@ -55,8 +64,57 @@ impl Pool {
         permission: &Permission,
         sink: EventSink,
     ) -> Result<Arc<Session>> {
+        self.get_or_spawn_request(
+            key,
+            Launch {
+                runtime,
+                workspace,
+                deny,
+                permission,
+                sink,
+                context: None,
+            },
+        )
+        .await
+    }
+    pub(crate) async fn get_or_spawn_injected(
+        &self,
+        key: (&str, &str),
+        context: Arc<super::injected::Context>,
+        sink: EventSink,
+    ) -> Result<Arc<Session>> {
+        self.get_or_spawn_request(
+            key,
+            Launch {
+                runtime: &context.runtime,
+                workspace: &context.workspace,
+                deny: &context.deny,
+                permission: &context.permission,
+                sink,
+                context: Some(context.clone()),
+            },
+        )
+        .await
+    }
+    async fn get_or_spawn_request(
+        &self,
+        key: (&str, &str),
+        launch: Launch<'_>,
+    ) -> Result<Arc<Session>> {
+        let Launch {
+            runtime,
+            workspace,
+            deny,
+            permission,
+            sink,
+            context,
+        } = launch;
         reap(&self.inner, false).await;
-        let fingerprint = crate::event::encode(&(runtime, workspace, deny, permission))?;
+        let fingerprint = if let Some(context) = &context {
+            context.fingerprint(runtime, workspace, deny, permission)?
+        } else {
+            crate::event::encode(&(runtime, workspace, deny, permission))?
+        };
         let key = (key.0.to_string(), key.1.to_string());
         let mut entries = self.inner.entries.lock().await;
         if let Some(entry) = entries.get(&key) {
@@ -64,6 +122,26 @@ impl Pool {
                 return Err(Error::Conflict);
             }
             if entry.session.healthy() {
+                #[cfg(target_os = "macos")]
+                if let Some(mac) = context.as_ref().and_then(|c| c.mac.as_ref()) {
+                    let guard = entry.session.privacy.as_ref().ok_or(Error::Corrupt)?;
+                    let verified = super::macos_injected::validate_cached(
+                        entry
+                            .session
+                            .native_nonce
+                            .as_deref()
+                            .ok_or(Error::Corrupt)?,
+                        mac,
+                        guard,
+                    )
+                    .await;
+                    if let Err(error) = verified {
+                        if let Some(old) = entries.remove(&key) {
+                            old.session.close().await;
+                        }
+                        return Err(error);
+                    }
+                }
                 return Ok(entry.session.clone());
             }
             if let Some(old) = entries.remove(&key) {
@@ -95,7 +173,9 @@ impl Pool {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::Busy)?;
-        let session = Arc::new(
+        let session = Arc::new(if let Some(context) = &context {
+            client::spawn_injected(context.clone(), sink, self.inner.slots.clone()).await?
+        } else {
             client::spawn(
                 runtime,
                 workspace,
@@ -104,14 +184,15 @@ impl Pool {
                 sink,
                 self.inner.slots.clone(),
             )
-            .await?,
-        );
+            .await?
+        });
         drop(slot);
         entries.insert(
             key,
             Entry {
                 session: session.clone(),
                 fingerprint,
+                flow_id: context.as_ref().map(|context| context.flow_id.clone()),
             },
         );
         Ok(session)
@@ -121,6 +202,25 @@ impl Pool {
         let mut entries = self.inner.entries.lock().await;
         if let Some(entry) = entries.remove(&(key.0.to_owned(), key.1.to_owned())) {
             entry.session.close().await;
+        }
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) async fn has_native(&self, nonce: &str) -> bool {
+        self.inner.entries.lock().await.values().any(|entry| {
+            entry.session.native_nonce.as_deref() == Some(nonce) && entry.session.healthy()
+        })
+    }
+    pub(crate) async fn close_flow(&self, flow: &str) {
+        let mut entries = self.inner.entries.lock().await;
+        let keys = entries
+            .iter()
+            .filter(|(_, entry)| entry.flow_id.as_deref() == Some(flow))
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in keys {
+            if let Some(entry) = entries.remove(&key) {
+                entry.session.close().await;
+            }
         }
     }
     pub async fn reap_idle(&self) {

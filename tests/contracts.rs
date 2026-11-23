@@ -127,6 +127,14 @@ fn ordered_edges_use_relative_source_and_default_is_evaluated_last() {
 
 #[test]
 fn strict_yaml_rejects_old_fallback_location_attachments_branches_and_future_nodes() {
+    // outputs was a future field in M1; v0.6 explicitly enables it.
+    assert!(
+        definition::parse(&YAML.replace(
+            "contract_version: \"1\"",
+            "contract_version: \"1\"\n  outputs: []"
+        ))
+        .is_ok()
+    );
     for yaml in [
         YAML.replace(
             "structured: json_final",
@@ -142,10 +150,6 @@ fn strict_yaml_rejects_old_fallback_location_attachments_branches_and_future_nod
         ),
         YAML.replace("type: agent", "type: code"),
         YAML.replace("structured: json_final", "structured: json_file"),
-        YAML.replace(
-            "contract_version: \"1\"",
-            "contract_version: \"1\"\n  outputs: []",
-        ),
         YAML.replace("base: flow_workspace", "base: host_injected"),
         YAML.replace("flow:\n", "flow:\n  id: duplicate\n"),
     ] {

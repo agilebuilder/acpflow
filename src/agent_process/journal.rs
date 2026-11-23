@@ -1,0 +1,1223 @@
+//! Durable launch responsibility, stored in the existing event log/outbox.
+//! No values are accepted by these APIs. Uncertain commits never yield permits.
+use super::{Accepted, LaunchOrigin, LaunchPermit, Origin, PROTOCOL, Ready, request_hash};
+use crate::{
+    Error, Result,
+    definition::{FrozenDefinition, Node},
+    event::{Event, NewEvent},
+    state::{FlowStatus, NodeStatus},
+    store::{self, Store},
+};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+pub(crate) fn validate_frozen(frozen: &FrozenDefinition) -> Result<()> {
+    if let Some(protocol) = &frozen.agent_executor
+        && (!super::known_protocol(protocol)
+            || frozen.engine_semantics.as_deref() != Some(crate::outputs::SEMANTICS)
+            || !frozen
+                .definition
+                .nodes
+                .iter()
+                .any(|node| matches!(node, Node::Agent(agent) if !agent.secrets.is_empty())))
+    {
+        return Err(crate::code::CodeError::IncompatibleExecutor.into());
+    }
+    Ok(())
+}
+fn windows_birth(text: &str) -> bool {
+    text.strip_prefix("windows:").is_some_and(|birth| {
+        birth
+            .parse::<u64>()
+            .is_ok_and(|n| n > 0 && n.to_string() == birth)
+    })
+}
+impl Origin {
+    pub(super) fn validate(&self) -> Result<()> {
+        if let Some(mac) = &self.macos {
+            mac.validate(super::macos_model::Mode::Production)
+                .map_err(|_| Error::Corrupt)?;
+            if self.linux.is_some()
+                || self.nonce != mac.request.nonce
+                || self.parent_pid != mac.controller.pid
+                || self.parent_creation != mac.controller.creation()
+                || self.credential
+                    != (super::Credential::Macos {
+                        device: mac.credential.device,
+                        inode: mac.credential.inode,
+                    })
+            {
+                return Err(Error::Corrupt);
+            }
+            return Ok(());
+        }
+        if let Some(linux) = &self.linux {
+            linux.root.identity.validate()?;
+            linux.group.validate()?;
+            if !super::valid_nonce(&self.nonce)
+                || self.parent_pid == 0
+                || linux.uid == 0
+                || !posix_path(&linux.root.path)
+                || !posix_path(&linux.credential_path)
+                || linux.root.identity.boot != linux.group.boot
+                || !linux_birth(&self.parent_creation, &linux.root.identity.boot)
+                || !matches!(self.credential, super::Credential::Linux { changed_ns, .. } if changed_ns > 0)
+            {
+                return Err(Error::Corrupt);
+            }
+            return Ok(());
+        }
+        if !super::valid_nonce(&self.nonce)
+            || self.parent_pid == 0
+            || !windows_birth(&self.parent_creation)
+            || !matches!(self.credential, super::Credential::Windows { .. })
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+}
+fn posix_path(text: &str) -> bool {
+    text.starts_with('/')
+        && !text.starts_with("//")
+        && !text.contains('\0')
+        && text
+            .split('/')
+            .skip(1)
+            .all(|part| !matches!(part, "" | "." | ".."))
+}
+fn linux_birth(text: &str, boot: &str) -> bool {
+    text.strip_prefix(&format!("linux:{boot}:"))
+        .is_some_and(|ticks| {
+            ticks
+                .parse::<u64>()
+                .is_ok_and(|n| n > 0 && n.to_string() == ticks)
+        })
+}
+impl super::LinuxIdentity {
+    fn validate(&self) -> Result<()> {
+        if !super::valid_nonce(&self.boot) || self.mount == 0 || self.inode == 0 {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+}
+fn ready_shape(ready: &Ready) -> Result<()> {
+    if ready.protocol == super::macos_model::EXECUTOR {
+        let super::Container::MacosHvf {
+            profile_sha256,
+            witness,
+            credential,
+        } = &ready.container
+        else {
+            return Err(Error::Corrupt);
+        };
+        witness.validate().map_err(|_| Error::Corrupt)?;
+        credential.validate().map_err(|_| Error::Corrupt)?;
+        if !super::valid_nonce(&ready.nonce)
+            || !super::macos_model::valid_digest(profile_sha256)
+            || ready.pid != witness.pid
+            || ready.creation != witness.creation()
+            || ready.credential
+                != (super::Credential::Macos {
+                    device: credential.device,
+                    inode: credential.inode,
+                })
+        {
+            return Err(Error::Corrupt);
+        }
+        return Ok(());
+    }
+    if ready.protocol == super::LINUX_PROTOCOL {
+        let super::Container::LinuxCgroup { root, group, name } = &ready.container else {
+            return Err(Error::Corrupt);
+        };
+        root.identity.validate()?;
+        group.validate()?;
+        if !super::valid_nonce(&ready.nonce)
+            || ready.pid == 0
+            || !posix_path(&root.path)
+            || root.identity.boot != group.boot
+            || !linux_birth(&ready.creation, &root.identity.boot)
+            || name != &super::linux_group_name(&ready.nonce)?
+            || !matches!(ready.credential, super::Credential::Linux { changed_ns, .. } if changed_ns > 0)
+        {
+            return Err(Error::Corrupt);
+        }
+        return Ok(());
+    }
+    if ready.protocol != PROTOCOL
+        || !super::valid_nonce(&ready.nonce)
+        || ready.pid == 0
+        || !windows_birth(&ready.creation)
+        || !matches!(ready.credential, super::Credential::Windows { .. })
+        || ready.container
+            != (super::Container::WindowsJob {
+                name: format!("Global\\acpflow-agent-{}", ready.nonce),
+            })
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+fn origin_ready_matches(origin: &Origin, ready: &Ready) -> bool {
+    if ready.protocol != origin.protocol() {
+        return false;
+    }
+    if let Some(mac) = &origin.macos {
+        return matches!(&ready.container,super::Container::MacosHvf{profile_sha256,witness,credential}
+            if origin.linux.is_none() && profile_sha256==&mac.request.profile_sha256
+            && credential==&mac.credential && witness.boot==mac.boot
+            && witness.pid!=mac.controller.pid && witness.audit[1..5]==mac.controller.audit[1..5]);
+    }
+    match (&origin.linux, &ready.container) {
+        (Some(linux), super::Container::LinuxCgroup { root, group, .. }) => {
+            root == &linux.root && group == &linux.group
+        }
+        (None, super::Container::WindowsJob { .. }) => true,
+        _ => false,
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchRecord {
+    pub nonce: String,
+    pub birth_node_id: String,
+    pub birth_attempt: u32,
+    pub request_hash: String,
+    origin: Origin,
+    pub ready: Option<Ready>,
+    pub authorized: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub closed: bool,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+impl LaunchRecord {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(super) fn origin(&self) -> &Origin {
+        &self.origin
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Change {
+    Start {
+        record: Box<LaunchRecord>,
+    },
+    Own {
+        nonce: String,
+        ready: Box<Ready>,
+    },
+    Authorize {
+        nonce: String,
+    },
+    Revoke {
+        nonce: String,
+    },
+    Close {
+        nonce: String,
+        ready_hash: Option<String>,
+        callbacks: String,
+    },
+}
+impl Change {
+    fn nonce(&self) -> &str {
+        match self {
+            Self::Start { record } => &record.nonce,
+            Self::Own { nonce, .. }
+            | Self::Authorize { nonce }
+            | Self::Revoke { nonce }
+            | Self::Close { nonce, .. } => nonce,
+        }
+    }
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Start { .. } => "AgentLaunchStarted",
+            Self::Own { .. } => "AgentLaunchOwned",
+            Self::Authorize { .. } => "AgentLaunchAuthorized",
+            Self::Revoke { .. } => "AgentLaunchRevoked",
+            Self::Close { .. } => "AgentLaunchClosed",
+        }
+    }
+    fn new_event(&self, flow: &str, node: &str) -> Result<NewEvent> {
+        Ok(NewEvent {
+            event_id: format!("agent:{}:{}", self.nonce(), self.kind()),
+            flow_instance_id: flow.into(),
+            node_instance_id: Some(node.into()),
+            kind: self.kind().into(),
+            payload: json!({"agent_control":self}),
+        })
+    }
+}
+fn spec(connection: &Connection, flow: &str, node_id: &str, origin: &Origin) -> Result<String> {
+    let flow = store::get_flow(connection, flow)?;
+    crate::vault::bindings::verify(connection, &flow)?;
+    validate_frozen(&flow.definition)?;
+    if !flow
+        .definition
+        .agent_executor
+        .as_deref()
+        .is_some_and(super::known_protocol)
+    {
+        return Err(Error::Transition);
+    }
+    let node = store::get_node(connection, node_id)?;
+    if node.flow_instance_id != flow.id {
+        return Err(Error::Corrupt);
+    }
+    let agent = flow
+        .definition
+        .definition
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            Node::Agent(a)
+                if a.id == node.node_id && !a.secrets.is_empty() && a.fan_out.is_none() =>
+            {
+                Some(a)
+            }
+            _ => None,
+        })
+        .ok_or(Error::Transition)?;
+    let bindings = flow
+        .definition
+        .secret_bindings
+        .as_ref()
+        .ok_or(Error::Corrupt)?;
+    let refs = bindings.nodes.get(&agent.id).ok_or(Error::Corrupt)?;
+    let runtime = flow
+        .definition
+        .runtimes
+        .get(&agent.runtime)
+        .ok_or(Error::Corrupt)?;
+    if let Some(mac) = &origin.macos {
+        super::macos_bindings::validate_shape(&flow.definition)?;
+        let binding = flow
+            .definition
+            .agent_vm_profiles
+            .as_ref()
+            .and_then(|m| m.get(&agent.runtime))
+            .ok_or(Error::Corrupt)?;
+        let scope = super::macos_model::host_scope(&flow.definition, agent, &flow.workspace)?;
+        let mut allowed = runtime.secret_env_allowlist.clone();
+        allowed.sort();
+        if flow.definition.agent_executor.as_deref() != Some(super::macos_model::EXECUTOR)
+            || mac.request.runtime_sha256 != binding.runtime_sha256
+            || binding.runtime_sha256
+                != super::macos_model::runtime_fingerprint(&agent.runtime, runtime)?
+            || mac.request.profile_sha256 != binding.profile_sha256
+            || mac.request.host_scope_sha256 != scope.fingerprint()?
+            || &mac.request.references != refs
+            || mac.request.guest_runtime.secret_env_allowlist != allowed
+            || mac.request.guest_runtime.idle_ttl != runtime.idle_ttl
+        {
+            return Err(Error::Corrupt);
+        }
+        return mac.request.fingerprint();
+    }
+    request_hash(runtime, &flow.workspace, refs)
+}
+struct Replay {
+    records: BTreeMap<String, LaunchRecord>,
+    running: bool,
+    nodes: BTreeMap<String, (u32, NodeStatus)>,
+}
+impl Replay {
+    fn eligible(&self, node: &str, attempt: u32) -> bool {
+        self.running && self.nodes.get(node) == Some(&(attempt, NodeStatus::Running))
+    }
+}
+fn replay(connection: &Connection, flow: &str) -> Result<Replay> {
+    let version = store::sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+    let events = store::verified_events(connection, version)?;
+    replay_verified(connection, flow, &events)
+}
+fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Result<Replay> {
+    store::get_flow(connection, flow)?;
+    let mut records = BTreeMap::<String, LaunchRecord>::new();
+    let mut running = false;
+    let mut nodes = BTreeMap::<String, (u32, NodeStatus)>::new();
+    for event in events.iter().filter(|event| event.flow_instance_id == flow) {
+        let launch_kind = matches!(
+            event.kind.as_str(),
+            "AgentLaunchStarted"
+                | "AgentLaunchOwned"
+                | "AgentLaunchAuthorized"
+                | "AgentLaunchRevoked"
+                | "AgentLaunchClosed"
+        );
+        if !launch_kind {
+            if event.kind == "AgentSecretGuardStarted" {
+                let id = event.node_instance_id.as_deref().ok_or(Error::Corrupt)?;
+                let node = store::get_node(connection, id)?;
+                let (attempt, status) = nodes.get(id).ok_or(Error::Corrupt)?;
+                let expected = guard_event(connection, &node, *attempt)?;
+                if !running
+                    || *status != NodeStatus::Running
+                    || event.payload["_engine_audit_only"] == true
+                    || !event.same_content(&expected)
+                {
+                    return Err(Error::Corrupt);
+                }
+            }
+            if event.kind == "SessionReady" && event.payload["_engine_audit_only"] != true {
+                let id = event.node_instance_id.as_deref().ok_or(Error::Corrupt)?;
+                let current_node = store::get_node(connection, id)?;
+                let required = requires_session_link(connection, &current_node)?;
+                if required != event.payload.get("agent_launch_nonce").is_some() {
+                    return Err(Error::Corrupt);
+                }
+                if let Some(nonce) = event.payload.get("agent_launch_nonce") {
+                    let nonce = nonce.as_str().ok_or(Error::Corrupt)?;
+                    let id = event.node_instance_id.as_deref().ok_or(Error::Corrupt)?;
+                    let node = store::get_node(connection, id)?;
+                    let (attempt, status) = nodes.get(id).ok_or(Error::Corrupt)?;
+                    if *status != NodeStatus::Running {
+                        return Err(Error::Corrupt);
+                    }
+                    let record = records.get(nonce).ok_or(Error::Corrupt)?;
+                    let transfer = events
+                        .iter()
+                        .find(|previous| previous.seq + 1 == event.seq)
+                        .filter(|previous| {
+                            previous.kind == "LoopSessionTransfer"
+                                && previous.flow_instance_id == flow
+                        });
+                    let historical = if let Some(transfer) = transfer {
+                        let source_id = transfer.payload["old_node_id"]
+                            .as_str()
+                            .ok_or(Error::Corrupt)?;
+                        let source_attempt = transfer.payload["old_attempt"]
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or(Error::Corrupt)?;
+                        let source = events
+                            .iter()
+                            .rev()
+                            .find(|source| {
+                                source.seq < transfer.seq
+                                    && source.node_instance_id.as_deref() == Some(source_id)
+                                    && source.kind == "SessionReady"
+                                    && source.payload["_engine_audit_only"] != true
+                                    && source.event_id.starts_with(&format!(
+                                        "{source_id}:{source_attempt}:SessionReady:"
+                                    ))
+                            })
+                            .ok_or(Error::Corrupt)?;
+                        if nodes.get(source_id) != Some(&(source_attempt, NodeStatus::Succeeded))
+                            || source.payload["agent_launch_nonce"]
+                                != event.payload["agent_launch_nonce"]
+                            || source.payload["session_id"] != event.payload["session_id"]
+                            || transfer.node_instance_id != event.node_instance_id
+                        {
+                            return Err(Error::Corrupt);
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    validate_record_link(connection, &node, *attempt, record, historical)?;
+                }
+            }
+            if event.payload["_engine_audit_only"] != true {
+                match event.kind.as_str() {
+                    "Start" | "HumanResumed" | "HumanInput" => running = true,
+                    "CancelRequested"
+                    | "FlowFailed"
+                    | "FlowOutputsEvaluated"
+                    | "FlowOutputFailed"
+                    | "HumanRequested" => running = false,
+                    _ => {}
+                }
+                if let Some(id) = &event.node_instance_id {
+                    if event.kind == "NodeStart" {
+                        let attempt = event
+                            .event_id
+                            .strip_prefix(&format!("{id}:"))
+                            .and_then(|id| id.strip_suffix(":NodeStart"))
+                            .and_then(|id| id.parse::<u32>().ok())
+                            .filter(|n| *n > 0)
+                            .ok_or(Error::Corrupt)?;
+                        nodes.insert(id.clone(), (attempt, NodeStatus::Running));
+                    } else if let Some((attempt, status)) = nodes.get_mut(id) {
+                        match event.kind.as_str() {
+                            "NodeComplete" => *status = NodeStatus::Succeeded,
+                            "NodeFailed" => *status = NodeStatus::Failed,
+                            "NodeCancelled" => *status = NodeStatus::Cancelled,
+                            "HumanRequested" => *status = NodeStatus::AwaitingHuman,
+                            "HumanResumed" | "HumanInput" => *status = NodeStatus::Running,
+                            "RetryScheduled" => {
+                                *attempt = u32::try_from(
+                                    event.payload["next_attempt"]
+                                        .as_u64()
+                                        .ok_or(Error::Corrupt)?,
+                                )
+                                .map_err(|_| Error::Corrupt)?;
+                                *status = NodeStatus::Pending;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let change: Change = serde_json::from_value(event.payload["agent_control"].clone())
+            .map_err(|_| Error::Corrupt)?;
+        let node_id = event.node_instance_id.as_deref().ok_or(Error::Corrupt)?;
+        let expected = change.new_event(flow, node_id)?;
+        if event.kind != change.kind() || !event.same_content(&expected) {
+            return Err(Error::Corrupt);
+        }
+        match change {
+            Change::Start { record } => {
+                let record = *record;
+                record.origin.validate()?;
+                let node = store::get_node(connection, node_id)?;
+                if record.birth_node_id != node_id
+                    || record.birth_attempt == 0
+                    || record.birth_attempt > node.attempt
+                    || record.nonce != record.origin.nonce
+                    || record.ready.is_some()
+                    || record.authorized
+                    || record.revoked
+                    || record.closed
+                    || !running
+                    || nodes.get(node_id) != Some(&(record.birth_attempt, NodeStatus::Running))
+                    || event.payload["_engine_audit_only"] == true
+                    || record.request_hash != spec(connection, flow, node_id, &record.origin)?
+                    || store::get_flow(connection, flow)?
+                        .definition
+                        .agent_executor
+                        .as_deref()
+                        != Some(record.origin.protocol())
+                    || records.contains_key(&record.nonce)
+                {
+                    return Err(Error::Corrupt);
+                }
+                records.insert(record.nonce.clone(), record);
+            }
+            Change::Own { nonce, ready } => {
+                let ready = *ready;
+                ready_shape(&ready)?;
+                let record = records.get_mut(&nonce).ok_or(Error::Corrupt)?;
+                if record.birth_node_id != node_id
+                    || record.ready.is_some()
+                    || record.closed
+                    || ready.nonce != nonce
+                    || ready.credential != record.origin.credential
+                    || ready.pid == record.origin.parent_pid
+                    || !origin_ready_matches(&record.origin, &ready)
+                {
+                    return Err(Error::Corrupt);
+                }
+                record.ready = Some(ready);
+            }
+            Change::Authorize { nonce } => {
+                let record = records.get_mut(&nonce).ok_or(Error::Corrupt)?;
+                if record.birth_node_id != node_id
+                    || record.ready.is_none()
+                    || record.authorized
+                    || record.revoked
+                    || record.closed
+                    || !running
+                    || nodes.get(node_id) != Some(&(record.birth_attempt, NodeStatus::Running))
+                    || event.payload["_engine_audit_only"] == true
+                {
+                    return Err(Error::Corrupt);
+                }
+                record.authorized = true;
+            }
+            Change::Revoke { nonce } => {
+                let record = records.get_mut(&nonce).ok_or(Error::Corrupt)?;
+                if record.birth_node_id != node_id
+                    || record.revoked
+                    || record.closed
+                    || (record.origin.linux.is_none() && record.origin.macos.is_none())
+                {
+                    return Err(Error::Corrupt);
+                }
+                record.revoked = true;
+            }
+            Change::Close {
+                nonce,
+                ready_hash,
+                callbacks,
+            } => {
+                let record = records.get_mut(&nonce).ok_or(Error::Corrupt)?;
+                let expected = record
+                    .ready
+                    .as_ref()
+                    .map(|ready| {
+                        crate::event::canonical_encode(ready)
+                            .map(|text| crate::event::digest(text.as_bytes()))
+                    })
+                    .transpose()?;
+                if record.birth_node_id != node_id
+                    || record.closed
+                    || ((record.origin.linux.is_some() || record.origin.macos.is_some())
+                        && !record.revoked)
+                    || ready_hash != expected
+                    || !matches!(callbacks.as_str(), "scope" | "parent_exited")
+                {
+                    return Err(Error::Corrupt);
+                }
+                record.closed = true;
+            }
+        }
+    }
+    Ok(Replay {
+        records,
+        running,
+        nodes,
+    })
+}
+fn validate_record_link(
+    connection: &Connection,
+    node: &crate::store::NodeInstance,
+    attempt: u32,
+    record: &LaunchRecord,
+    historical: bool,
+) -> Result<()> {
+    if !record.authorized
+        || record.ready.is_none()
+        || ((record.closed || record.revoked) && !historical)
+        || record.request_hash
+            != spec(connection, &node.flow_instance_id, &node.id, &record.origin)?
+    {
+        return Err(Error::Corrupt);
+    }
+    let born = store::get_node(connection, &record.birth_node_id)?;
+    if born.flow_instance_id != node.flow_instance_id || born.node_id != node.node_id {
+        return Err(Error::Corrupt);
+    }
+    if born.id == node.id {
+        if record.birth_attempt != attempt {
+            return Err(Error::Corrupt);
+        }
+    } else if born.region_id.is_none()
+        || born.region_id != node.region_id
+        || born
+            .iteration
+            .is_none_or(|iteration| node.iteration.is_none_or(|current| iteration >= current))
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+fn requires_session_link(
+    connection: &Connection,
+    node: &crate::store::NodeInstance,
+) -> Result<bool> {
+    let flow = store::get_flow(connection, &node.flow_instance_id)?;
+    Ok(flow.definition.event_privacy.as_deref()==Some(super::privacy::FORMAT)
+        && flow.definition.definition.nodes.iter().any(|kind|matches!(kind,Node::Agent(agent) if agent.id==node.node_id&&!agent.secrets.is_empty())))
+}
+pub(crate) fn validate_session_link(
+    connection: &Connection,
+    node: &crate::store::NodeInstance,
+    nonce: Option<&str>,
+) -> Result<()> {
+    if !requires_session_link(connection, node)? {
+        return if nonce.is_none() {
+            Ok(())
+        } else {
+            Err(Error::Transition)
+        };
+    }
+    let nonce = nonce.ok_or(Error::Transition)?;
+    let history = replay(connection, &node.flow_instance_id)?;
+    let record = history.records.get(nonce).ok_or(Error::Corrupt)?;
+    validate_record_link(connection, node, node.attempt, record, false)
+}
+fn guard_event(
+    connection: &Connection,
+    node: &crate::store::NodeInstance,
+    attempt: u32,
+) -> Result<NewEvent> {
+    if !requires_session_link(connection, node)? {
+        return Err(Error::Corrupt);
+    }
+    let flow = store::get_flow(connection, &node.flow_instance_id)?;
+    let bindings = flow
+        .definition
+        .secret_bindings
+        .as_ref()
+        .ok_or(Error::Corrupt)?;
+    let refs = bindings.nodes.get(&node.node_id).ok_or(Error::Corrupt)?;
+    Ok(NewEvent {
+        event_id: format!("{}:{attempt}:AgentSecretGuardStarted", node.id),
+        flow_instance_id: flow.id.clone(),
+        node_instance_id: Some(node.id.clone()),
+        kind: "AgentSecretGuardStarted".into(),
+        payload: json!({"references_hash":crate::event::digest(crate::event::canonical_encode(&(&bindings.vault_uuid,refs))?.as_bytes())}),
+    })
+}
+impl Store {
+    pub(crate) fn start_agent_secret_guard(&mut self, id: &str) -> Result<()> {
+        self.apply_events(
+            |tx| {
+                let node = store::get_node(tx, id)?;
+                let flow = store::get_flow(tx, &node.flow_instance_id)?;
+                if flow.status != FlowStatus::Running || node.status != NodeStatus::Running {
+                    return Err(Error::AgentCancelled);
+                }
+                Ok(vec![guard_event(tx, &node, node.attempt)?])
+            },
+            None,
+            |_, _| Ok(false),
+        )?;
+        Ok(())
+    }
+    /// Read-only reconstruction; records remain outstanding until the later
+    /// native-exit AND callback-drain cleanup integration confirms closure.
+    pub fn agent_launches(&self, flow: &str) -> Result<Vec<LaunchRecord>> {
+        self.consistent_read(|store| {
+            Ok(replay(&store.connection, flow)?
+                .records
+                .into_values()
+                .collect())
+        })
+    }
+    /// Must return successfully BEFORE spawning the trusted helper. Native
+    /// preparation and credential file I/O must happen outside Store locks.
+    pub fn start_agent_launch(&mut self, node_id: &str, origin: &LaunchOrigin) -> Result<()> {
+        origin.0.validate()?;
+        let node = self.node(node_id)?;
+        let flow_id = node.flow_instance_id.clone();
+        self.apply_events(
+            |tx| {
+                let history = replay(tx, &flow_id)?;
+                let records = &history.records;
+                let node = store::get_node(tx, node_id)?;
+                let record = LaunchRecord {
+                    nonce: origin.0.nonce.clone(),
+                    birth_node_id: node_id.into(),
+                    birth_attempt: node.attempt,
+                    request_hash: spec(tx, &flow_id, node_id, &origin.0)?,
+                    origin: origin.0.clone(),
+                    ready: None,
+                    authorized: false,
+                    revoked: false,
+                    closed: false,
+                };
+                if let Some(old) = records.get(&record.nonce) {
+                    let mut original = old.clone();
+                    original.ready = None;
+                    original.authorized = false;
+                    original.revoked = false;
+                    original.closed = false;
+                    return if original == record {
+                        Ok(vec![])
+                    } else {
+                        Err(Error::Conflict)
+                    };
+                }
+                if store::get_flow_status(tx, &flow_id)? != FlowStatus::Running
+                    || node.status != NodeStatus::Running
+                    || records
+                        .values()
+                        .any(|r| r.birth_node_id == node_id && !r.closed)
+                {
+                    return Err(Error::Transition);
+                }
+                if !history.eligible(node_id, node.attempt) {
+                    return Err(Error::Corrupt);
+                }
+                if store::get_flow(tx, &flow_id)?
+                    .definition
+                    .agent_executor
+                    .as_deref()
+                    != Some(origin.0.protocol())
+                {
+                    return Err(Error::Corrupt);
+                }
+                Ok(vec![
+                    Change::Start {
+                        record: Box::new(record),
+                    }
+                    .new_event(&flow_id, node_id)?,
+                ])
+            },
+            None,
+            |_, _| Ok(false),
+        )?;
+        Ok(())
+    }
+    /// Accepts an identity authenticated by a live Control. This remains legal
+    /// after cancellation: recording an already-born helper is cleanup evidence,
+    /// never permission to execute the third-party runtime.
+    pub fn own_agent_launch(&mut self, flow: &str, accepted: &Accepted) -> Result<()> {
+        let ready = accepted.ready();
+        ready_shape(ready)?;
+        self.apply_events(
+            |tx| {
+                let history = replay(tx, flow)?;
+                let records = &history.records;
+                let record = records.get(&ready.nonce).ok_or(Error::Transition)?;
+                if record.closed {
+                    return Err(Error::Transition);
+                }
+                if accepted.controller_pid != record.origin.parent_pid
+                    || accepted.controller_creation != record.origin.parent_creation
+                {
+                    return Err(Error::Corrupt);
+                }
+                if let Some(old) = &record.ready {
+                    return if old == ready {
+                        Ok(vec![])
+                    } else {
+                        Err(Error::Conflict)
+                    };
+                }
+                if ready.credential != record.origin.credential
+                    || ready.pid == record.origin.parent_pid
+                    || !origin_ready_matches(&record.origin, ready)
+                {
+                    return Err(Error::Corrupt);
+                }
+                Ok(vec![
+                    Change::Own {
+                        nonce: ready.nonce.clone(),
+                        ready: Box::new(ready.clone()),
+                    }
+                    .new_event(flow, &record.birth_node_id)?,
+                ])
+            },
+            None,
+            |_, _| Ok(false),
+        )?;
+        Ok(())
+    }
+    /// A permit is issued ONLY for a freshly committed event. Repeated calls,
+    /// cancellation, or an uncertain prior commit cannot reconstruct a permit.
+    pub fn authorize_agent_launch(
+        &mut self,
+        flow: &str,
+        nonce: &str,
+    ) -> Result<Option<LaunchPermit>> {
+        let planned = std::cell::RefCell::new(None);
+        let result = self.apply_events(
+            |tx| {
+                let history = replay(tx, flow)?;
+                let records = &history.records;
+                let record = records.get(nonce).ok_or(Error::Transition)?;
+                let ready = record.ready.clone().ok_or(Error::Transition)?;
+                if record.authorized || record.closed || record.revoked {
+                    return Ok(vec![]);
+                }
+                let node = store::get_node(tx, &record.birth_node_id)?;
+                if store::get_flow_status(tx, flow)? != FlowStatus::Running
+                    || node.status != NodeStatus::Running
+                    || node.attempt != record.birth_attempt
+                {
+                    return Ok(vec![]);
+                }
+                if !history.eligible(&record.birth_node_id, record.birth_attempt) {
+                    return Err(Error::Corrupt);
+                }
+                *planned.borrow_mut() = Some(LaunchPermit {
+                    ready,
+                    request_hash: record.request_hash.clone(),
+                });
+                Ok(vec![
+                    Change::Authorize {
+                        nonce: nonce.into(),
+                    }
+                    .new_event(flow, &record.birth_node_id)?,
+                ])
+            },
+            None,
+            |_, _| Ok(true),
+        )?;
+        Ok(if result.inserted {
+            crate::engine::fault_hook("agent-launch-authorize-postcommit", nonce);
+            planned.into_inner()
+        } else {
+            None
+        })
+    }
+    /// Final sending permission, distinct from the earlier fresh authorization.
+    /// IMMEDIATE also orders external cancel writers with the in-memory marker;
+    /// a deferred snapshot alone could let cancellation commit before the mark.
+    /// The callback only takes Scope's short state lock and marks Sending.
+    pub fn with_agent_send_authority<T>(
+        &self,
+        flow: &str,
+        node_id: &str,
+        permit: &LaunchPermit,
+        mark: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if !self.connection.is_autocommit() {
+            return Err(Error::Transition);
+        }
+        let tx = store::sql(rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        ))?;
+        let history = replay(&tx, flow)?;
+        let record = history
+            .records
+            .get(&permit.ready.nonce)
+            .ok_or(Error::Corrupt)?;
+        let node = store::get_node(&tx, node_id)?;
+        if record.birth_node_id != node_id
+            || node.flow_instance_id != flow
+            || record.ready.as_ref() != Some(&permit.ready)
+            || record.request_hash != permit.request_hash
+        {
+            return Err(Error::Conflict);
+        }
+        if !record.authorized || node.attempt < record.birth_attempt {
+            return Err(Error::Corrupt);
+        }
+        if node.attempt > record.birth_attempt
+            || node.status != NodeStatus::Running
+            || store::get_flow_status(&tx, flow)? != FlowStatus::Running
+            || record.revoked
+            || record.closed
+        {
+            return Err(Error::AgentCancelled);
+        }
+        if !history.eligible(node_id, node.attempt) {
+            return Err(Error::Corrupt);
+        }
+        let result = mark()?;
+        store::sql(tx.commit())?;
+        Ok(result)
+    }
+    /// Linux/Mac retirement is durable before any native kill/confirmation. This
+    /// never changes historical Windows v1 records or issues execution permits.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn revoke_agent_launch(&mut self, flow: &str, nonce: &str) -> Result<()> {
+        self.apply_events(
+            |tx| {
+                let history = replay(tx, flow)?;
+                let record = history.records.get(nonce).ok_or(Error::Transition)?;
+                if (record.origin.linux.is_none() && record.origin.macos.is_none())
+                    || record.revoked
+                    || record.closed
+                {
+                    return Ok(vec![]);
+                }
+                Ok(vec![
+                    Change::Revoke {
+                        nonce: nonce.into(),
+                    }
+                    .new_event(flow, &record.birth_node_id)?,
+                ])
+            },
+            None,
+            |_, _| Ok(false),
+        )?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    pub fn revoke_mac_agent_launch(&mut self, flow: &str, nonce: &str) -> Result<()> {
+        self.revoke_agent_launch(flow, nonce)
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn close_agent_launch(
+        &mut self,
+        flow: &str,
+        receipt: &super::CleanupReceipt,
+    ) -> Result<()> {
+        self.apply_events(
+            |tx| {
+                let history = replay(tx, flow)?;
+                let record = history
+                    .records
+                    .get(&receipt.origin.nonce)
+                    .ok_or(Error::Transition)?;
+                if record.origin != receipt.origin || record.ready != receipt.ready {
+                    return Err(Error::Corrupt);
+                }
+                if record.closed {
+                    return Ok(vec![]);
+                }
+                if record.origin.linux.is_some() && !record.revoked {
+                    return Err(Error::Transition);
+                }
+                let ready_hash = record
+                    .ready
+                    .as_ref()
+                    .map(|ready| {
+                        crate::event::canonical_encode(ready)
+                            .map(|text| crate::event::digest(text.as_bytes()))
+                    })
+                    .transpose()?;
+                Ok(vec![
+                    Change::Close {
+                        nonce: record.nonce.clone(),
+                        ready_hash,
+                        callbacks: receipt.callbacks.into(),
+                    }
+                    .new_event(flow, &record.birth_node_id)?,
+                ])
+            },
+            None,
+            |_, _| Ok(false),
+        )?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    pub fn close_mac_agent_launch(
+        &mut self,
+        flow: &str,
+        receipt: &super::macos_recovery::CheckedClose<'_>,
+    ) -> Result<()> {
+        self.apply_events(
+            |tx| {
+                let history = replay(tx, flow)?;
+                let record = history
+                    .records
+                    .get(&receipt.origin().nonce)
+                    .ok_or(Error::Transition)?;
+                if record.origin() != receipt.origin() || &record.ready != receipt.ready() {
+                    return Err(Error::Corrupt);
+                }
+                if record.closed {
+                    return Ok(vec![]);
+                }
+                if record.origin.macos.is_none() || !record.revoked {
+                    return Err(Error::Transition);
+                }
+                let ready_hash = record
+                    .ready
+                    .as_ref()
+                    .map(|ready| {
+                        crate::event::canonical_encode(ready)
+                            .map(|text| crate::event::digest(text.as_bytes()))
+                    })
+                    .transpose()?;
+                Ok(vec![
+                    Change::Close {
+                        nonce: record.nonce.clone(),
+                        ready_hash,
+                        callbacks: receipt.callbacks().into(),
+                    }
+                    .new_event(flow, &record.birth_node_id)?,
+                ])
+            },
+            None,
+            |_, _| Ok(false),
+        )?;
+        Ok(())
+    }
+}
+
+pub(crate) fn verify_events(connection: &Connection, events: &[Event]) -> Result<()> {
+    for event in events.iter().filter(|event| {
+        event.kind == "NodeFailed" && event.payload.get("secret_preparation_failed").is_some()
+    }) {
+        let id = event.node_instance_id.as_deref().ok_or(Error::Corrupt)?;
+        let node = store::get_node(connection, id)?;
+        if event.kind != "NodeFailed"
+            || event.payload["secret_preparation_failed"] != true
+            || event.payload["code"] != "secret_preparation"
+            || !requires_session_link(connection, &node)?
+            || events.iter().any(|old| {
+                old.flow_instance_id == event.flow_instance_id
+                    && old.seq < event.seq
+                    && matches!(
+                        old.kind.as_str(),
+                        "AgentSecretGuardStarted" | "AgentLaunchAuthorized"
+                    )
+            })
+        {
+            return Err(Error::Corrupt);
+        }
+    }
+    let mut flows = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind.as_str(),
+                "AgentLaunchStarted"
+                    | "AgentLaunchOwned"
+                    | "AgentLaunchAuthorized"
+                    | "AgentLaunchRevoked"
+                    | "AgentLaunchClosed"
+            )
+        })
+        .map(|e| e.flow_instance_id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    for event in events {
+        if event.kind == "AgentSecretGuardStarted" {
+            flows.insert(event.flow_instance_id.as_str());
+        }
+        if event.kind == "SessionReady" && event.payload.get("agent_launch_nonce").is_some() {
+            flows.insert(event.flow_instance_id.as_str());
+        }
+        if event.kind == "Start"
+            && store::get_flow(connection, &event.flow_instance_id)?
+                .definition
+                .event_privacy
+                .is_some()
+        {
+            flows.insert(event.flow_instance_id.as_str());
+        }
+    }
+    for flow in flows {
+        replay_verified(connection, flow, events)?;
+    }
+    Ok(())
+}
+
+// Append unchanged to an isolated src/agent_process/journal.rs.
+// Real approval/Store transactions only; no secret, process, worker or VM.
+#[cfg(test)]
+mod independent_approval_human_input_replay {
+    use super::*;
+    use crate::{definition::LoadedDefinition, engine::Engine};
+    use std::{path::PathBuf, sync::Arc};
+
+    fn history(store: &Store, flow: &str) -> Vec<(String, String, String, String)> {
+        store.connection.prepare("SELECT event_id,payload,prev_hash,hash FROM event_log WHERE flow_instance_id=?1 ORDER BY seq")
+            .unwrap().query_map([flow], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    }
+
+    async fn exercise(approved: bool) {
+        let root = std::env::var_os("ACPF_APPROVAL_REPLAY_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        assert!(root.is_absolute());
+        let case = tempfile::Builder::new()
+            .prefix("approval-replay-")
+            .tempdir_in(root)
+            .unwrap()
+            .keep();
+        let file = case.join("definition.json");
+        std::fs::write(&file, serde_json::to_vec(&json!({
+            "acpflow_version":"1", "flow":{"id":"approval-replay","contract_version":"1"}, "runtimes":{},
+            "nodes":[
+                {"type":"approval","id":"review","input":{"template":"public review"},"approve_edge":"yes","reject_edge":"no"},
+                {"type":"code","id":"after","input":{"source":"flow.input"},"code":"return {ok:true};"}
+            ],
+            "edges":[{"id":"entry","from":"start","to":"review"},
+                {"id":"yes","from":"review","to":"after"},{"id":"no","from":"review","to":"after"},
+                {"id":"done","from":"after","to":"end"}]
+        })).unwrap()).unwrap();
+        let definition = LoadedDefinition::load(&file).unwrap();
+        let db = case.join("ordinary.sqlite3");
+        let engine = Engine::new(Store::open(&db).unwrap(), Arc::new(|_| Ok(())));
+        let id = if approved {
+            "approved-flow"
+        } else {
+            "rejected-flow"
+        };
+        engine.create(id, &definition, &json!({}), &case).unwrap();
+        assert_eq!(
+            engine.drive(id).await.unwrap().status,
+            FlowStatus::WaitingHuman
+        );
+        let mut store = Store::open(&db).unwrap();
+        let node = store
+            .nodes(id)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.node_id == "review")
+            .unwrap();
+        let request = store.node_request(&node.id).unwrap().unwrap();
+        assert_eq!(node.status, NodeStatus::AwaitingHuman);
+        let before = replay(&store.connection, id).unwrap();
+        assert!(!before.running);
+        assert!(!before.eligible(&node.id, node.attempt));
+        assert_eq!(
+            before.nodes.get(&node.id),
+            Some(&(node.attempt, NodeStatus::AwaitingHuman))
+        );
+        let frozen: String = store
+            .connection
+            .query_row(
+                "SELECT definition_snapshot FROM flow_instances WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let prefix = history(&store, id);
+        assert!(
+            store
+                .decide(
+                    &node.id,
+                    Some(&request.request_id),
+                    approved,
+                    "public decision"
+                )
+                .unwrap()
+                .inserted
+        );
+        assert_eq!(store.flow(id).unwrap().status, FlowStatus::Running);
+        assert_eq!(store.node(&node.id).unwrap().status, NodeStatus::Running);
+        let after = replay(&store.connection, id).unwrap();
+        assert!(after.running);
+        assert!(after.eligible(&node.id, node.attempt));
+        assert_eq!(
+            after.nodes.get(&node.id),
+            Some(&(node.attempt, NodeStatus::Running))
+        );
+        let events = store.events(Some(id)).unwrap();
+        assert_eq!(events.iter().filter(|e| e.kind == "HumanInput").count(), 1);
+        assert_eq!(
+            events.iter().filter(|e| e.kind == "HumanResumed").count(),
+            0
+        );
+        let input = events.iter().find(|e| e.kind == "HumanInput").unwrap();
+        assert_eq!(input.payload["approved"], json!(approved));
+        assert_ne!(input.payload["_engine_audit_only"], json!(true));
+        assert_eq!(&history(&store, id)[..prefix.len()], prefix.as_slice());
+        let fixed: String = store
+            .connection
+            .query_row(
+                "SELECT definition_snapshot FROM flow_instances WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(frozen, fixed);
+        let decided = history(&store, id);
+        assert!(
+            !store
+                .decide(
+                    &node.id,
+                    Some(&request.request_id),
+                    approved,
+                    "public decision"
+                )
+                .unwrap()
+                .inserted
+        );
+        assert_eq!(decided, history(&store, id));
+        drop(store);
+        engine.cancel(id).unwrap();
+        let store = Store::open(&db).unwrap();
+        let cancelled = replay(&store.connection, id).unwrap();
+        assert!(!cancelled.running);
+        assert!(!cancelled.eligible(&node.id, node.attempt));
+        assert_eq!(store.flow(id).unwrap().status, FlowStatus::Cancelled);
+        assert!(!store.events(Some(id)).unwrap().iter().any(|e| matches!(
+            e.kind.as_str(),
+            "CodeEpisodeStarted" | "AgentLaunchStarted" | "prompt_dispatch"
+        )));
+        drop(store);
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn independent_approve_human_input_restores_both_replay_projections_then_cancel_disables_eligibility()
+     {
+        exercise(true).await;
+    }
+    #[tokio::test]
+    async fn independent_reject_human_input_restores_both_replay_projections_then_cancel_disables_eligibility()
+     {
+        exercise(false).await;
+    }
+}
