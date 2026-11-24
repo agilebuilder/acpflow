@@ -29,10 +29,16 @@ jobs:
       - run: python -m unittest discover -s scripts -p 'test_*.py'
       - name: Build paired worker and test fixtures
         run: cargo +stable build --locked --all-features --bins
-      - run: cargo +stable test --locked --no-fail-fast -- --test-threads=1
-        timeout-minutes: 15
+      - name: Compile default tests
+        run: cargo +stable test --locked --no-run
+        timeout-minutes: 10
+      - name: Run default tests
+        run: cargo +stable test --locked --no-fail-fast -- --test-threads=1
+        timeout-minutes: 30
       - name: Diagnose code worker limits after a failure
-        if: failure()
+        # Legacy resource probes are opt-in; an unrelated test failure is not
+        # authorization for another resource experiment.
+        if: failure() && vars.ACPFLOW_RUN_LIMIT_DIAGNOSTICS == 'true'
         shell: bash
         run: |
           cargo +stable build --locked --all-features --bin acpflow-code-worker

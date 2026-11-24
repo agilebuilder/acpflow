@@ -6,7 +6,7 @@ A Rust workflow engine for session-level ACP agents. Deterministic control belon
 
 ## Status
 
-The M1 engine and M2 engine stages 1.1–1.4 have completed local acceptance. This is a developer preview, not the completed visual workflow product. The canvas, execution dashboard, management console, secret-registration UI, scheduler and enterprise audit export are not implemented yet. Remote release qualification remains open; local acceptance does not certify an Actions build or every external runtime.
+The M1 engine and M2 engine stages 1.1–1.4 have completed local acceptance. This is a developer preview, not the completed visual workflow product. The separate visual application remains in development and is not included in this engine crate. Remote release qualification remains open; local acceptance does not certify an Actions build or every external runtime.
 
 Implemented: DAG execution, Agent/gate/approval/code nodes, frozen inputs, SQLite event history and recovery, permission policies, tracked outbox delivery, sandboxed JavaScript, bounded fan-out/loops, node-level failure handling, workflow outputs and the local vault core. Unknown YAML fields are rejected.
 
@@ -123,3 +123,28 @@ As observed on 2026-11-23, historical [44418535570](https://github.com/agilebuil
 English is the primary public documentation and contribution language. Chinese is a companion entry; Unicode fixtures and user data remain multilingual. Do not translate frozen history, protocol keys or behavioral prompts as documentation-only edits.
 
 The source repository remains private and registry publishing disabled (`publish=false`). Stage acceptance, Public visibility, main protection, tags, Releases and crate publishing are separate gates. See [CONTRIBUTING](CONTRIBUTING.md), [CHANGELOG](CHANGELOG.md) and [SECURITY](SECURITY.md). Instructions do not imply that CI or security-reporting channels have been enabled successfully.
+
+
+**CI-Q-02:** the direct-supervisor 900k-input success case is an additional Windows
+short-lease timing qualification, separate from the original eight and T-14.
+A native Windows GNU1.89 execution of the unchanged body passed with its paired
+worker. This is not a hosted-MSVC timing signature, and ordinary ignored discovery
+is not a pass. The3000ms limit, input and assertions are unchanged. Accounting,
+lease-expiry/recovery, hard resource limits and cleanup tests remain mandatory.
+Run this positive qualification explicitly on a suitable Windows host:
+
+```sh
+cargo test --locked --test verify_m2_code_supervisor v3_supervisor_large_input_remains_a_successful_positive_control -- --ignored --exact --test-threads=1
+```
+
+Default CI compiles tests separately (10-minute bound) before its bounded
+30-minute execution step, inside the 45-minute job. This outer orchestration
+window does not change node budgets. Mac's duplicate/late-control and negative
+private-directory guard remain required default tests; no Mac timing isolation
+is inferred from a Windows signature. The latest candidate still needs actual
+three-platform default and boundary acceptance.
+
+The legacy post-failure resource-probe step is opt-in via the repository variable
+`ACPFLOW_RUN_LIMIT_DIAGNOSTICS=true`; an unrelated failure does not automatically
+start another resource experiment. This diagnostic is not a quality gate, and
+leaving it disabled never changes a failed test/job into success.

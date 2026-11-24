@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-M1 和 M2 的 1.1–1.4 引擎阶段已完成本地验收。当前仍是开发者预览，画布、执行面板、管理台、密钥登记 UI、scheduler 和企业审计导出尚未实现。远端发布资格仍待完成，本地验收不代表任意 Actions 构建或外部 Runtime 已获资格。
+M1 和 M2 的 1.1–1.4 引擎阶段已完成本地验收。当前仍是开发者预览，独立可视化应用正在开发，不包含在此 engine crate 中。远端发布资格仍待完成，本地验收不代表任意 Actions 构建或外部 Runtime 已获资格。
 
 已支持 DAG、Agent/gate/approval/code、冻结输入、SQLite 事件与恢复、权限、独立 outbox、JS 沙箱、有界 fan_out/loop_region、on_failure、outputs 与本地密钥库核心。未知 YAML 字段会拒绝。
 
@@ -88,3 +88,20 @@ acpflow decide --db <state.db> --node <node-instance-id> --approve --comment "Re
 CI-AF-01：push/PR 检查三平台 default、fmt、Python、default Clippy/package 和边界；完整 AF 在 nightly 每日17:00 UTC，失败保持红灯。2026-11-23观察旧2c55396曾有44418535570成功，最近45076319759的 Windows AF test失败；旧任务元数据不代签当前候选，也未据此诊断根因。原八项时序资格及 T-14 保留声明，ignored 不算通过。
 
 仓库仍 Private、publish=false；阶段关闭、Public、保护、tag、Release、crate 发布分别有门禁。见[贡献规范](CONTRIBUTING.md)、[安全说明](SECURITY.md)。英文为公开维护主文档，中文为配套入口；Unicode测试和用户内容保留多语言，历史/冻结数据/生产提示不作为普通文案覆盖翻译。
+
+
+CI-Q-02：direct-supervisor 的900k输入成功用例是新增的 Windows 短租约时序资格，
+与原八项及 T-14 分开。原样用例已在本机 Windows GNU1.89及配对 worker 上通过，
+不代签 hosted MSVC，普通 discovery 的 ignored 不算通过。3000ms额度、输入和断言不变，
+账本、过期/恢复、硬资源上限与回收断言仍必须通过。合格 Windows 主机可显式执行：
+
+```sh
+cargo test --locked --test verify_m2_code_supervisor v3_supervisor_large_input_remains_a_successful_positive_control -- --ignored --exact --test-threads=1
+```
+
+Default CI 分开编译（10分钟上限）与执行（30分钟上限），job仍45分钟；
+外层窗口不改变节点额度。Mac重复/迟到控制和私有目录负向守卫仍在default执行，
+Windows签名不授权隔离Mac测试。当前候选仍需真实三平台default及边界验收。
+
+原失败后资源探针仅在仓库变量 `ACPFLOW_RUN_LIMIT_DIAGNOSTICS=true` 时启用，
+不会因无关失败自动再做资源实验。此诊断不是质量门，关闭它不会把失败任务改成成功。

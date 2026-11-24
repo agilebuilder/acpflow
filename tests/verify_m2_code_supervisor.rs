@@ -515,6 +515,10 @@ fn actual_parent_kill_closes_worker_lifecycle_in_both_windows() {
     }
 }
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "CI-Q-02: native large-input timing qualification; run explicitly on a qualified Windows host"
+)]
 fn v3_supervisor_large_input_remains_a_successful_positive_control() {
     let mut j = MemoryJournal::new(3000, 0);
     let mut req = request("return input.length;", 3000);

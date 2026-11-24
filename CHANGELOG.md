@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- CI-Q-02: separately classify the Windows direct-supervisor 900k-input positive control as a short-lease timing qualification. The original body/input/3000ms budget/assertions are unchanged, with a native GNU1.89 signature; ordinary ignored discovery does not certify hosted MSVC. Accounting, expiry/recovery, resource and cleanup coverage remain mandatory. The original eight qualifications and T-14 remain separate.
+- Separate default test compilation from its 30-minute execution window inside the existing 45-minute CI job; no node budgets or default platform/boundary gates change. The Mac negative retirement fixture uses a private workspace tempdir without weakening production path checks or its callback-refusal assertions. Actual Mac qualification remains required.
+
 - Security: require `url` >=2.5.9 for library consumers and lock it with its required `form_urlencoded` 1.2.3 for RUSTSEC-2026-0592. A nested-blob origin regression and ordinary-origin compatibility checks are included. Engine MSRV, schema format and frozen historical data are unchanged; the affected origin API is not called by the existing Engine schema loader.
 
 - Add node failure routing/default outputs, atomic flow outputs, and the local encrypted vault/CLI with frozen named revisions. Windows/Linux lifecycle and arm64 macOS fixed-VM qualification have separate, bounded verification records. macOS secret-Agent execution requires an explicit officially qualified VM profile. See `docs/secrets.md` and `docs/verification.md`. These engine-core additions remain Unreleased; the M2 visual editor, management UI and scheduler are not complete, and these changes are not part of the historical v0.1.0 import.
