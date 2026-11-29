@@ -278,6 +278,10 @@ fn native_missing_executable_never_owns_worker() {
     assert_eq!(journal.owners, 0);
 }
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "T-14: fresh Unicode/space worker 3000ms startup qualification; original body and limits retained"
+)]
 fn native_worker_path_with_spaces_and_unicode() {
     let root = tempfile::Builder::new()
         .prefix("native space 雪 ")

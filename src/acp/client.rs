@@ -51,6 +51,100 @@ pub(crate) async fn spawn(
     sink: EventSink,
     slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<Session> {
+    spawn_inner(runtime, workspace, deny, permission, sink, slots, None).await
+}
+pub(crate) async fn spawn_injected(
+    context: Arc<super::injected::Context>,
+    sink: EventSink,
+    slots: Arc<tokio::sync::Semaphore>,
+) -> Result<Session> {
+    spawn_inner(
+        &context.runtime,
+        &context.workspace,
+        &context.deny,
+        &context.permission,
+        sink,
+        slots,
+        Some(context.clone()),
+    )
+    .await
+}
+enum Process {
+    Plain(Box<tokio::process::Child>),
+    #[cfg(any(windows, target_os = "linux"))]
+    Native(Box<super::injected::Native>),
+    #[cfg(target_os = "macos")]
+    Mac(Box<super::macos_injected::Native>),
+}
+struct Transport {
+    stdin: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    stdout: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    stderr: Option<tokio::process::ChildStderr>,
+}
+impl Process {
+    fn child(&mut self) -> Result<&mut tokio::process::Child> {
+        match self {
+            Self::Plain(child) => Ok(child),
+            #[cfg(any(windows, target_os = "linux"))]
+            Self::Native(native) => native.child(),
+            #[cfg(target_os = "macos")]
+            Self::Mac(_) => Err(Error::Configuration),
+        }
+    }
+    fn pid(&mut self) -> Result<u32> {
+        #[cfg(target_os = "macos")]
+        if let Self::Mac(native) = self {
+            return Ok(native.pid());
+        }
+        self.child()?.id().ok_or(Error::Agent)
+    }
+    fn streams(&mut self) -> Result<Transport> {
+        #[cfg(target_os = "macos")]
+        if let Self::Mac(native) = self {
+            let (stdout, stdin) = native.take_stream()?.into_split();
+            return Ok(Transport {
+                stdin: Box::new(super::macos_injected::DeferredWrite::new(stdin)),
+                stdout: Box::new(stdout),
+                stderr: None,
+            });
+        }
+        let child = self.child()?;
+        Ok(Transport {
+            stdin: Box::new(child.stdin.take().ok_or(Error::Agent)?),
+            stdout: Box::new(child.stdout.take().ok_or(Error::Agent)?),
+            stderr: child.stderr.take(),
+        })
+    }
+    async fn wait(&mut self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Self::Mac(native) = self {
+            return native.wait().await;
+        }
+        self.child()?.wait().await.map_err(|_| Error::Agent)?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn privacy(&self) -> Result<Option<Arc<super::macos_send::PrivacyGuard>>> {
+        match self {
+            Self::Mac(native) => Ok(Some(native.privacy()?)),
+            _ => Ok(None),
+        }
+    }
+}
+async fn spawn_inner(
+    runtime: &Runtime,
+    workspace: &Path,
+    deny: &[String],
+    permission: &Permission,
+    sink: EventSink,
+    slots: Arc<tokio::sync::Semaphore>,
+    context: Option<Arc<super::injected::Context>>,
+) -> Result<Session> {
+    let callbacks = context.as_ref().map(|context| context.scope.clone());
+    let exit_sink = sink.clone();
+    let sink = callbacks
+        .as_ref()
+        .map_or_else(|| sink.clone(), |scope| scope.sink(sink.clone()));
     let ttl = humantime::parse_duration(&runtime.idle_ttl).map_err(|_| Error::Configuration)?;
     if ttl.is_zero() {
         return Err(Error::Configuration);
@@ -60,31 +154,64 @@ pub(crate) async fn spawn(
         r"(?i)(^|/)\.git/".to_string(),
     ];
     rules.extend_from_slice(deny);
+    #[cfg(target_os = "macos")]
+    let policy = Arc::new(if context.as_ref().is_some_and(|c| c.mac.is_some()) {
+        Workspace::guest(workspace, &rules)?
+    } else {
+        Workspace::new(workspace, &rules)?
+    });
+    #[cfg(not(target_os = "macos"))]
     let policy = Arc::new(Workspace::new(workspace, &rules)?);
     let writable = matches!(permission, Permission::AutoApprove);
     let write_capable = writable || matches!(permission, Permission::RequireApproval);
-    let mut command = Command::new(&runtime.command);
-    command
-        .args(&runtime.args)
-        .current_dir(policy.root())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut child = command.spawn().map_err(|_| Error::Agent)?;
-    let pid = child.id().ok_or(Error::Agent)?;
+    let mut process = if let Some(context) = &context {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            Process::Native(Box::new(super::injected::spawn(context.clone()).await?))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Process::Mac(Box::new(
+                super::macos_injected::spawn(context.mac.clone().ok_or(Error::Configuration)?)
+                    .await?,
+            ))
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            let _ = context;
+            return Err(Error::Configuration);
+        }
+    } else {
+        let mut command = Command::new(&runtime.command);
+        command
+            .args(&runtime.args)
+            .current_dir(policy.root())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        #[cfg(unix)]
+        command.process_group(0);
+        Process::Plain(Box::new(command.spawn().map_err(|_| Error::Agent)?))
+    };
+    let pid = process.pid()?;
     sink("process_spawned", json!({"pid":pid}))?;
-    let stdin = child.stdin.take().ok_or(Error::Agent)?;
-    let stdout = child.stdout.take().ok_or(Error::Agent)?;
-    let mut stderr = child.stderr.take().ok_or(Error::Agent)?;
-    // Drain without retaining/logging potentially sensitive Agent diagnostics.
-    let drain = tokio::spawn(async move {
-        let mut bytes = [0u8; 8192];
-        while matches!(stderr.read(&mut bytes).await,Ok(n) if n>0) {}
+    #[cfg(target_os = "macos")]
+    let privacy = process.privacy()?;
+    let Transport {
+        stdin,
+        stdout,
+        stderr,
+    } = process.streams()?;
+    // Injected helper stderr is its readonly credential, and the actual Agent
+    // stderr is NUL. Only the unchanged plain path has a diagnostic pipe.
+    let drain = stderr.map(|mut stderr| {
+        tokio::spawn(async move {
+            let mut bytes = [0u8; 8192];
+            while matches!(stderr.read(&mut bytes).await,Ok(n) if n>0) {}
+        })
     });
     let capture = Arc::new(Mutex::new(Capture {
         sink: sink.clone(),
@@ -116,11 +243,18 @@ pub(crate) async fn spawn(
     let exited = CancellationToken::new();
     let driver_exited = exited.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let cleanup_capture = capture.clone();
+    let notification_scope = callbacks.clone();
+    let permission_scope = callbacks.clone();
+    let read_scope = callbacks.clone();
+    let write_scope = callbacks.clone();
     tokio::spawn(async move {
         let connection = Client
             .v1()
             .on_receive_notification(
                 async move |n: SessionNotification, _cx| {
+                    let _callback = notification_scope.as_ref().map(|scope|scope.enter()).transpose().map_err(|_| protocol_error())?;
                     let wire = serde_json::to_value(&n).map_err(|_| protocol_error())?;
                     let mut turn = updates.lock().unwrap();
                     // Raw event persistence precedes every derived projection.
@@ -160,6 +294,7 @@ pub(crate) async fn spawn(
             )
             .on_receive_request(
                 async move |r: RequestPermissionRequest, responder, _cx| {
+                    let _callback = permission_scope.as_ref().map(|scope|scope.enter()).transpose().map_err(|_| protocol_error())?;
                     let v = serde_json::to_value(&r.tool_call).map_err(|_| protocol_error())?;
                     let locations = v.get("locations").and_then(Value::as_array);
                     let paths_ok = locations.is_some_and(|ls| {
@@ -227,6 +362,7 @@ pub(crate) async fn spawn(
             )
             .on_receive_request(
                 async move |r: ReadTextFileRequest, responder, _cx| {
+                    let _callback = read_scope.as_ref().map(|scope|scope.enter()).transpose().map_err(|_| protocol_error())?;
                     let path = reads.check(&r.path).map_err(|_| protocol_error())?;
                     let content = std::fs::read_to_string(path).map_err(|_| protocol_error())?;
                     let content = if r.line.is_some() || r.limit.is_some() {
@@ -245,6 +381,7 @@ pub(crate) async fn spawn(
             )
             .on_receive_request(
                 async move |r: WriteTextFileRequest, responder, _cx| {
+                    let _callback = write_scope.as_ref().map(|scope|scope.enter()).transpose().map_err(|_| protocol_error())?;
                     let path = writes.check(&r.path).map_err(|_| protocol_error())?;
                     let mut capture=write_capture.lock().unwrap();
                     let dynamic=capture.permission_handler.is_some();
@@ -274,39 +411,66 @@ pub(crate) async fn spawn(
             );
         tokio::select! {
             _=connection=>{},
-            _=child.wait()=>{driver_stop.cancel();},
+            _=process.wait()=>{driver_stop.cancel();},
             _=driver_stop.cancelled()=>{},
         }
         driver_dead.store(true, Ordering::Release);
-        if tokio::time::timeout(Duration::from_secs(1), child.wait())
-            .await
-            .is_err()
-        {
-            #[cfg(windows)]
-            {
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .creation_flags(0x08000000)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .await;
+        let native_cleanup = match process {
+            #[cfg(target_os = "macos")]
+            Process::Mac(native) => match (*native).finish().await {
+                Ok(()) => true,
+                Err(error) => {
+                    cleanup_capture.lock().unwrap().failure = Some(error);
+                    false
+                }
+            },
+            #[cfg(any(windows, target_os = "linux"))]
+            Process::Native(native) => {
+                let result = (*native).finish().await;
+                if let Err(error) = result {
+                    cleanup_capture.lock().unwrap().failure = Some(error);
+                    false
+                } else {
+                    true
+                }
             }
-            #[cfg(unix)]
-            {
-                let _ = Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{pid}")])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .await;
+            Process::Plain(mut child) => {
+                if tokio::time::timeout(Duration::from_secs(1), child.wait())
+                    .await
+                    .is_err()
+                {
+                    #[cfg(windows)]
+                    {
+                        let _ = Command::new("taskkill")
+                            .args(["/PID", &pid.to_string(), "/T", "/F"])
+                            .creation_flags(0x08000000)
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .await;
+                    }
+                    #[cfg(unix)]
+                    {
+                        let _ = Command::new("kill")
+                            .args(["-KILL", "--", &format!("-{pid}")])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .await;
+                    }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+                true
             }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        };
+        if let Some(drain) = drain {
+            drain.abort();
+            let _ = drain.await;
         }
-        drain.abort();
-        let _ = drain.await;
-        let _ = sink("process_exit", json!({"pid":pid}));
+        if native_cleanup {
+            let _ = exit_sink("process_exit", json!({"pid":pid}));
+        }
         driver_exited.cancel();
     });
     let cx = match tokio::time::timeout(Duration::from_secs(30), ready_rx).await {
@@ -327,16 +491,24 @@ pub(crate) async fn spawn(
         id: Mutex::new(None),
         coordination: Mutex::new(None),
         namespace: crate::event::digest(
-            crate::event::canonical_encode(&(&runtime.command, &runtime.args, policy.root()))?
-                .as_bytes(),
+            if let Some(context) = &context {
+                context.fingerprint(runtime, policy.root(), deny, permission)?
+            } else {
+                crate::event::canonical_encode(&(&runtime.command, &runtime.args, policy.root()))?
+            }
+            .as_bytes(),
         ),
+        callbacks,
+        native_nonce: context.as_ref().map(|context| context.nonce.clone()),
+        #[cfg(target_os = "macos")]
+        privacy,
         capture,
         dead,
         stop,
         exited,
         last_used: Mutex::new(Instant::now()),
         ttl,
-        workspace: policy.root().to_path_buf(),
+        workspace: policy.session_root().to_path_buf(),
         pid,
     };
     initialization.armed = false;

@@ -7,9 +7,11 @@ use crate::{
     gate::Expression,
 };
 pub use journal::Round;
-pub(crate) use journal::{LoopAdvance, next_key, register_pending, verify};
+pub(crate) use journal::{
+    AdvancePlan, LoopAdvance, next_key, plan_advance, register_pending, verify,
+};
 use serde::{Deserialize, Serialize};
-pub(crate) use session::{Grant, register_session};
+pub(crate) use session::{Grant, mark_failed_role, register_session};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

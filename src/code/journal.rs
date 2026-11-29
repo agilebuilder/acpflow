@@ -189,6 +189,42 @@ fn hash(ledger: &Ledger) -> Result<String> {
 pub(crate) fn active(connection: &Connection, id: &str, attempt: u32) -> Result<bool> {
     Ok(row(connection, id, attempt)?.is_some_and(|r| r.ledger.episode.is_some()))
 }
+/// Reconstruct cleanup responsibility at a historical event boundary. A terminal
+/// flow alone cannot release a reserved slice, native owner or active episode.
+pub(crate) fn cleanup_complete(events: &[Event], cutoff: i64) -> Result<bool> {
+    let mut ledgers = BTreeMap::<String, Ledger>::new();
+    for event in events.iter().filter(|e| {
+        e.seq <= cutoff
+            && matches!(
+                e.kind.as_str(),
+                "CodeInitialized"
+                    | "CodeSliceReserved"
+                    | "CodeWorkerOwned"
+                    | "CodeSliceSettled"
+                    | "CodeEpisodeStarted"
+                    | "CodeEpisodeClosed"
+                    | "CodeEpisodeRecovered"
+            )
+    }) {
+        let id = event.node_instance_id.as_ref().ok_or(Error::Corrupt)?;
+        let change: Action =
+            serde_json::from_value(event.payload["code_control"]["change"].clone())
+                .map_err(|_| Error::Corrupt)?;
+        if event.kind != change.kind() {
+            return Err(Error::Corrupt);
+        }
+        let next = change
+            .apply(ledgers.remove(id))
+            .map_err(|_| Error::Corrupt)?;
+        if event.payload["code_control"]["after_hash"] != hash(&next)? {
+            return Err(Error::Corrupt);
+        }
+        ledgers.insert(id.clone(), next);
+    }
+    Ok(ledgers.values().all(|ledger| {
+        ledger.episode.is_none() && ledger.owner.is_none() && ledger.reserved.is_empty()
+    }))
+}
 fn write_row(
     connection: &Connection,
     id: &str,
@@ -287,6 +323,8 @@ impl Store {
             let output = if matches!(outcome, Err(CodeError::LeaseLost)) { None } else {
                 Some(Envelope::code(super::envelope_meta(&node, event::timestamp()), outcome.as_ref().ok().cloned().unwrap_or(serde_json::Value::Null), stop)?)
             };
+            let output = output.map(|output| crate::store::envelope_codec(tx, &node.flow_instance_id, output,
+                (stop == StopReason::Error).then_some(crate::state::ErrorClass::Permanent))).transpose()?;
             let encoded = output.as_ref().map(event::encode).transpose()?;
             let output_hash = encoded.as_ref().map(|o| event::digest(o.as_bytes()));
             let decision = match &outcome {
@@ -304,11 +342,14 @@ impl Store {
             let control = json!({"revision":before.revision+1,"before_hash":hash(&before.ledger)?,"after_hash":hash(&after)?,"change":change});
             let mut events = vec![NewEvent { event_id:close_id.clone(),flow_instance_id:node.flow_instance_id.clone(),node_instance_id:Some(id.into()),kind:kind.into(),payload:json!({"code_control":control}) }];
             if let Some(node_kind) = decision.node_kind() {
-                let payload = match &decision {
+                let mut payload = match &decision {
                     Decision::Success { .. } => json!({"envelope":output,"output_hash":output_hash}),
                     Decision::Failed { reason, .. } => json!({"error_class":"permanent","code":"code_error","reason":reason,"output_hash":output_hash}),
                     _ => json!({"output_hash":output_hash}),
                 };
+                if node_kind == "NodeFailed" && crate::store::get_flow(tx,&node.flow_instance_id)?.definition.engine_semantics.is_some() {
+                    payload["failure_fact_version"] = json!(1);
+                }
                 // Envelope is protected state, never copied into the machine
                 // control event. Projection uses this request-local value.
                 events.push(NewEvent { event_id:format!("{id}:{}:{node_kind}", node.attempt),flow_instance_id:node.flow_instance_id,node_instance_id:Some(id.into()),kind:node_kind.into(),payload });
@@ -332,6 +373,7 @@ impl Store {
                 if decision.output_hash() != Some(event::digest(encoded.as_bytes()).as_str()) { return Err(Error::Corrupt); }
                 let (status, class) = match decision { Decision::Success { .. } => ("succeeded", None), Decision::Failed { .. } => ("failed", Some("permanent")), Decision::Cancelled { .. } => ("cancelled", None), _ => return Err(Error::Corrupt) };
                 sql(tx.execute("UPDATE node_instances SET status=?2,error_class=?3,output_envelope=?4,finished_at=?5,last_event_seq=?6 WHERE id=?1",params![id,status,class,encoded,terminal.ts,terminal.seq]))?;
+                if terminal.kind == "NodeFailed" { crate::failure::record_fact(tx,&node,&encoded,terminal)?; }
             }
             Ok(false)
         })?;
@@ -385,19 +427,29 @@ impl Store {
             serde_json::Value::Null,
             crate::envelope::StopReason::Error,
         )?;
+        let output = crate::store::envelope_codec(
+            &self.connection,
+            &node.flow_instance_id,
+            output,
+            Some(crate::state::ErrorClass::Permanent),
+        )?;
         let encoded = event::encode(&output)?;
-        let new = NewEvent {
+        let mut new = NewEvent {
             event_id: format!("{}:{}:NodeFailed", node.id, node.attempt),
             flow_instance_id: node.flow_instance_id,
             node_instance_id: Some(node.id.clone()),
             kind: "NodeFailed".into(),
             payload: json!({"error_class":"permanent","code":"code_error","reason":reason,"output_hash":event::digest(encoded.as_bytes())}),
         };
+        if flow.definition.engine_semantics.is_some() {
+            new.payload["failure_fact_version"] = json!(1);
+        }
         self.apply(new,None,|tx,event|{
             let node=get_node(tx,id)?;
             if get_flow(tx,&node.flow_instance_id)?.status.terminal(){return Ok(false);}
             if node.status!=NodeStatus::Running{return Err(Error::Transition);}
             sql(tx.execute("UPDATE node_instances SET status='failed',error_class='permanent',output_envelope=?2,finished_at=?3,last_event_seq=?4 WHERE id=?1",params![id,encoded,event.ts,event.seq]))?;
+            crate::failure::record_fact(tx,&node,&encoded,event)?;
             Ok(false)
         })
     }
@@ -779,4 +831,13 @@ pub(crate) fn verify(store: &Store, flow_id: &str, events: &[Event]) -> Result<(
         }
     }
     Ok(())
+}
+
+pub(crate) fn failure_reaped(
+    connection: &Connection,
+    node: &crate::store::NodeInstance,
+) -> Result<bool> {
+    Ok(row(connection, &node.id, node.attempt)?.is_none_or(|r| {
+        r.ledger.owner.is_none() && r.ledger.episode.is_none() && r.ledger.reserved.is_empty()
+    }))
 }

@@ -6,6 +6,8 @@ use acpflow::{
 use serde_json::{Value, json};
 use std::{path::Path, process::Command, sync::Arc, time::Duration};
 
+#[path = "support/independent_legacy_schema.rs"]
+mod legacy_schema;
 #[path = "support/independent_phase1_registration_actor.rs"]
 mod registration_actor;
 
@@ -522,8 +524,26 @@ async fn independent_crash_after_retry_scheduled_does_not_reject_old_session_own
 #[test]
 fn independent_legacy_v2_migration_keeps_event_and_snapshot_bytes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = seed(dir.path());
-    arbitrary_observation(&mut store, 7);
+    let db_path = dir.path().join("database.db");
+    let definition = json!({"acpflow_version":"1","flow":{"id":"independent-legacy","contract_version":"1"},"runtimes":{"r":{"command":"independent-never-started"}},"nodes":[{"id":"review","type":"agent","runtime":"r","input":{"template":"Review {{flow.input.request}}"},"output_contract":{"structured":"none"}}],"edges":[{"id":"enter","from":"start","to":"review"},{"id":"done","from":"review","to":"end"}]});
+    std::fs::write(dir.path().join("legacy.json"), definition.to_string()).unwrap();
+    let definition = LoadedDefinition::load(&dir.path().join("legacy.json")).unwrap();
+    legacy_schema::seed_pending(
+        &db_path,
+        2,
+        &definition,
+        "independent",
+        &json!({"request":"a review","api_key":"synthetic-credential"}),
+        dir.path(),
+        &[NewEvent {
+            event_id: "independent-observation-7".into(),
+            flow_instance_id: "independent".into(),
+            node_instance_id: None,
+            kind: "usage_update".into(),
+            payload: json!({"usage":{"input_tokens":7}}),
+        }],
+    );
+    let store = Store::open_read_only(&db_path).unwrap();
     let original = store
         .events(None)
         .unwrap()
@@ -531,13 +551,14 @@ fn independent_legacy_v2_migration_keeps_event_and_snapshot_bytes() {
         .map(|e| e.hash.clone())
         .collect::<Vec<_>>();
     drop(store);
-    let db = rusqlite::Connection::open(dir.path().join("database.db")).unwrap();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
     let before: String = db
         .query_row("SELECT definition_snapshot FROM flow_instances", [], |r| {
             r.get(0)
         })
         .unwrap();
-    db.execute_batch("DROP TABLE loop_role_owners; DROP TABLE loop_rounds; DROP TABLE fan_out_failures; DROP TABLE fan_out_children; DROP TABLE human_requests; DROP TABLE outbox; DROP TABLE outbox_consumers; DROP TABLE engine_meta; PRAGMA user_version=2;").unwrap();
+    let old_rows = legacy_schema::rows(&db_path);
+    let old_schema = legacy_schema::schema(&db_path);
     let mut migrated = Store::open(&dir.path().join("database.db")).unwrap();
     assert_eq!(
         migrated
@@ -558,8 +579,14 @@ fn independent_legacy_v2_migration_keeps_event_and_snapshot_bytes() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        7
+        9
     );
+    let after = legacy_schema::rows(&db_path);
+    for (name, rows) in old_rows {
+        assert_eq!(after.get(&name), Some(&rows));
+    }
+    let after_schema = legacy_schema::schema(&db_path);
+    assert!(old_schema.iter().all(|row| after_schema.contains(row)));
     assert_eq!(migrated.outbox_claim("local", 128).unwrap().len(), 2);
     recovery::scan(&migrated).unwrap();
 }

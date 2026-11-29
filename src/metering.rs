@@ -3,6 +3,9 @@ use crate::{Error, Result, envelope::Usage, event::Event, store::Store};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+mod view;
+pub use view::*;
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TokenTotal {
     pub known_sum: u64,
@@ -30,15 +33,31 @@ fn total(values: impl Iterator<Item = (Option<u64>, bool)>) -> Result<TokenTotal
         }
         if !complete {
             result.complete = false;
-            result.unknown_turns += 1;
+            result.unknown_turns = result.unknown_turns.checked_add(1).ok_or(Error::Corrupt)?;
         }
     }
     Ok(result)
 }
-fn aggregate(events: impl Iterator<Item = Event>) -> Result<TokenTotals> {
+type TurnKey = (String, String, u64, String);
+type ActualTurns = BTreeMap<TurnKey, (Usage, Usage, TurnTiming)>;
+
+#[derive(Debug, Clone, Default)]
+struct TurnTiming {
+    dispatch: Option<(i64, String)>,
+    last_usage: Option<(i64, String)>,
+    last_accepted: Option<(i64, String)>,
+}
+
+#[cfg(test)]
+#[path = "metering_population_checks.rs"]
+mod population_checks;
+
+/// The single actual-dispatch population used by aggregate and detailed reads.
+/// First usage retains known components; second usage is the latest snapshot.
+fn actual_turns(events: impl Iterator<Item = Event>) -> Result<ActualTurns> {
     // A response replaces the snapshot for this actual dispatch; repeated
     // reports and replay never create another billable turn.
-    let mut turns = BTreeMap::<(String, String, u64, String), (Usage, Usage)>::new();
+    let mut turns = ActualTurns::new();
     for event in events {
         let Some(turn) = event.payload["turn_id"].as_str() else {
             continue;
@@ -51,7 +70,12 @@ fn aggregate(events: impl Iterator<Item = Event>) -> Result<TokenTotals> {
         };
         let key = (event.flow_instance_id, node, attempt, turn.to_owned());
         if event.kind == "prompt_dispatch" {
-            turns.entry(key).or_default();
+            let usage = turns.entry(key).or_default();
+            usage
+                .2
+                .dispatch
+                .get_or_insert((event.seq, event.ts.clone()));
+            usage.2.last_accepted = Some((event.seq, event.ts));
         } else if event.kind == "usage_update"
             && matches!(
                 event.payload["source"].as_str(),
@@ -66,30 +90,43 @@ fn aggregate(events: impl Iterator<Item = Event>) -> Result<TokenTotals> {
             usage.0.cache_read_tokens = reported.cache_read_tokens.or(usage.0.cache_read_tokens);
             usage.0.cache_write_tokens = reported.cache_write_tokens.or(usage.0.cache_write_tokens);
             usage.1 = reported;
+            usage.2.last_usage = Some((event.seq, event.ts.clone()));
+            usage.2.last_accepted = Some((event.seq, event.ts));
         }
     }
+    Ok(turns)
+}
+
+pub(crate) fn aggregate(events: impl Iterator<Item = Event>) -> Result<TokenTotals> {
+    let turns = actual_turns(events)?;
+    totals(turns.values())
+}
+
+fn totals<'a>(
+    values: impl Iterator<Item = &'a (Usage, Usage, TurnTiming)> + Clone,
+) -> Result<TokenTotals> {
     Ok(TokenTotals {
         input_tokens: total(
-            turns
-                .values()
+            values
+                .clone()
                 .map(|u| (u.0.input_tokens, u.1.input_tokens.is_some())),
         )?,
         output_tokens: total(
-            turns
-                .values()
+            values
+                .clone()
                 .map(|u| (u.0.output_tokens, u.1.output_tokens.is_some())),
         )?,
         cache_read_tokens: total(
-            turns
-                .values()
+            values
+                .clone()
                 .map(|u| (u.0.cache_read_tokens, u.1.cache_read_tokens.is_some())),
         )?,
         cache_write_tokens: total(
-            turns
-                .values()
+            values
+                .clone()
                 .map(|u| (u.0.cache_write_tokens, u.1.cache_write_tokens.is_some())),
         )?,
-        turns: turns.len() as u64,
+        turns: u64::try_from(values.count()).map_err(|_| Error::Corrupt)?,
     })
 }
 impl Store {
@@ -119,6 +156,27 @@ impl Store {
             events.sort_by_key(|e| e.seq);
             aggregate(events.into_iter())
         })
+    }
+}
+
+pub(crate) fn reported_usage(totals: &TokenTotals) -> Usage {
+    Usage {
+        input_tokens: totals
+            .input_tokens
+            .complete
+            .then_some(totals.input_tokens.known_sum),
+        output_tokens: totals
+            .output_tokens
+            .complete
+            .then_some(totals.output_tokens.known_sum),
+        cache_read_tokens: totals
+            .cache_read_tokens
+            .complete
+            .then_some(totals.cache_read_tokens.known_sum),
+        cache_write_tokens: totals
+            .cache_write_tokens
+            .complete
+            .then_some(totals.cache_write_tokens.known_sum),
     }
 }
 
@@ -167,5 +225,60 @@ mod tests {
         assert!(!result.input_tokens.complete);
         assert_eq!(result.input_tokens.unknown_turns, 1);
         assert_eq!(result.cache_read_tokens.unknown_turns, 2);
+    }
+
+    #[test]
+    fn timing_tracks_accepted_facts_without_resetting_first_dispatch() {
+        let mut facts = vec![
+            event("usage_update", "one", json!({"input_tokens":999})),
+            event("prompt_dispatch", "one", json!(null)),
+            event("usage_update", "one", json!({"input_tokens":3})),
+            event("prompt_dispatch", "one", json!(null)),
+            event("usage_update", "one", json!({"output_tokens":2})),
+            event("usage_update", "ghost", json!({"input_tokens":999})),
+        ];
+        for (i, fact) in facts.iter_mut().enumerate() {
+            fact.seq = i as i64 + 1;
+            fact.ts = format!("{}.000Z", i + 1);
+        }
+        facts[4].payload["source"] = json!("undeclared_delta");
+        let turns = actual_turns(facts.into_iter()).unwrap();
+        let value = turns.values().next().unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(value.0.input_tokens, Some(3));
+        assert_eq!(value.2.dispatch, Some((2, "2.000Z".into())));
+        assert_eq!(value.2.last_usage, Some((3, "3.000Z".into())));
+        assert_eq!(value.2.last_accepted, Some((4, "4.000Z".into())));
+    }
+
+    #[test]
+    fn actual_turn_detail_distinguishes_rounding_distributions_and_overflow() {
+        let population = |counts: [u64; 2]| {
+            actual_turns(counts.into_iter().enumerate().flat_map(|(i, count)| {
+                let turn = i.to_string();
+                [
+                    event("prompt_dispatch", &turn, json!(null)),
+                    event("usage_update", &turn, json!({"input_tokens":count})),
+                ]
+            }))
+            .unwrap()
+        };
+        let first = population([1, 1]);
+        let second = population([0, 2]);
+        assert_eq!(totals(first.values()).unwrap().input_tokens.known_sum, 2);
+        assert_eq!(totals(second.values()).unwrap().input_tokens.known_sum, 2);
+        // A half-nano per token, half-up once per turn: equal totals are insufficient.
+        let rounded = |turns: &ActualTurns| {
+            turns
+                .values()
+                .map(|v| v.0.input_tokens.unwrap().div_ceil(2))
+                .sum::<u64>()
+        };
+        assert_eq!(rounded(&first), 2);
+        assert_eq!(rounded(&second), 1);
+        assert!(matches!(
+            totals(population([u64::MAX, 1]).values()),
+            Err(Error::Corrupt)
+        ));
     }
 }

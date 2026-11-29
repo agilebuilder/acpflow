@@ -17,6 +17,7 @@ fn runtime(ttl: &str) -> Runtime {
         command: env!("CARGO_BIN_EXE_acp-test-agent").into(),
         args: vec![],
         idle_ttl: ttl.into(),
+        secret_env_allowlist: vec![],
     }
 }
 type Events = Arc<Mutex<Vec<(String, Value)>>>;

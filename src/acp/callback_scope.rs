@@ -1,0 +1,245 @@
+//! A connection lifetime fence. Closing the gate precedes waiting for every
+//! already-entered callback, including spawned permission-host work, to finish.
+use super::EventSink;
+use crate::{Error, Result};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, OnceLock},
+};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    active: usize,
+}
+pub(crate) struct Scope {
+    state: Mutex<State>,
+    changed: watch::Sender<usize>,
+    nonce: String,
+    origin: Mutex<Option<Arc<crate::agent_process::LaunchOrigin>>>,
+    cancel: Option<CancellationToken>,
+}
+pub(crate) struct Lease(Arc<Scope>);
+pub(crate) struct Drained {
+    origin: Option<Arc<crate::agent_process::LaunchOrigin>>,
+    kind: &'static str,
+}
+impl Drained {
+    pub(crate) fn origin(&self) -> Result<&crate::agent_process::LaunchOrigin> {
+        self.origin.as_deref().ok_or(Error::Transition)
+    }
+    pub(crate) fn kind(&self) -> &'static str {
+        self.kind
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) fn parent_exited(
+        record: &crate::agent_process::journal::LaunchRecord,
+    ) -> Result<Self> {
+        Ok(Self {
+            origin: Some(crate::agent_process::dead_callback_origin(record)?),
+            kind: "parent_exited",
+        })
+    }
+}
+impl Scope {
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn new(nonce: String) -> Result<Arc<Self>> {
+        Self::create(nonce, None)
+    }
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn new_mac(nonce: String, cancel: CancellationToken) -> Result<Arc<Self>> {
+        Self::create(nonce, Some(cancel))
+    }
+    fn create(nonce: String, cancel: Option<CancellationToken>) -> Result<Arc<Self>> {
+        let (changed, _) = watch::channel(0);
+        let scope = Arc::new(Self {
+            state: Mutex::default(),
+            changed,
+            nonce: nonce.clone(),
+            origin: Mutex::new(None),
+            cancel,
+        });
+        let mut registry = registry().lock().map_err(|_| Error::Storage)?;
+        if registry.contains_key(&nonce) {
+            return Err(Error::Conflict);
+        }
+        registry.insert(nonce, scope.clone());
+        Ok(scope)
+    }
+    pub(crate) fn discard_unbound(&self) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| Error::Storage)?;
+        if state.active == 0 && self.origin.lock().map_err(|_| Error::Storage)?.is_none() {
+            if let Some(cancel) = &self.cancel {
+                cancel.cancel();
+            }
+            state.closed = true;
+            registry()
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .remove(&self.nonce);
+        }
+        Ok(())
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) fn registered(nonce: &str) -> Result<Option<Arc<Self>>> {
+        Ok(registry()
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .get(nonce)
+            .cloned())
+    }
+    pub(crate) fn unregister(&self) -> Result<()> {
+        let state = self.state.lock().map_err(|_| Error::Storage)?;
+        if !state.closed || state.active != 0 {
+            return Err(Error::Transition);
+        }
+        registry()
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .remove(&self.nonce);
+        Ok(())
+    }
+    pub(crate) fn bind(&self, origin: Arc<crate::agent_process::LaunchOrigin>) -> Result<()> {
+        if origin.nonce() != self.nonce {
+            return Err(Error::Corrupt);
+        }
+        let state = self.state.lock().map_err(|_| Error::Storage)?;
+        if state.closed
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(Error::AgentCancelled);
+        }
+        let mut bound = self.origin.lock().map_err(|_| Error::Storage)?;
+        if bound.is_some() {
+            return Err(Error::Transition);
+        }
+        *bound = Some(origin);
+        Ok(())
+    }
+    pub(crate) fn enter(self: &Arc<Self>) -> Result<Lease> {
+        let mut state = self.state.lock().map_err(|_| Error::Storage)?;
+        if state.closed
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(Error::AgentCancelled);
+        }
+        state.active = state.active.checked_add(1).ok_or(Error::Storage)?;
+        self.changed.send_replace(state.active);
+        Ok(Lease(self.clone()))
+    }
+    pub(crate) fn sink(self: &Arc<Self>, sink: EventSink) -> EventSink {
+        let scope = self.clone();
+        Arc::new(move |kind, payload| {
+            let _lease = scope.enter()?;
+            sink(kind, payload)
+        })
+    }
+    /// No new callback can enter after this operation begins. A timeout by the
+    /// caller is an unconfirmed cleanup; it must never release a database pin.
+    pub(crate) fn seal(&self) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| Error::Storage)?;
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+        }
+        state.closed = true;
+        self.changed.send_replace(state.active);
+        Ok(())
+    }
+    pub(crate) async fn drain(&self) -> Result<Drained> {
+        let mut receiver = self.changed.subscribe();
+        self.seal()?;
+        loop {
+            if *receiver.borrow_and_update() == 0 {
+                return Ok(Drained {
+                    origin: self.origin.lock().map_err(|_| Error::Storage)?.clone(),
+                    kind: "scope",
+                });
+            }
+            receiver.changed().await.map_err(|_| Error::Storage)?;
+        }
+    }
+    /// Invoked only while holding the send gate and the final Store transaction.
+    /// No IO/await occurs while the state lock serializes seal with markSending.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn while_open<T>(&self, mark: impl FnOnce() -> Result<T>) -> Result<T> {
+        let state = self.state.lock().map_err(|_| Error::Storage)?;
+        if state.closed
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(Error::AgentCancelled);
+        }
+        mark()
+    }
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn bound_origin(&self) -> Result<Arc<crate::agent_process::LaunchOrigin>> {
+        self.while_open(|| {
+            self.origin
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .clone()
+                .ok_or(Error::Transition)
+        })
+    }
+}
+fn registry() -> &'static Mutex<BTreeMap<String, Arc<Scope>>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<String, Arc<Scope>>>> = OnceLock::new();
+    REGISTRY.get_or_init(Mutex::default)
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // A poisoned scope never becomes a successful drain: the last published
+        // count remains nonzero, and subsequent drain() rejects the poisoned lock.
+        if let Ok(mut state) = self.0.state.lock() {
+            state.active -= 1;
+            self.0.changed.send_replace(state.active);
+        }
+    }
+}
+#[cfg(target_os = "macos")]
+impl Lease {
+    pub(crate) fn scope(&self) -> Arc<Scope> {
+        self.0.clone()
+    }
+    pub(crate) fn bound_origin(&self) -> Result<Arc<crate::agent_process::LaunchOrigin>> {
+        self.0.bound_origin()
+    }
+    pub(crate) fn seal(&self) -> Result<()> {
+        self.0.seal()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn sealed_gate_waits_for_existing_work_and_rejects_late_writes() {
+        let scope = Scope::new("00000000-0000-4000-8000-000000000001".into()).unwrap();
+        let lease = scope.enter().unwrap();
+        let waiting = scope.clone();
+        let mut drain = tokio::spawn(async move { waiting.drain().await });
+        // The state transition itself is the oracle, never elapsed sleep time.
+        while !scope.state.lock().unwrap().closed {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(scope.enter(), Err(Error::AgentCancelled)));
+        assert!(!drain.is_finished());
+        drop(lease);
+        (&mut drain).await.unwrap().unwrap();
+        let sink = scope.sink(Arc::new(|_, _| panic!("sealed sink was called")));
+        assert!(matches!(
+            sink("late", serde_json::json!({})),
+            Err(Error::AgentCancelled)
+        ));
+    }
+}

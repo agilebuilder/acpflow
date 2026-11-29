@@ -1,0 +1,298 @@
+{
+  "format": "legacy-schema007-path-template/v1",
+  "old_binary_sha256": "eed07a3b540978888e162f0818136ec8e8226c542ed17297a91fadcd9e075a6f",
+  "old_worker_sha256": "da03a6d79d8dbadbdc1142496fc934cc29003107a8e5674eb04f0c7eacb28d22",
+  "origin_platform": "windows",
+  "schema_version": 7,
+  "path_transplant": "Only flow workspace is a placeholder; importer recalculates Start content hash, event chain and flow anchors before migration. Other frozen/event/ledger/envelope bytes stay original.",
+  "tables": {
+    "code_runs": {
+      "columns": [
+        "node_instance_id",
+        "attempt",
+        "ledger_json",
+        "revision",
+        "last_event_seq"
+      ],
+      "rows": []
+    },
+    "engine_meta": {
+      "columns": [
+        "singleton",
+        "database_id"
+      ],
+      "rows": [
+        [
+          1,
+          "f9e8995601a27c5e8c3b25fbe262ab1a"
+        ]
+      ]
+    },
+    "event_log": {
+      "columns": [
+        "seq",
+        "event_id",
+        "prev_hash",
+        "hash",
+        "content_hash",
+        "ts",
+        "flow_instance_id",
+        "node_instance_id",
+        "kind",
+        "payload"
+      ],
+      "rows": [
+        [
+          1,
+          "authorized-case:start",
+          "0000000000000000000000000000000000000000000000000000000000000000",
+          "90b210bfc0a28960e691841e6f62671b2bbc3525abb6b116760d51c3d58e3a33",
+          "18209e4850231523e6d9d6b5fe9762c6313ccf1ad436746f99a5d939a35dcef2",
+          "1795057366.235Z",
+          "authorized-case",
+          null,
+          "Start",
+          "{\"def_version\":\"ac3591883b22216f92d52d28ff8d0426befdc018447ae2aabbc45cb899f2df72\",\"input_hash\":\"2db045f4a5d07c2d64b01b1d5ef9e1a07e6ff5cae31d9050eadc18977c1b7784\",\"snapshot_hash\":\"909c300ad449bb09c2a04c41bcbeb3f82ad74cb024ef3008df176f6b66373b13\",\"entry\":\"review\",\"workspace_hash\":\"d78633e2a5355274b81ccc09f5a07a1f1eba63bbfb38401fdf3a6777505a49fb\"}"
+        ],
+        [
+          2,
+          "authorized-case:review:1:NodeStart",
+          "90b210bfc0a28960e691841e6f62671b2bbc3525abb6b116760d51c3d58e3a33",
+          "b01f25b6cb0abfe09424642c065fd56e01ae059c77b2c2001566cadeb4ed4a76",
+          "612c1bcea35dfc2a6b6ca282bb419fbd33dd8f8a44204ef2f7a1302d8996ee8b",
+          "1795057366.240Z",
+          "authorized-case",
+          "authorized-case:review",
+          "NodeStart",
+          "{\"input_hash\":\"215ba1b5741af735ffc42cb9a22e413210757da418aa8745125ef52ed05ed328\"}"
+        ],
+        [
+          3,
+          "authorized-case:review:1:HumanRequested:approval:d3dc774933597a48730e06fd04ae916502c7bffc00ec5044542cfac6536f56dd",
+          "b01f25b6cb0abfe09424642c065fd56e01ae059c77b2c2001566cadeb4ed4a76",
+          "9882d86bb1b94cc8f0b4848dfe1208036dedb45b80963afd65694212269a4fbc",
+          "0dd0b2a34cfda294868d9aab50ffd282b3357e080ca8bbffee55960a273528ab",
+          "1795057366.241Z",
+          "authorized-case",
+          "authorized-case:review",
+          "HumanRequested",
+          "{\"request_id\":\"approval:d3dc774933597a48730e06fd04ae916502c7bffc00ec5044542cfac6536f56dd\",\"request_hash\":\"a6a171bc476cc5f17ec4e3984943d502a92ffd2f951041a6c0ff078b75194ccf\",\"request_kind\":\"approval\",\"generation\":1}"
+        ]
+      ]
+    },
+    "fan_out_children": {
+      "columns": [
+        "parent_node_id",
+        "parent_attempt",
+        "item_index",
+        "child_flow_id"
+      ],
+      "rows": []
+    },
+    "fan_out_failures": {
+      "columns": [
+        "parent_node_id",
+        "parent_attempt",
+        "error_class"
+      ],
+      "rows": []
+    },
+    "flow_instances": {
+      "columns": [
+        "id",
+        "def_id",
+        "def_version",
+        "contract_version",
+        "definition_snapshot",
+        "input",
+        "workspace",
+        "status",
+        "current_node_ids",
+        "started_at",
+        "updated_at",
+        "last_event_seq",
+        "last_event_hash"
+      ],
+      "rows": [
+        [
+          "authorized-case",
+          "authorized-independent",
+          "ac3591883b22216f92d52d28ff8d0426befdc018447ae2aabbc45cb899f2df72",
+          "1",
+          "{\"definition\":{\"acpflow_version\":\"1\",\"flow\":{\"id\":\"authorized-independent\",\"contract_version\":\"1\",\"input_schema\":null},\"runtimes\":{},\"nodes\":[{\"type\":\"approval\",\"id\":\"review\",\"title\":null,\"input\":{\"template\":\"Review bounded calculation\"},\"approve_edge\":\"proceed\",\"reject_edge\":\"skip\"},{\"type\":\"code\",\"id\":\"evaluate\",\"title\":null,\"input\":{\"source\":\"flow.input\"},\"code\":\"return {checked:input.value+17};\",\"limits\":{\"timeout_ms\":3000,\"memory_mb\":64,\"stack_kb\":256,\"output_bytes\":1048576},\"output_contract\":{\"schema_ref\":null},\"secrets\":[],\"artifacts\":{}}],\"edges\":[{\"id\":\"enter\",\"from\":\"start\",\"to\":\"review\",\"when\":null},{\"id\":\"proceed\",\"from\":\"review\",\"to\":\"evaluate\",\"when\":null},{\"id\":\"skip\",\"from\":\"review\",\"to\":\"end\",\"when\":null},{\"id\":\"finish\",\"from\":\"evaluate\",\"to\":\"end\",\"when\":null}]},\"runtimes\":{},\"schemas\":{},\"input_schema\":null,\"def_version\":\"ac3591883b22216f92d52d28ff8d0426befdc018447ae2aabbc45cb899f2df72\",\"execution_policy\":{\"permission_policy\":\"human\",\"simulated_host\":\"pending\"},\"code_executor\":\"code-v5/rquickjs-0.14.0/quickjs-ng-0.16.2/accounting-authorized-v1/memory-platform-v2\"}",
+          "{\"value\":26}",
+          "__LEGACY_WORKSPACE__",
+          "waiting_human",
+          "[\"authorized-case:review\"]",
+          "1795057366.235Z",
+          "1795057366.241Z",
+          3,
+          "9882d86bb1b94cc8f0b4848dfe1208036dedb45b80963afd65694212269a4fbc"
+        ]
+      ]
+    },
+    "human_requests": {
+      "columns": [
+        "request_id",
+        "node_instance_id",
+        "attempt",
+        "kind",
+        "generation",
+        "request_json",
+        "request_hash",
+        "status",
+        "decision",
+        "comment",
+        "decision_hash",
+        "requested_at",
+        "decided_at"
+      ],
+      "rows": [
+        [
+          "approval:d3dc774933597a48730e06fd04ae916502c7bffc00ec5044542cfac6536f56dd",
+          "authorized-case:review",
+          1,
+          "approval",
+          1,
+          "{\"body\":\"Review bounded calculation\"}",
+          "a6a171bc476cc5f17ec4e3984943d502a92ffd2f951041a6c0ff078b75194ccf",
+          "pending",
+          null,
+          null,
+          null,
+          "1795057366.241Z",
+          null
+        ]
+      ]
+    },
+    "loop_role_owners": {
+      "columns": [
+        "role_key",
+        "flow_instance_id",
+        "owner_node_id",
+        "owner_attempt",
+        "runtime_fingerprint",
+        "resume_token",
+        "last_event_seq"
+      ],
+      "rows": []
+    },
+    "loop_rounds": {
+      "columns": [
+        "flow_instance_id",
+        "region_id",
+        "iteration",
+        "snapshot"
+      ],
+      "rows": []
+    },
+    "node_instances": {
+      "columns": [
+        "id",
+        "flow_instance_id",
+        "node_id",
+        "attempt",
+        "status",
+        "input_snapshot",
+        "output_envelope",
+        "resume_token",
+        "error_class",
+        "started_at",
+        "finished_at",
+        "last_event_seq",
+        "progress_snapshot"
+      ],
+      "rows": [
+        [
+          "authorized-case:review",
+          "authorized-case",
+          "review",
+          1,
+          "awaiting_human",
+          "Review bounded calculation",
+          null,
+          null,
+          null,
+          "1795057366.240Z",
+          null,
+          3,
+          null
+        ]
+      ]
+    },
+    "outbox": {
+      "columns": [
+        "consumer_id",
+        "event_id",
+        "seq",
+        "status",
+        "cycle",
+        "retries",
+        "attempts_total",
+        "lease_token",
+        "lease_until",
+        "next_attempt_at",
+        "delivered_at",
+        "dead_lettered_at"
+      ],
+      "rows": [
+        [
+          "local",
+          "authorized-case:start",
+          1,
+          "pending",
+          1,
+          0,
+          0,
+          null,
+          null,
+          0,
+          null,
+          null
+        ],
+        [
+          "local",
+          "authorized-case:review:1:NodeStart",
+          2,
+          "pending",
+          1,
+          0,
+          0,
+          null,
+          null,
+          0,
+          null,
+          null
+        ],
+        [
+          "local",
+          "authorized-case:review:1:HumanRequested:approval:d3dc774933597a48730e06fd04ae916502c7bffc00ec5044542cfac6536f56dd",
+          3,
+          "pending",
+          1,
+          0,
+          0,
+          null,
+          null,
+          0,
+          null,
+          null
+        ]
+      ]
+    },
+    "outbox_consumers": {
+      "columns": [
+        "consumer_id",
+        "start_seq",
+        "enabled"
+      ],
+      "rows": [
+        [
+          "local",
+          1,
+          1
+        ]
+      ]
+    }
+  }
+}

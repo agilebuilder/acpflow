@@ -10,13 +10,19 @@ use std::collections::BTreeMap;
 
 pub(crate) fn preflight(connection: &Connection, writing: bool) -> Result<()> {
     let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-    if !(0..=7).contains(&version) {
+    if !(0..=9).contains(&version) {
         return Err(Error::Corrupt);
     }
     if version == 0 {
         return Ok(());
     }
     let incompatible = || Error::Code(super::CodeError::IncompatibleExecutor);
+    if version < 9 {
+        let future:bool=sql(connection.query_row("SELECT EXISTS(SELECT 1 FROM event_log WHERE json_extract(payload,'$.failure_fact_version')=1 OR json_extract(payload,'$.role_history_version')=1)",[],|r|r.get(0)))?;
+        if future {
+            return Err(incompatible());
+        }
+    }
     let mut query =
         sql(connection.prepare("SELECT id,status,definition_snapshot FROM flow_instances"))?;
     let mut rows = sql(query.query([]))?;
@@ -28,6 +34,25 @@ pub(crate) fn preflight(connection: &Connection, writing: bool) -> Result<()> {
         let encoded: String = sql(row.get(2))?;
         let frozen: FrozenDefinition =
             serde_json::from_str(&encoded).map_err(|_| incompatible())?;
+        crate::agent_process::journal::validate_frozen(&frozen).map_err(|_| incompatible())?;
+        crate::agent_process::privacy::validate_frozen(&frozen).map_err(|_| incompatible())?;
+        if writing
+            && !status.terminal()
+            && frozen
+                .agent_executor
+                .as_deref()
+                .is_some_and(|protocol| !crate::agent_process::native_supported_protocol(protocol))
+        {
+            return Err(incompatible());
+        }
+        if frozen
+            .engine_semantics
+            .as_deref()
+            .is_some_and(|s| s != crate::outputs::SEMANTICS)
+            || (version < 8 && frozen.engine_semantics.is_some())
+        {
+            return Err(incompatible());
+        }
         let code = frozen
             .definition
             .nodes

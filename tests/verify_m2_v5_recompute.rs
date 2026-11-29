@@ -1,4 +1,7 @@
 //! Independent real Engine/Store live-recomputation and freezing probes.
+//! v0.6 maintenance: legacy cases use schema007 data; original assertions remain.
+#[path = "support/legacy_schema7.rs"]
+mod legacy_schema7;
 use acpflow::{
     code::{CodeError, CodeResult, SecretProvider, ledger::WorkerIdentity},
     definition::LoadedDefinition,
@@ -499,12 +502,17 @@ async fn permanent_errors_do_not_recompute() {
         .unwrap();
         let def = definition(d.path(), source, 3000, extra);
         let seen = Arc::new(Mutex::new(Seen::new()));
+        legacy_schema7::create_engine(
+            &d.path().join("state.db"),
+            "case",
+            &def,
+            &json!({}),
+            &d.path().join("work"),
+        );
         let mut e = engine(&d.path().join("state.db"), seen.clone(), Gap::None, None);
         if let Some(p) = provider {
             e = e.with_secret_provider(p);
         }
-        e.create("case", &def, &json!({}), &d.path().join("work"))
-            .unwrap();
         let out = drive(&e).await;
         e.shutdown().await;
         let store = Store::open(&d.path().join("state.db")).unwrap();
@@ -562,10 +570,15 @@ async fn unavailable_provider_does_not_dispatch_any_episode() {
         let mut provider = Provider::new();
         provider.missing_version = !resolve_missing;
         provider.missing_value = resolve_missing;
+        legacy_schema7::create_engine(
+            &d.path().join("state.db"),
+            "case",
+            &def,
+            &json!({}),
+            &d.path().join("work"),
+        );
         let e = engine(&d.path().join("state.db"), seen.clone(), Gap::None, None)
             .with_secret_provider(Arc::new(provider));
-        e.create("case", &def, &json!({}), &d.path().join("work"))
-            .unwrap();
         assert_eq!(drive(&e).await.status, FlowStatus::Failed);
         e.shutdown().await;
         let seen = seen.lock().unwrap();
@@ -658,6 +671,14 @@ async fn retries_keep_frozen_source_input_schema_artifact_and_secret_revision() 
         changed_ref.store(true, Ordering::SeqCst);
     });
     let seen = Arc::new(Mutex::new(Seen::new()));
+    let mut caller_input = json!({"tag":17});
+    legacy_schema7::create_engine(
+        &d.path().join("state.db"),
+        "case",
+        &def,
+        &caller_input,
+        &workspace,
+    );
     let e = engine(
         &d.path().join("state.db"),
         seen.clone(),
@@ -665,8 +686,6 @@ async fn retries_keep_frozen_source_input_schema_artifact_and_secret_revision() 
         Some(mutate),
     )
     .with_secret_provider(provider.clone());
-    let mut caller_input = json!({"tag":17});
-    e.create("case", &def, &caller_input, &workspace).unwrap();
     let before = Store::open_read_only(&d.path().join("state.db"))
         .unwrap()
         .flow("case")

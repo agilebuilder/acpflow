@@ -1,6 +1,8 @@
 use acpflow::{Error, definition::LoadedDefinition, store::Store};
 use serde_json::json;
 use std::path::Path;
+#[path = "support/m1_fixture.rs"]
+mod m1_fixture;
 
 fn create(path: &Path) -> Store {
     let mut store = Store::open(path).unwrap();
@@ -143,11 +145,19 @@ fn dead_letters_require_explicit_cycle_retry_and_do_not_recurse() {
 fn missing_delivery_references_fail_closed_and_legacy_migration_preserves_hashes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
-    let store = create(&path);
-    let events = store.events(None).unwrap();
-    drop(store);
+    let definition = LoadedDefinition::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/scenario-a/flow.yaml"),
+    )
+    .unwrap();
+    let events = m1_fixture::seed(
+        &path,
+        2,
+        &definition,
+        &json!({"text":"outbox-secret"}),
+        dir.path(),
+        Some("protected input"),
+    );
     let sql = rusqlite::Connection::open(&path).unwrap();
-    sql.execute_batch("DROP TABLE loop_role_owners; DROP TABLE loop_rounds; DROP TABLE fan_out_failures; DROP TABLE fan_out_children; DROP TABLE human_requests; DROP TABLE outbox; DROP TABLE outbox_consumers; DROP TABLE engine_meta; PRAGMA user_version=2;").unwrap();
     let mut store = Store::open(&path).unwrap();
     let delivery = store.outbox_claim("local", 1).unwrap().pop().unwrap();
     assert_eq!(delivery.event.hash, events[0].hash);

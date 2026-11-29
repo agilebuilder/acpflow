@@ -1,9 +1,12 @@
 //! Independent signoff oracle, authored from approved v0.4.3 design before source review.
+//! v0.6 maintenance: legacy cases use schema007 data; original assertions remain.
 //! Public CLI exercises real worker processes. No production or prior test oracle was read.
 //! Authorized v0.4.5 adaptation: verify_m2_phase2 updated only the killed-host
 //! event observer; the original v3 authorship/order statement above is historical.
 //! Authorized B provider adaptation: verify_m2_phase2 correlates fixed-version
 //! resolutions with durable episodes and checks terminal no-op provider calls.
+#[path = "support/legacy_schema7.rs"]
+mod legacy_schema7;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -41,6 +44,27 @@ impl Lab {
     }
     fn run(&self, source: &str, extra: &str) -> std::process::Output {
         self.prepare(source, extra);
+        if extra.contains("secrets:") {
+            let loaded = LoadedDefinition::load(&self.root.join("definition.yaml")).unwrap();
+            let input: Value =
+                serde_json::from_slice(&fs::read(self.root.join("incoming.json")).unwrap())
+                    .unwrap();
+            legacy_schema7::create_engine(
+                &self.root.join("state.sqlite"),
+                "independent-case",
+                &loaded,
+                &input,
+                &self.root.join("work"),
+            );
+            return Command::new(env!("CARGO_BIN_EXE_acpflow"))
+                .arg("resume")
+                .arg("--db")
+                .arg(self.root.join("state.sqlite"))
+                .args(["--id", "independent-case", "--output"])
+                .arg(self.root.join("answer.json"))
+                .output()
+                .unwrap();
+        }
         Command::new(env!("CARGO_BIN_EXE_acpflow"))
             .args(["run"])
             .arg(self.root.join("definition.yaml"))
@@ -259,15 +283,14 @@ async fn frozen_revision_text_input_and_schema_survive_host_reconstruction() {
     lab.prepare("return {number:input.number, artifact:artifacts.ledger, secretSize:secrets.CEDAR_KEY.length};", "    secrets: [CEDAR_KEY]\n    artifacts: { ledger: { path: ledger.txt } }\n    output_contract: { schema_ref: shape.json }\n");
     let loaded = LoadedDefinition::load(&lab.root.join("definition.yaml")).unwrap();
     let provider = Arc::new(Revisioned::new());
+    legacy_schema7::create(
+        &lab.root.join("state.sqlite"),
+        "rebuilt",
+        &loaded,
+        &json!({"number":71}),
+        &lab.root.join("work"),
+    );
     let mut store = Store::open(&lab.root.join("state.sqlite")).unwrap();
-    store
-        .create_flow(
-            "rebuilt",
-            &loaded,
-            &json!({"number":71}),
-            &lab.root.join("work"),
-        )
-        .unwrap();
     let node = store.nodes("rebuilt").unwrap().remove(0);
     let code = match &loaded.definition.nodes[0] {
         Node::Code(c) => c,
@@ -470,11 +493,15 @@ async fn injected_secret_as_a_decoded_key_is_rejected_before_storage() {
         "    secrets: [CEDAR_KEY]\n",
     );
     let loaded = LoadedDefinition::load(&lab.root.join("definition.yaml")).unwrap();
+    legacy_schema7::create_engine(
+        &lab.root.join("state.sqlite"),
+        "no-leak",
+        &loaded,
+        &json!({}),
+        &lab.root.join("work"),
+    );
     let engine = host(&lab, Store::open(&lab.root.join("state.sqlite")).unwrap())
         .with_secret_provider(Arc::new(Revisioned::new()));
-    engine
-        .create("no-leak", &loaded, &json!({}), &lab.root.join("work"))
-        .unwrap();
     let result = engine.drive("no-leak").await.unwrap();
     assert_eq!(result.status, acpflow::state::FlowStatus::Failed);
     engine.shutdown().await;
@@ -865,15 +892,14 @@ edges:
 "#,
         );
         let loaded = LoadedDefinition::load(&lab.root.join("decision.yaml")).unwrap();
+        legacy_schema7::create_engine(
+            &lab.root.join("state.sqlite"),
+            "ballot",
+            &loaded,
+            &json!({"count":16}),
+            &lab.root.join("work"),
+        );
         let engine = host(&lab, Store::open(&lab.root.join("state.sqlite")).unwrap());
-        engine
-            .create(
-                "ballot",
-                &loaded,
-                &json!({"count":16}),
-                &lab.root.join("work"),
-            )
-            .unwrap();
         assert_eq!(
             engine.drive("ballot").await.unwrap().status,
             acpflow::state::FlowStatus::WaitingHuman

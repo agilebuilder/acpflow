@@ -11,6 +11,8 @@ pub enum StopReason {
     Refused,
     Cancelled,
     Error,
+    /// An explicit logical fallback; never an ACP stop reason or worker seal.
+    CodeError,
 }
 
 impl StopReason {
@@ -45,7 +47,7 @@ pub struct Artifact {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "EnvelopeWire", into = "EnvelopeWire")]
 pub struct Envelope {
     pub envelope_version: String,
     pub node_id: String,
@@ -53,6 +55,10 @@ pub struct Envelope {
     pub reattempted: bool,
     pub text: String,
     pub stop_reason: StopReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<crate::state::ErrorClass>,
+    #[serde(skip)]
+    error_class_present: bool,
     pub structured: Value,
     pub structured_provenance: Option<String>,
     pub artifacts: Vec<Artifact>,
@@ -60,6 +66,98 @@ pub struct Envelope {
     pub events_ref: String,
     pub started_at: String,
     pub finished_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClassField {
+    present: bool,
+    value: Option<crate::state::ErrorClass>,
+}
+impl ClassField {
+    fn absent(&self) -> bool {
+        !self.present && self.value.is_none()
+    }
+}
+impl serde::Serialize for ClassField {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.value.serialize(serializer)
+    }
+}
+impl<'de> serde::Deserialize<'de> for ClassField {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Ok(Self {
+            present: true,
+            value: Option::deserialize(deserializer)?,
+        })
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvelopeWire {
+    envelope_version: String,
+    node_id: String,
+    attempt: u32,
+    reattempted: bool,
+    text: String,
+    stop_reason: StopReason,
+    #[serde(default, skip_serializing_if = "ClassField::absent")]
+    error_class: ClassField,
+    structured: Value,
+    structured_provenance: Option<String>,
+    artifacts: Vec<Artifact>,
+    usage: Usage,
+    events_ref: String,
+    started_at: String,
+    finished_at: String,
+}
+impl From<EnvelopeWire> for Envelope {
+    fn from(w: EnvelopeWire) -> Self {
+        Self {
+            envelope_version: w.envelope_version,
+            node_id: w.node_id,
+            attempt: w.attempt,
+            reattempted: w.reattempted,
+            text: w.text,
+            stop_reason: w.stop_reason,
+            error_class: w.error_class.value,
+            structured: w.structured,
+            structured_provenance: w.structured_provenance,
+            artifacts: w.artifacts,
+            usage: w.usage,
+            events_ref: w.events_ref,
+            started_at: w.started_at,
+            finished_at: w.finished_at,
+            error_class_present: w.error_class.present,
+        }
+    }
+}
+impl From<Envelope> for EnvelopeWire {
+    fn from(e: Envelope) -> Self {
+        Self {
+            envelope_version: e.envelope_version,
+            node_id: e.node_id,
+            attempt: e.attempt,
+            reattempted: e.reattempted,
+            text: e.text,
+            stop_reason: e.stop_reason,
+            error_class: ClassField {
+                present: e.error_class_present,
+                value: e.error_class,
+            },
+            structured: e.structured,
+            structured_provenance: e.structured_provenance,
+            artifacts: e.artifacts,
+            usage: e.usage,
+            events_ref: e.events_ref,
+            started_at: e.started_at,
+            finished_at: e.finished_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +243,11 @@ pub fn extract_json_final(text: &str, schema: &CompiledSchema) -> (Value, Extrac
 }
 
 impl Envelope {
+    pub(crate) fn mark_m2_14(&mut self, class: Option<crate::state::ErrorClass>) {
+        self.error_class = class;
+        self.error_class_present = true;
+    }
+
     pub fn code(meta: EnvelopeMeta, structured: Value, reason: StopReason) -> Result<Self> {
         let mut envelope = Self::normalize(
             meta,
@@ -182,6 +285,8 @@ impl Envelope {
             reattempted: meta.attempt > 1,
             text,
             stop_reason,
+            error_class: None,
+            error_class_present: false,
             structured,
             structured_provenance: (status == ExtractionStatus::Valid).then(|| "json_final".into()),
             artifacts: Vec::new(),
@@ -194,7 +299,10 @@ impl Envelope {
     pub fn extraction_status(&self, structured_requested: bool) -> ExtractionStatus {
         if !structured_requested {
             ExtractionStatus::NotRequested
-        } else if self.structured_provenance.as_deref() == Some("json_final") {
+        } else if matches!(
+            self.structured_provenance.as_deref(),
+            Some("json_final" | "degraded")
+        ) {
             ExtractionStatus::Valid
         } else {
             ExtractionStatus::Failed
@@ -203,6 +311,53 @@ impl Envelope {
     pub fn as_value(&self) -> Result<Value> {
         serde_json::to_value(self)
             .map_err(|_| crate::Error::Definition("envelope cannot be encoded".into()))
+    }
+}
+
+/// Keep persisted bytes separate from the logical view. Re-encoding a parsed
+/// legacy envelope is not a valid way to export it or verify its stored hash.
+#[derive(Debug, Clone)]
+pub struct RawEnvelope {
+    raw: String,
+    parsed: Envelope,
+}
+
+impl RawEnvelope {
+    pub fn parse(raw: String) -> Result<Self> {
+        let parsed: Envelope = serde_json::from_str(&raw).map_err(|_| crate::Error::Corrupt)?;
+        if parsed.envelope_version != "1" || parsed.attempt == 0 {
+            return Err(crate::Error::Corrupt);
+        }
+        Ok(Self { raw, parsed })
+    }
+
+    /// Only the new semantics may call this codec. Legacy constructors and
+    /// serializers continue to omit an absent error_class.
+    pub fn for_m2_14(
+        mut envelope: Envelope,
+        class: Option<crate::state::ErrorClass>,
+    ) -> Result<Self> {
+        envelope.mark_m2_14(class);
+        Self::parse(crate::event::encode(&envelope)?)
+    }
+
+    pub fn original_json(&self) -> &str {
+        &self.raw
+    }
+
+    pub fn original_hash(&self) -> String {
+        crate::event::digest(self.raw.as_bytes())
+    }
+
+    pub fn parsed(&self) -> &Envelope {
+        &self.parsed
+    }
+
+    pub fn logical_value(&self) -> Result<Value> {
+        let mut value = self.parsed.as_value()?;
+        value["error_class"] =
+            serde_json::to_value(self.parsed.error_class).map_err(|_| crate::Error::Corrupt)?;
+        Ok(value)
     }
 }
 

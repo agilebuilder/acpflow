@@ -25,7 +25,14 @@ pub enum RecoveryAction {
 }
 
 pub fn scan(store: &Store) -> Result<Vec<(String, RecoveryAction)>> {
-    store.consistent_read(scan_snapshot)
+    store.consistent_read(|store| {
+        if let Some(actions) = store.authenticated_recovery() {
+            return Ok(actions);
+        }
+        let actions = scan_snapshot(store)?;
+        store.retain_authenticated_recovery(&actions);
+        Ok(actions)
+    })
 }
 fn scan_snapshot(store: &Store) -> Result<Vec<(String, RecoveryAction)>> {
     store.verify_chain()?;
@@ -54,6 +61,9 @@ fn scan_snapshot(store: &Store) -> Result<Vec<(String, RecoveryAction)>> {
     Ok(actions)
 }
 pub(crate) fn validate_snapshot(store: &Store, flow: &FlowInstance) -> Result<()> {
+    store.verify_secret_bindings(flow)?;
+    crate::failure::verify(store, flow)?;
+    crate::outputs::verify(store, flow)?;
     crate::approval::verify(store, &flow.id)?;
     crate::fan_out::verify(store, &flow.id)?;
     crate::loop_region::verify(store, &flow.id)?;
@@ -166,8 +176,8 @@ pub(crate) fn validate_node_snapshot(
             && e.payload["_engine_audit_only"] != true
     });
     if let Some(complete) = complete {
-        let output = node.output_envelope.as_ref().ok_or(Error::Corrupt)?;
-        if complete.payload["output_hash"] != event::digest(event::encode(output)?.as_bytes()) {
+        node.output_envelope.as_ref().ok_or(Error::Corrupt)?;
+        if complete.payload["output_hash"] != node.output_hash().ok_or(Error::Corrupt)? {
             return Err(Error::Corrupt);
         }
     } else if node.status == NodeStatus::Succeeded {
@@ -195,8 +205,8 @@ pub(crate) fn node_action(store: &Store, node: &NodeInstance) -> Result<Recovery
             && e.payload["envelope"]["attempt"] == node.attempt
     });
     if let Some(event) = complete {
-        let output = node.output_envelope.as_ref().ok_or(Error::Corrupt)?;
-        if event.payload["output_hash"] != event::digest(event::encode(output)?.as_bytes()) {
+        node.output_envelope.as_ref().ok_or(Error::Corrupt)?;
+        if event.payload["output_hash"] != node.output_hash().ok_or(Error::Corrupt)? {
             return Err(Error::Corrupt);
         }
         return Ok(RecoveryAction::Advance {

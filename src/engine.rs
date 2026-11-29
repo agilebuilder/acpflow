@@ -38,8 +38,46 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+fn remember_secret(
+    known: &Mutex<BTreeMap<String, Vec<String>>>,
+    id: &str,
+    value: &str,
+) -> Result<()> {
+    let mut known = known.lock().unwrap();
+    let values = known.entry(id.to_owned()).or_default();
+    if !values.iter().any(|v| v == value) {
+        if values.len() >= 64 {
+            return Err(crate::code::CodeError::InvalidSecret.into());
+        }
+        values.push(value.to_owned());
+    }
+    Ok(())
+}
+
 /// Receives committed, redacted events in sequence order. Do not reenter Store.
 pub type Observer = Arc<dyn Fn(&Event) -> Result<()> + Send + Sync>;
+/// Coordinate this Engine's own readers before the vault's nonblocking OS
+/// operation lock. External contention remains a control-plane Busy; internal
+/// fan-out must not compete with itself or turn that Busy into node failure.
+struct SerializedResolver {
+    inner: Arc<dyn crate::vault::Resolver>,
+    gate: Mutex<()>,
+}
+impl crate::vault::Resolver for SerializedResolver {
+    fn matches_database(&self, path: &Path) -> Result<()> {
+        self.inner.matches_database(path)
+    }
+    fn resolve(
+        &self,
+        reference: &crate::vault::SecretReference,
+    ) -> crate::vault::VaultResult<zeroize::Zeroizing<Vec<u8>>> {
+        let _guard = self
+            .gate
+            .lock()
+            .map_err(|_| crate::vault::VaultError::Control(Error::Storage))?;
+        self.inner.resolve(reference)
+    }
+}
 struct State {
     store: Mutex<Store>,
     observer: Observer,
@@ -67,6 +105,139 @@ impl CodeOperation {
             Self::Settle => Operation::Settle,
             Self::CancelStatus => Operation::CancelStatus,
         }
+    }
+}
+struct PermissionConnection<'a> {
+    workspace: &'a Path,
+    callbacks: Option<Arc<crate::acp::callback_scope::Scope>>,
+}
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+struct NativeJournal {
+    state: Arc<State>,
+    flow: String,
+    node: String,
+    #[cfg(target_os = "macos")]
+    known: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
+}
+#[cfg(target_os = "macos")]
+impl crate::acp::macos_injected::Journal for NativeJournal {
+    fn store(&self) -> &Mutex<Store> {
+        &self.state.store
+    }
+    fn start(&self, origin: &crate::agent_process::LaunchOrigin) -> Result<()> {
+        self.state
+            .write(|store| store.start_agent_launch(&self.node, origin))?;
+        fault_hook("agent-launch-started", &self.node);
+        Ok(())
+    }
+    fn own(&self, accepted: &crate::agent_process::Accepted) -> Result<()> {
+        self.state
+            .write(|store| store.own_agent_launch(&self.flow, accepted))?;
+        fault_hook("agent-launch-owned", &self.node);
+        Ok(())
+    }
+    fn authorize(&self, nonce: &str) -> Result<Option<crate::agent_process::LaunchPermit>> {
+        let permit = self
+            .state
+            .write(|store| store.authorize_agent_launch(&self.flow, nonce))?;
+        if permit.is_some() {
+            fault_hook("agent-launch-authorized", &self.node);
+        }
+        Ok(permit)
+    }
+    fn record(&self, nonce: &str) -> Result<Option<crate::agent_process::journal::LaunchRecord>> {
+        Ok(self
+            .state
+            .store
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .agent_launches(&self.flow)?
+            .into_iter()
+            .find(|record| record.nonce == nonce))
+    }
+    fn revoke(&self, nonce: &str) -> Result<()> {
+        self.state
+            .write(|store| store.revoke_mac_agent_launch(&self.flow, nonce))?;
+        fault_hook("agent-launch-revoked", &self.node);
+        Ok(())
+    }
+    fn close(
+        &self,
+        checked: &crate::agent_process::macos_recovery::CheckedClose<'_>,
+    ) -> Result<()> {
+        self.state
+            .write(|store| store.close_mac_agent_launch(&self.flow, checked))?;
+        fault_hook("agent-launch-closed", &self.node);
+        Ok(())
+    }
+    fn start_guard(&self) -> Result<()> {
+        self.state
+            .write(|store| store.start_agent_secret_guard(&self.node))
+    }
+    fn install(&self, guard: &crate::acp::macos_send::PrivacyGuard) -> Result<()> {
+        self.state
+            .store
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .install_mac_agent_privacy(&self.node, guard)?;
+        // The complete guard is installed as one set; no per-value global
+        // remember operation occurs during the resolver's partial builder.
+        self.known
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .insert(self.node.clone(), guard.values().to_vec());
+        Ok(())
+    }
+}
+#[cfg(any(windows, target_os = "linux"))]
+impl crate::acp::injected::Journal for NativeJournal {
+    fn start(&self, origin: &crate::agent_process::LaunchOrigin) -> Result<()> {
+        self.state
+            .write(|store| store.start_agent_launch(&self.node, origin))?;
+        #[cfg(target_os = "linux")]
+        fault_hook("agent-launch-started", &self.node);
+        Ok(())
+    }
+    fn own(&self, accepted: &crate::agent_process::Accepted) -> Result<()> {
+        self.state
+            .write(|store| store.own_agent_launch(&self.flow, accepted))?;
+        #[cfg(target_os = "linux")]
+        fault_hook("agent-launch-owned", &self.node);
+        Ok(())
+    }
+    fn authorize(&self, nonce: &str) -> Result<Option<crate::agent_process::LaunchPermit>> {
+        let permit = self
+            .state
+            .write(|store| store.authorize_agent_launch(&self.flow, nonce))?;
+        #[cfg(target_os = "linux")]
+        if permit.is_some() {
+            fault_hook("agent-launch-authorized", &self.node);
+        }
+        Ok(permit)
+    }
+    fn record(&self, nonce: &str) -> Result<Option<crate::agent_process::journal::LaunchRecord>> {
+        Ok(self
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .agent_launches(&self.flow)?
+            .into_iter()
+            .find(|record| record.nonce == nonce))
+    }
+    #[cfg(target_os = "linux")]
+    fn revoke(&self, nonce: &str) -> Result<()> {
+        self.state
+            .write(|store| store.revoke_agent_launch(&self.flow, nonce))?;
+        fault_hook("agent-launch-revoked", &self.node);
+        Ok(())
+    }
+    fn closed(&self, receipt: &crate::agent_process::CleanupReceipt) -> Result<()> {
+        self.state
+            .write(|store| store.close_agent_launch(&self.flow, receipt))?;
+        #[cfg(target_os = "linux")]
+        fault_hook("agent-launch-closed", &self.node);
+        Ok(())
     }
 }
 struct CodeJournal {
@@ -351,7 +522,14 @@ pub struct Engine {
     host: Option<Arc<dyn crate::permission::PermissionHost>>,
     host_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     code_provider: Arc<dyn crate::code::SecretProvider>,
+    vault: Option<Arc<dyn crate::vault::Resolver>>,
+    known_secrets: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     code_worker: std::path::PathBuf,
+    agent_launcher: std::path::PathBuf,
+    #[cfg(any(target_os = "macos", test))]
+    agent_vm_profiles: Option<std::path::PathBuf>,
+    #[cfg(target_os = "linux")]
+    agent_cgroup_root: Option<std::path::PathBuf>,
     code_slots: Arc<tokio::sync::Semaphore>,
     code_startup: Arc<tokio::sync::Semaphore>,
 }
@@ -377,6 +555,8 @@ impl Engine {
             host: None,
             host_tasks: Arc::new(Mutex::new(Vec::new())),
             code_provider: Arc::new(crate::code::DenySecrets),
+            vault: None,
+            known_secrets: Arc::new(Mutex::new(BTreeMap::new())),
             code_worker: std::env::current_exe()
                 .ok()
                 .and_then(|p| {
@@ -389,6 +569,22 @@ impl Engine {
                     })
                 })
                 .unwrap_or_default(),
+            agent_launcher: std::env::current_exe()
+                .ok()
+                .and_then(|path| {
+                    path.parent().map(|parent| {
+                        parent.join(if cfg!(windows) {
+                            "acpflow-agent-launcher.exe"
+                        } else {
+                            "acpflow-agent-launcher"
+                        })
+                    })
+                })
+                .unwrap_or_default(),
+            #[cfg(target_os = "linux")]
+            agent_cgroup_root: None,
+            #[cfg(any(target_os = "macos", test))]
+            agent_vm_profiles: None,
             code_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             code_startup: Arc::new(tokio::sync::Semaphore::new(1)),
         }
@@ -404,6 +600,63 @@ impl Engine {
     pub fn with_secret_provider(mut self, provider: Arc<dyn crate::code::SecretProvider>) -> Self {
         self.code_provider = provider;
         self
+    }
+    pub fn with_vault(self, vault: Arc<crate::vault::UnlockedVault>) -> Result<Self> {
+        self.with_vault_resolver(vault)
+    }
+    pub fn with_vault_resolver(mut self, vault: Arc<dyn crate::vault::Resolver>) -> Result<Self> {
+        let path = self.state.store.lock().unwrap().database_path().to_owned();
+        vault.matches_database(&path)?;
+        self.vault = Some(Arc::new(SerializedResolver {
+            inner: vault,
+            gate: Mutex::new(()),
+        }));
+        Ok(self)
+    }
+    pub fn with_agent_launcher(mut self, path: impl AsRef<Path>) -> Self {
+        self.agent_launcher = path.as_ref().into();
+        self
+    }
+    /// Explicit host configuration. Loading is deferred so missing assets never
+    /// prevent cold revocation of an already owned original VM.
+    pub fn with_agent_vm_profiles(self, path: impl AsRef<Path>) -> Result<Self> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let path = path.as_ref();
+            let text = path.to_str().ok_or(Error::Configuration)?;
+            if !path.is_absolute()
+                || text.chars().count() > 4096
+                || text.contains('\0')
+                || text[1..]
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+            {
+                return Err(Error::Configuration);
+            }
+            let mut engine = self;
+            engine.agent_vm_profiles = Some(path.to_owned());
+            Ok(engine)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = path;
+            Err(Error::Configuration)
+        }
+    }
+    /// Explicit administrator-delegated domain. Configuration performs no IO;
+    /// only an Agent with frozen secret bindings requires this capability.
+    pub fn with_agent_cgroup_root(self, path: impl AsRef<Path>) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let mut engine = self;
+            engine.agent_cgroup_root = Some(path.as_ref().into());
+            engine
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            self
+        }
     }
     pub fn with_code_worker(mut self, path: impl AsRef<Path>) -> Self {
         self.code_worker = path.as_ref().into();
@@ -434,6 +687,36 @@ impl Engine {
         self.code_slots = Arc::new(tokio::sync::Semaphore::new(capacity));
         Ok(self)
     }
+    #[cfg(any(target_os = "macos", test))]
+    fn fresh_profile_snapshot(
+        &self,
+        id: &str,
+        definition: &LoadedDefinition,
+        load: impl FnOnce(&Path) -> Result<crate::agent_process::macos_model::ProfileSet>,
+    ) -> Result<Option<crate::agent_process::macos_model::ProfileSet>> {
+        if !definition
+            .definition
+            .nodes
+            .iter()
+            .any(|node| matches!(node, Node::Agent(agent) if !agent.secrets.is_empty()))
+        {
+            return Ok(None);
+        }
+        let existing = {
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            store.has_flow_creation(id)?
+        };
+        if existing {
+            return Ok(None);
+        }
+        let path = self
+            .agent_vm_profiles
+            .as_deref()
+            .ok_or(Error::Configuration)?;
+        // No State/Store guard survives this call. The final transaction is
+        // still fresh-only and ignores this snapshot if another creator wins.
+        Ok(Some(load(path)?))
+    }
     pub fn create(
         &self,
         id: &str,
@@ -444,13 +727,34 @@ impl Engine {
         definition.validate_input(input)?;
         std::fs::create_dir_all(workspace).map_err(|_| Error::Workspace)?;
         let workspace = dunce::canonicalize(workspace).map_err(|_| Error::Workspace)?;
+        #[cfg(target_os = "macos")]
+        let profiles = self.fresh_profile_snapshot(id, definition, |path| {
+            crate::agent_process::macos_files::DeploymentFiles::load(path)?.profile_snapshot()
+        })?;
         self.state.write(|store| {
-            store.create_flow_with_policy(
+            store.create_flow_prepared(
                 id,
                 definition,
                 input,
                 &workspace,
                 Some(self.policy.clone()),
+                |snapshot| {
+                    #[cfg(target_os = "macos")]
+                    if snapshot
+                        .definition
+                        .nodes
+                        .iter()
+                        .any(|node| matches!(node, Node::Agent(agent) if !agent.secrets.is_empty()))
+                    {
+                        crate::agent_process::macos_bindings::freeze_new(
+                            snapshot,
+                            profiles.as_ref().ok_or(Error::Configuration)?,
+                        )?;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = snapshot;
+                    Ok(())
+                },
             )
         })?;
         Ok(())
@@ -518,7 +822,13 @@ impl Engine {
         loop {
             let flow = self.state.store.lock().unwrap().flow(id)?;
             if flow.status.terminal() {
+                self.close_terminal_descendants(id).await?;
                 self.close_terminal_code_episodes(id, &drive_lock).await?;
+                if flow.definition.agent_executor.is_some() {
+                    self.pool.close_flow(id).await;
+                    self.cleanup_native_records(id, false).await?;
+                }
+                self.state.write(|store| store.release_secret_pins(id))?;
                 return self.outcome(id);
             }
             if flow.status == FlowStatus::WaitingHuman {
@@ -551,6 +861,11 @@ impl Engine {
                 .iter()
                 .find(|n| n.id() == instance.node_id)
                 .ok_or(Error::Corrupt)?;
+            #[cfg(target_os = "macos")]
+            if instance.status == NodeStatus::Failed {
+                self.mac_retire_before_business_recovery(id, matches!(node, Node::Agent(_)))
+                    .await?;
+            }
             let action =
                 crate::recovery::node_action(&self.state.store.lock().unwrap(), &instance)?;
             if matches!(action, crate::recovery::RecoveryAction::Advance { .. }) {
@@ -567,6 +882,99 @@ impl Engine {
                         .write(|store| store.retry_node(&instance.id, limit))?;
                     continue;
                 }
+                if matches!(node,Node::Code(c) if !c.secrets.is_empty()) {
+                    let selected = node
+                        .failure_policy()
+                        .and_then(|p| instance.error_class.and_then(|class| p.select(class)));
+                    if matches!(
+                        selected,
+                        Some(crate::failure::FailureAction::DefaultOutput(_))
+                    ) {
+                        let frozen: crate::code::frozen::FrozenInputs = event::decode(
+                            instance.input_snapshot.as_deref().ok_or(Error::Corrupt)?,
+                        )?;
+                        if frozen.preparation_error.is_none() && !frozen.secret_refs.is_empty() {
+                            match crate::vault::bindings::resolve_code(
+                                &frozen,
+                                self.code_provider.as_ref(),
+                                self.vault.as_deref(),
+                                |value| remember_secret(&self.known_secrets, &instance.id, value),
+                            )? {
+                                Ok(_) => {}
+                                Err(_) => {
+                                    self.state.write(|store| {
+                                        store.terminate(
+                                            id,
+                                            FlowStatus::Failed,
+                                            "failure_guard_unavailable",
+                                        )
+                                    })?;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Node::Agent(agent) = node
+                    && !agent.secrets.is_empty()
+                {
+                    let selected = node
+                        .failure_policy()
+                        .and_then(|p| instance.error_class.and_then(|class| p.select(class)));
+                    if matches!(
+                        selected,
+                        Some(crate::failure::FailureAction::DefaultOutput(_))
+                    ) {
+                        let preparation = self
+                            .state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .events(Some(id))?
+                            .iter()
+                            .any(|event| {
+                                event.event_id
+                                    == format!("{}:{}:NodeFailed", instance.id, instance.attempt)
+                                    && event.payload["secret_preparation_failed"] == true
+                            });
+                        if !preparation
+                            && self
+                                .resolve_agent_values(&flow.definition, agent, &instance.id)?
+                                .is_err()
+                        {
+                            self.state.write(|store| {
+                                store.terminate(id, FlowStatus::Failed, "failure_guard_unavailable")
+                            })?;
+                            continue;
+                        }
+                    }
+                }
+                if matches!(
+                    node.failure_policy()
+                        .and_then(|p| instance.error_class.and_then(|class| p.select(class))),
+                    Some(crate::failure::FailureAction::DefaultOutput(_))
+                ) && !self.restore_prior_value_guards(id)?
+                {
+                    self.state.write(|store| {
+                        store.terminate(id, FlowStatus::Failed, "failure_guard_unavailable")
+                    })?;
+                    continue;
+                }
+                let known = self.known_for_flow(id)?;
+                match self
+                    .state
+                    .write(|store| store.resolve_failure(&instance.id, &known))
+                {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(Error::Code(crate::code::CodeError::SecretOutput)) => {
+                        self.state.write(|store| {
+                            store.terminate(id, FlowStatus::Failed, "failure_output_rejected")
+                        })?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
                 self.state.write(|store| {
                     store.terminate(id, FlowStatus::Failed, "node_failure_exhausted")
                 })?;
@@ -580,11 +988,24 @@ impl Engine {
                 }
                 let input = match self.input(&definition, node, &instance, &flow.input) {
                     Ok(input) => input,
-                    Err(error @ (Error::Corrupt | Error::Storage)) => return Err(error),
+                    Err(
+                        error @ (Error::Corrupt
+                        | Error::Storage
+                        | Error::Busy
+                        | Error::SecretInput
+                        | Error::SecretUnlock
+                        | Error::Conflict
+                        | Error::Code(crate::code::CodeError::IncompatibleExecutor)),
+                    ) => return Err(error),
                     Err(_) => {
-                        self.state.write(|store| {
-                            store.terminate(id, FlowStatus::Failed, "input_resolution")
-                        })?;
+                        if flow.definition.engine_semantics.is_some() {
+                            self.state
+                                .write(|store| store.start_preparation_failure(&instance.id))?;
+                        } else {
+                            self.state.write(|store| {
+                                store.terminate(id, FlowStatus::Failed, "input_resolution")
+                            })?;
+                        }
                         continue;
                     }
                 };
@@ -598,6 +1019,24 @@ impl Engine {
             }
             if instance.status != NodeStatus::Running {
                 return Err(Error::Transition);
+            }
+            if flow.definition.engine_semantics.is_some()
+                && self
+                    .state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .events(Some(id))?
+                    .iter()
+                    .any(|e| {
+                        e.event_id == format!("{}:{}:NodeStart", instance.id, instance.attempt)
+                            && e.payload["preparation_failed"] == true
+                    })
+            {
+                self.state.write(|store| {
+                    store.fail_node(&instance.id, ErrorClass::Permanent, "input_resolution")
+                })?;
+                continue;
             }
             let result = match node {
                 Node::Code(code) => {
@@ -671,7 +1110,7 @@ impl Engine {
                     }
                 }
                 Node::Gate(gate) => {
-                    let outputs = self.state.store.lock().unwrap().scoped_outputs(&instance)?;
+                    let outputs = self.state.store.lock().unwrap().input_outputs(&instance)?;
                     let input = self.state.store.lock().unwrap().scoped_input(&instance)?;
                     definition
                         .route_scoped(gate, &outputs, Some(&input))
@@ -695,6 +1134,34 @@ impl Engine {
             {
                 // The code journal already committed the node outcome together
                 // with its ledger; never recreate a different output timestamp.
+                // A committed fact does not turn a storage/control/observer
+                // failure into a business handler in this drive. Resume may
+                // subsequently continue from the authenticated committed fact.
+                match result {
+                    Err(Error::Code(crate::code::CodeError::IncompatibleExecutor)) => {
+                        return Err(crate::code::CodeError::IncompatibleExecutor.into());
+                    }
+                    Err(Error::Storage) => {
+                        let store = self.state.store.lock().unwrap();
+                        // Preserve M1/1.3's confirmed-commit recovery: a failing
+                        // observer is not an SQL abort. Only authenticated,
+                        // sealed success may continue; no failure handler or
+                        // newly generated envelope substitutes for uncertainty.
+                        crate::recovery::scan(&store)?;
+                        if store.node(&instance.id)?.status != NodeStatus::Succeeded
+                            || !store.code_ledger(&instance.id)?.is_some_and(|ledger| {
+                                ledger.sealed
+                                    && ledger.episode.is_none()
+                                    && ledger.owner.is_none()
+                                    && ledger.reserved.is_empty()
+                            })
+                        {
+                            return Err(Error::Storage);
+                        }
+                    }
+                    Err(error) if !matches!(error, Error::Code(_)) => return Err(error),
+                    _ => {}
+                }
                 continue;
             }
             if self.state.store.lock().unwrap().flow(id)?.status != FlowStatus::Running {
@@ -720,6 +1187,23 @@ impl Engine {
                     }
                 }
                 Err(error) => {
+                    if matches!(
+                        error,
+                        Error::Code(
+                            crate::code::CodeError::ProviderMissing
+                                | crate::code::CodeError::InvalidSecret
+                        )
+                    ) && self.state.store.lock().unwrap().node(&instance.id)?.status
+                        == NodeStatus::Failed
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        error,
+                        Error::Code(crate::code::CodeError::IncompatibleExecutor)
+                    ) {
+                        return Err(error);
+                    }
                     if matches!(node, Node::Code(_)) {
                         if self
                             .state
@@ -733,7 +1217,12 @@ impl Engine {
                         }
                         let machine = match error {
                             Error::Code(reason) => reason,
-                            Error::Storage | Error::Corrupt | Error::Conflict => {
+                            Error::Storage
+                            | Error::Corrupt
+                            | Error::Conflict
+                            | Error::Busy
+                            | Error::SecretInput
+                            | Error::SecretUnlock => {
                                 return Err(error);
                             }
                             _ => crate::code::CodeError::Worker,
@@ -744,7 +1233,14 @@ impl Engine {
                     }
                     let class = match error {
                         Error::Agent | Error::AgentTimeout => ErrorClass::Transient,
-                        Error::Storage | Error::Corrupt | Error::Conflict => return Err(error),
+                        Error::Storage
+                        | Error::Corrupt
+                        | Error::Conflict
+                        | Error::Busy
+                        | Error::SecretInput
+                        | Error::SecretUnlock => {
+                            return Err(error);
+                        }
                         _ => ErrorClass::Permanent,
                     };
                     let code = match error {
@@ -770,7 +1266,7 @@ impl Engine {
         if let Some(input) = &instance.input_snapshot {
             return Ok(input.clone());
         }
-        let outputs = self.state.store.lock().unwrap().scoped_outputs(instance)?;
+        let outputs = self.state.store.lock().unwrap().input_outputs(instance)?;
         let scoped_input = self.state.store.lock().unwrap().scoped_input(instance)?;
         let input = &scoped_input;
         match node {
@@ -784,7 +1280,7 @@ impl Engine {
                         .map(Envelope::as_value)
                         .transpose()?
                 };
-                let frozen = match value {
+                let mut frozen = match value {
                     Some(value) => {
                         let flow = self
                             .state
@@ -792,18 +1288,46 @@ impl Engine {
                             .lock()
                             .unwrap()
                             .flow(&instance.flow_instance_id)?;
-                        crate::code::frozen::FrozenInputs::prepare(
-                            code,
-                            value,
-                            &flow.workspace,
-                            self.code_provider.as_ref(),
-                        )
+                        self.state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .verify_secret_bindings(&flow)?;
+                        match &flow.definition.secret_bindings {
+                            Some(bindings) if !code.secrets.is_empty() => {
+                                crate::code::frozen::FrozenInputs::prepare_vault(
+                                    code,
+                                    value,
+                                    &flow.workspace,
+                                    bindings,
+                                )?
+                            }
+                            _ => crate::code::frozen::FrozenInputs::prepare(
+                                code,
+                                value,
+                                &flow.workspace,
+                                self.code_provider.as_ref(),
+                            ),
+                        }
                     }
                     None => crate::code::frozen::FrozenInputs::failed(
                         code,
                         crate::code::CodeError::InputMissing,
                     ),
                 };
+                if !code.secrets.is_empty() {
+                    let flow = self
+                        .state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .flow(&instance.flow_instance_id)?;
+                    frozen.vault_uuid = flow
+                        .definition
+                        .secret_bindings
+                        .as_ref()
+                        .map(|b| b.vault_uuid.clone());
+                }
                 event::encode(&frozen)
             }
             Node::Agent(agent) => {
@@ -895,13 +1419,184 @@ impl Engine {
         }
         Ok(())
     }
+    fn known_for_flow(&self, id: &str) -> Result<Vec<String>> {
+        let mut flows = self.state.store.lock().unwrap().descendant_flows(id)?;
+        flows.push(id.to_owned());
+        let known = self.known_secrets.lock().unwrap();
+        Ok(known
+            .iter()
+            .filter(|(node, _)| {
+                node.split_once(':')
+                    .is_some_and(|(flow, _)| flows.iter().any(|id| id == flow))
+            })
+            .flat_map(|(_, values)| values.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect())
+    }
+    #[cfg(target_os = "linux")]
+    fn agent_domain(&self) -> Result<Arc<crate::agent_process::linux_fs::Domain>> {
+        let root = self
+            .agent_cgroup_root
+            .as_deref()
+            .ok_or(crate::code::CodeError::IncompatibleExecutor)?;
+        Ok(Arc::new(
+            crate::agent_process::linux_fs::Domain::open(root)
+                .map_err(|_| crate::code::CodeError::IncompatibleExecutor)?,
+        ))
+    }
+    fn resolve_agent_values(
+        &self,
+        frozen: &crate::definition::FrozenDefinition,
+        agent: &AgentNode,
+        node: &str,
+    ) -> Result<crate::code::CodeResult<BTreeMap<String, String>>> {
+        // Cold failure routing and restoring guards may also reveal values.
+        // They require the same capability as initial dispatch; no unlock path
+        // may bypass containment preflight merely because it will not spawn.
+        #[cfg(target_os = "linux")]
+        let _domain = self.agent_domain()?;
+        #[cfg(target_os = "macos")]
+        {
+            let Some(resolver) = self.vault.clone() else {
+                return Ok(Err(crate::code::CodeError::ProviderMissing));
+            };
+            let configured = self
+                .agent_vm_profiles
+                .as_deref()
+                .ok_or(Error::Configuration)?;
+            let files = crate::agent_process::macos_files::DeploymentFiles::load(configured)?;
+            let restored = match crate::acp::macos_send::RestorePrivacyGuard::load(
+                frozen, agent, resolver, &files,
+            ) {
+                Ok(restored) => restored,
+                Err(Error::Code(error)) => return Ok(Err(error)),
+                Err(error) => return Err(error),
+            };
+            {
+                let mut store = self.state.store.lock().map_err(|_| Error::Storage)?;
+                restored.install(&mut store, node)?;
+            }
+            self.known_secrets
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .insert(node.into(), restored.values().to_vec());
+            // This branch is recovery/redaction only. It cannot provide an
+            // environment map to a new process or produce a send capability.
+            Ok(Ok(BTreeMap::new()))
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (frozen, agent, node);
+            Err(crate::code::CodeError::IncompatibleExecutor.into())
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        crate::vault::bindings::resolve_agent(frozen, agent, self.vault.as_deref(), |value| {
+            remember_secret(&self.known_secrets, node, value)
+        })
+    }
+    fn restore_prior_value_guards(&self, id: &str) -> Result<bool> {
+        // Snapshot metadata under Store; never unlock/decrypt under its mutex.
+        let snapshots = {
+            let store = self.state.store.lock().unwrap();
+            let mut ids = store.descendant_flows(id)?;
+            ids.push(id.into());
+            ids.into_iter()
+                .map(|id| {
+                    Ok((
+                        store.flow(&id)?,
+                        store.nodes(&id)?,
+                        store.events(Some(&id))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        for (flow, nodes, events) in snapshots {
+            for node in &nodes {
+                let result = match flow
+                    .definition
+                    .definition
+                    .nodes
+                    .iter()
+                    .find(|n| n.id() == node.node_id)
+                {
+                    Some(Node::Agent(agent))
+                        if !agent.secrets.is_empty()
+                            && events.iter().any(|event| {
+                                matches!(
+                                    event.kind.as_str(),
+                                    "AgentSecretGuardStarted" | "AgentLaunchAuthorized"
+                                ) && event.node_instance_id.as_deref() == Some(&node.id)
+                            }) =>
+                    {
+                        Some(self.resolve_agent_values(&flow.definition, agent, &node.id)?)
+                    }
+                    Some(Node::Code(code))
+                        if !code.secrets.is_empty()
+                            && events.iter().any(|event| {
+                                event.kind == "CodeInitialized"
+                                    && event.node_instance_id.as_deref() == Some(&node.id)
+                            }) =>
+                    {
+                        let frozen: crate::code::frozen::FrozenInputs =
+                            event::decode(node.input_snapshot.as_deref().ok_or(Error::Corrupt)?)?;
+                        if frozen.preparation_error.is_none() && !frozen.secret_refs.is_empty() {
+                            Some(crate::vault::bindings::resolve_code(
+                                &frozen,
+                                self.code_provider.as_ref(),
+                                self.vault.as_deref(),
+                                |value| remember_secret(&self.known_secrets, &node.id, value),
+                            )?)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(result) = result {
+                    let Ok(mut values) = result else {
+                        return Ok(false);
+                    };
+                    for value in values.values_mut() {
+                        zeroize::Zeroize::zeroize(value);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
     fn advance(
         &self,
         definition: &LoadedDefinition,
         node: &Node,
         instance: &NodeInstance,
     ) -> Result<()> {
-        if let Some(action) = self.state.write(|store| store.advance_loop(instance))? {
+        let known = self.known_for_flow(&instance.flow_instance_id)?;
+        let loop_action = match self.state.write(|store| store.advance_loop(instance)) {
+            Ok(action) => action,
+            Err(Error::MissingOutput) => {
+                self.state.write(|store| {
+                    store.terminate(
+                        &instance.flow_instance_id,
+                        FlowStatus::Failed,
+                        "loop_exit_evaluation",
+                    )
+                })?;
+                return Ok(());
+            }
+            Err(Error::Code(crate::code::CodeError::InputLimit)) => {
+                self.state.write(|store| {
+                    store.terminate(
+                        &instance.flow_instance_id,
+                        FlowStatus::Failed,
+                        "loop_input_limit",
+                    )
+                })?;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(action) = loop_action {
             match action {
                 crate::loop_region::LoopAdvance::Continue => return Ok(()),
                 crate::loop_region::LoopAdvance::Route(id) => {
@@ -912,7 +1607,12 @@ impl Engine {
                         .find(|e| e.id == id && e.from == instance.node_id)
                         .ok_or(Error::Corrupt)?;
                     self.state.write(|store| {
-                        store.advance(&instance.id, &edge.to, json!({"loop_edge":id}))
+                        store.advance_guarded(
+                            &instance.id,
+                            &edge.to,
+                            json!({"loop_edge":id}),
+                            &known,
+                        )
                     })?;
                     return Ok(());
                 }
@@ -925,7 +1625,7 @@ impl Engine {
                     .definition
                     .edges
                     .iter()
-                    .find(|e| e.from == instance.node_id)
+                    .find(|e| e.from == instance.node_id && !definition.definition.failure_edge(e))
                     .ok_or(Error::Corrupt)?,
                 json!({"sequential":true}),
             ),
@@ -962,12 +1662,19 @@ impl Engine {
             }
         };
         self.state
-            .write(|store| store.advance(&instance.id, &edge.to, decision))?;
+            .write(|store| store.advance_guarded(&instance.id, &edge.to, decision, &known))?;
         Ok(())
     }
     fn outcome(&self, id: &str) -> Result<Outcome> {
         let store = self.state.store.lock().unwrap();
         let flow = store.flow(id)?;
+        if flow.definition.engine_semantics.as_deref() == Some(crate::outputs::SEMANTICS) {
+            return Ok(Outcome {
+                id: id.into(),
+                status: flow.status,
+                output: store.flow_output(id)?,
+            });
+        }
         let agents: Vec<_> = flow
             .definition
             .definition
@@ -1011,6 +1718,36 @@ impl Engine {
             status: flow.status,
             output,
         })
+    }
+    /// Parent termination is durable even if its former coordinator died before
+    /// cancelling/reaping children. Re-enter only terminal child drivers, with
+    /// their own locks and normal Code/native/pin closure proofs.
+    async fn close_terminal_descendants(&self, flow_id: &str) -> Result<()> {
+        let descendants = self
+            .state
+            .store
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .descendant_flows(flow_id)?;
+        for child in &descendants {
+            let terminal = self
+                .state
+                .store
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .flow(child)?
+                .status
+                .terminal();
+            if !terminal {
+                self.cancel(child)?;
+            }
+        }
+        for child in &descendants {
+            if !self.drive_child(child).await?.status.terminal() {
+                return Err(Error::Corrupt);
+            }
+        }
+        Ok(())
     }
     async fn close_terminal_code_episodes(
         &self,
@@ -1058,6 +1795,12 @@ impl Engine {
         let frozen: crate::code::frozen::FrozenInputs =
             event::decode(node.input_snapshot.as_deref().ok_or(Error::Corrupt)?)?;
         frozen.validate(code)?;
+        {
+            let store = self.state.store.lock().unwrap();
+            let flow = store.flow(&node.flow_instance_id)?;
+            store.verify_secret_bindings(&flow)?;
+            crate::vault::bindings::validate_code_source(&flow.definition, code, &frozen)?;
+        }
         if let Some(error) = frozen.preparation_error {
             return Err(error.into());
         }
@@ -1077,6 +1820,8 @@ impl Engine {
             let flow_id = node.flow_instance_id.clone();
             let worker = self.code_worker.clone();
             let provider = self.code_provider.clone();
+            let vault = self.vault.clone();
+            let known_secrets = self.known_secrets.clone();
             let source = code.code.clone();
             let schema = definition.schemas.get(&code.id).map(|s| s.snapshot.clone());
             let frozen = frozen.clone();
@@ -1105,8 +1850,15 @@ impl Engine {
                         }
                     }
                     fault_hook("code-before-dispatch", &id);
-                    let secrets =
-                        crate::code::resolve_secrets(&frozen.secret_refs, provider.as_ref())?;
+                    let secrets = match crate::vault::bindings::resolve_code(
+                        &frozen,
+                        provider.as_ref(),
+                        vault.as_deref(),
+                        |value| remember_secret(&known_secrets, &id, value),
+                    )? {
+                        Ok(values) => values,
+                        Err(error) => return Ok(Err(error)),
+                    };
                     let request = crate::code::supervisor::Request {
                         source,
                         input: frozen.input,
@@ -1177,6 +1929,283 @@ impl Engine {
             }
         }
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    async fn cleanup_native_records(&self, flow: &str, keep_cached: bool) -> Result<()> {
+        let database = self.state.store.lock().unwrap().database_path().to_owned();
+        let records = self.state.store.lock().unwrap().agent_launches(flow)?;
+        for record in records {
+            if record.closed {
+                #[cfg(target_os = "linux")]
+                let _ = crate::agent_process::cleanup_closed_record(&record);
+                continue;
+            }
+            if keep_cached && self.pool.has_native(&record.nonce).await {
+                continue;
+            }
+            if let Some(scope) = crate::acp::callback_scope::Scope::registered(&record.nonce)? {
+                scope.seal()?;
+            }
+            #[cfg(target_os = "linux")]
+            self.state
+                .write(|store| store.revoke_agent_launch(flow, &record.nonce))?;
+            #[cfg(target_os = "linux")]
+            let record = self
+                .state
+                .store
+                .lock()
+                .unwrap()
+                .agent_launches(flow)?
+                .into_iter()
+                .find(|current| current.nonce == record.nonce)
+                .ok_or(Error::Corrupt)?;
+            crate::agent_process::revoke_record(&record)?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let current = self
+                    .state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .agent_launches(flow)?
+                    .into_iter()
+                    .find(|current| current.nonce == record.nonce)
+                    .ok_or(Error::Corrupt)?;
+                if current.closed {
+                    break;
+                }
+                let proof = if let Some(scope) =
+                    crate::acp::callback_scope::Scope::registered(&record.nonce)?
+                {
+                    tokio::time::timeout_at(deadline, scope.drain())
+                        .await
+                        .map_err(|_| Error::Busy)?
+                } else {
+                    crate::acp::callback_scope::Drained::parent_exited(&current)
+                };
+                match proof.and_then(|proof| {
+                    crate::agent_process::CleanupReceipt::confirm(&database, &current, proof)
+                }) {
+                    Ok(receipt) => {
+                        self.state
+                            .write(|store| store.close_agent_launch(flow, &receipt))?;
+                        receipt.committed();
+                        if let Some(scope) =
+                            crate::acp::callback_scope::Scope::registered(&record.nonce)?
+                        {
+                            scope.unregister()?;
+                        }
+                        break;
+                    }
+                    Err(Error::Busy) if tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(25)).await
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    async fn cleanup_native_records(&self, flow: &str, keep_cached: bool) -> Result<()> {
+        self.cleanup_mac_native_records(flow, keep_cached, keep_cached)
+            .await
+    }
+    #[cfg(target_os = "macos")]
+    async fn cleanup_mac_native_records(
+        &self,
+        flow: &str,
+        keep_current_pool: bool,
+        keep_registered: bool,
+    ) -> Result<()> {
+        let records = self
+            .state
+            .store
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .agent_launches(flow)?;
+        for record in records {
+            if record.closed {
+                continue;
+            }
+            if (keep_current_pool && self.pool.has_native(&record.nonce).await)
+                || (keep_registered && crate::acp::macos_injected::active(&record.nonce)?)
+            {
+                continue;
+            }
+            if crate::acp::macos_injected::cleanup_registered(&record.nonce).await? {
+                continue;
+            }
+            let journal = Arc::new(NativeJournal {
+                state: self.state.clone(),
+                flow: flow.into(),
+                node: record.birth_node_id.clone(),
+                known: self.known_secrets.clone(),
+            });
+            crate::acp::macos_injected::cleanup_cold(flow, &record.nonce, journal).await?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    async fn cleanup_native_records(&self, flow: &str, keep_cached: bool) -> Result<()> {
+        let _ = keep_cached;
+        if self
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .agent_launches(flow)?
+            .iter()
+            .any(|record| !record.closed)
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    async fn mac_retire_before_business_recovery(
+        &self,
+        id: &str,
+        failed_agent: bool,
+    ) -> Result<()> {
+        let mut flows = self
+            .state
+            .store
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .descendant_flows(id)?;
+        flows.push(id.into());
+        for flow in flows {
+            // A failed Code/gate/approval does not invalidate a successful
+            // Agent role. Only this Engine's healthy root-flow cache may stay;
+            // cold or merely globally registered owners must still retire
+            // before any business guard can resolve a value.
+            let keep_current_pool = !failed_agent && flow == id;
+            if !keep_current_pool {
+                self.pool.close_flow(&flow).await;
+            }
+            self.cleanup_mac_native_records(&flow, keep_current_pool, false)
+                .await?;
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    async fn mac_agent_context(
+        &self,
+        frozen: &crate::definition::FrozenDefinition,
+        agent: &AgentNode,
+        node: &NodeInstance,
+        workspace: &Path,
+        permission: &crate::definition::Permission,
+    ) -> Result<Option<Arc<crate::acp::injected::Context>>> {
+        if agent.secrets.is_empty() {
+            return Ok(None);
+        }
+        use crate::agent_process::{macos_files::DeploymentFiles, macos_model};
+        self.cleanup_native_records(&node.flow_instance_id, true)
+            .await?;
+        let path = self.agent_vm_profiles.clone().ok_or(Error::Configuration)?;
+        let files = tokio::task::spawn_blocking(move || DeploymentFiles::load(&path).map(Arc::new))
+            .await
+            .map_err(|_| Error::Storage)??;
+        let profile = files.profile(&agent.runtime)?;
+        let original = frozen
+            .runtimes
+            .get(&agent.runtime)
+            .ok_or(Error::Corrupt)?
+            .clone();
+        let binding = frozen
+            .agent_vm_profiles
+            .as_ref()
+            .and_then(|m| m.get(&agent.runtime))
+            .ok_or(Error::Corrupt)?;
+        if binding.runtime_sha256 != macos_model::runtime_fingerprint(&agent.runtime, &original)?
+            || binding.profile_sha256 != profile.fingerprint()?
+            || binding.manifest_sha256 != profile.guest.manifest_sha256
+        {
+            return Err(Error::Configuration);
+        }
+        let scope = macos_model::host_scope(frozen, agent, workspace)?;
+        if serde_json::to_value(&scope.permission).map_err(|_| Error::Corrupt)?
+            != serde_json::to_value(permission).map_err(|_| Error::Corrupt)?
+        {
+            return Err(Error::Corrupt);
+        }
+        let nonce =
+            uuid::Uuid::from_bytes(crate::vault::crypto::salt().map_err(|_| Error::Storage)?)
+                .to_string();
+        let request = macos_model::RequestMetadata {
+            executor: macos_model::EXECUTOR.into(),
+            nonce: nonce.clone(),
+            profile_sha256: binding.profile_sha256.clone(),
+            runtime_sha256: binding.runtime_sha256.clone(),
+            host_scope_sha256: scope.fingerprint()?,
+            guest_runtime: profile.guest.runtime(&original)?,
+            guest_workspace: "/workspace".into(),
+            references: scope.references.clone(),
+        };
+        request.matches(&agent.runtime, &original, profile, &scope)?;
+        let deferred = crate::acp::macos_send::DeferredAgentValues::new(
+            frozen,
+            agent,
+            request.clone(),
+            self.vault
+                .clone()
+                .ok_or(crate::code::CodeError::ProviderMissing)?,
+        )?;
+        let database = self
+            .state
+            .store
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .database_path()
+            .to_path_buf();
+        let root = database
+            .parent()
+            .ok_or(Error::Configuration)?
+            .join(".acpflow-agent-vm");
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(Error::Storage),
+            }
+        }
+        let vault_uuid = scope.vault_uuid;
+        let references = scope.references;
+        let mac = crate::acp::macos_injected::Context::new(
+            crate::acp::macos_injected::Config {
+                flow: node.flow_instance_id.clone(),
+                node: node.id.clone(),
+                runtime: agent.runtime.clone(),
+                vault_uuid: vault_uuid.clone(),
+                request,
+                files,
+                root,
+                launcher: self.agent_launcher.clone(),
+                deferred,
+            },
+            Arc::new(NativeJournal {
+                state: self.state.clone(),
+                flow: node.flow_instance_id.clone(),
+                node: node.id.clone(),
+                known: self.known_secrets.clone(),
+            }),
+        )?;
+        Ok(Some(Arc::new(crate::acp::injected::Context {
+            flow_id: node.flow_instance_id.clone(),
+            nonce,
+            scope: mac.scope(),
+            mac: Some(mac),
+            runtime: original,
+            workspace: workspace.into(),
+            deny: agent.workdir_policy.deny.clone(),
+            permission: permission.clone(),
+            vault_uuid,
+            references,
+            values: BTreeMap::new(),
+        })))
+    }
     async fn agent(
         &self,
         definition: &LoadedDefinition,
@@ -1186,6 +2215,21 @@ impl Engine {
         recovering: bool,
         cancel: CancellationToken,
     ) -> Result<Envelope> {
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            all(target_os = "macos", target_arch = "aarch64")
+        )))]
+        if !agent.secrets.is_empty() {
+            // Unsupported hosts fail before unlocking or creating a process.
+            return Err(crate::code::CodeError::IncompatibleExecutor.into());
+        }
+        #[cfg(target_os = "linux")]
+        let cgroup = if agent.secrets.is_empty() {
+            None
+        } else {
+            Some(self.agent_domain()?)
+        };
         let runtime = definition
             .runtimes
             .get(&agent.runtime)
@@ -1196,6 +2240,12 @@ impl Engine {
             .lock()
             .unwrap()
             .flow(&node.flow_instance_id)?;
+        if !agent.secrets.is_empty()
+            && flow.definition.event_privacy.as_deref()
+                != Some(crate::agent_process::privacy::FORMAT)
+        {
+            return Err(crate::code::CodeError::IncompatibleExecutor.into());
+        }
         let policy = flow.definition.execution_policy.clone();
         let transport_permission = match (&agent.permission, &policy) {
             (crate::definition::Permission::AutoApprove, _) => {
@@ -1232,29 +2282,97 @@ impl Engine {
         if grant.reset {
             self.pool.close_key((&agent.runtime, &grant.affinity)).await;
         }
-        let use_resume = recovering || grant.transferred;
+        #[cfg(target_os = "macos")]
+        let context = match self
+            .mac_agent_context(
+                &flow.definition,
+                agent,
+                node,
+                workspace,
+                &transport_permission,
+            )
+            .await
+        {
+            Ok(context) => context,
+            Err(error) => {
+                self.pool.close_key((&agent.runtime, &grant.affinity)).await;
+                self.cleanup_native_records(&node.flow_instance_id, true)
+                    .await?;
+                self.state
+                    .write(|store| store.fail_agent_preparation(&node.id))?;
+                return Err(error);
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let context = if !agent.secrets.is_empty() {
+            self.cleanup_native_records(&node.flow_instance_id, true)
+                .await?;
+            if self.vault.is_some() {
+                // Persist guard responsibility BEFORE a provider may reveal
+                // even the first of several values. A later missing value or
+                // bootstrap failure must not erase that responsibility on cold
+                // recovery merely because native authorization never occurred.
+                self.state
+                    .write(|store| store.start_agent_secret_guard(&node.id))?;
+            }
+            let values = match self.resolve_agent_values(&flow.definition, agent, &node.id)? {
+                Ok(values) => values,
+                Err(error) => {
+                    self.pool.close_key((&agent.runtime, &grant.affinity)).await;
+                    self.cleanup_native_records(&node.flow_instance_id, true)
+                        .await?;
+                    self.state
+                        .write(|store| store.fail_agent_preparation(&node.id))?;
+                    return Err(error.into());
+                }
+            };
+            self.state
+                .store
+                .lock()
+                .unwrap()
+                .install_agent_privacy(&node.id, &values)?;
+            let binding = flow
+                .definition
+                .secret_bindings
+                .as_ref()
+                .ok_or(Error::Corrupt)?;
+            let nonce =
+                uuid::Uuid::from_bytes(crate::vault::crypto::salt().map_err(|_| Error::Storage)?)
+                    .to_string();
+            let scope = crate::acp::callback_scope::Scope::new(nonce.clone())?;
+            Some(Arc::new(crate::acp::injected::Context {
+                flow_id: node.flow_instance_id.clone(),
+                #[cfg(target_os = "linux")]
+                cgroup: cgroup.ok_or(Error::Corrupt)?,
+                nonce,
+                scope,
+                #[cfg(any(windows, target_os = "linux"))]
+                database: self.state.store.lock().unwrap().database_path().to_owned(),
+                #[cfg(any(windows, target_os = "linux"))]
+                launcher: self.agent_launcher.clone(),
+                runtime: runtime.clone(),
+                workspace: workspace.into(),
+                deny: agent.workdir_policy.deny.clone(),
+                permission: transport_permission.clone(),
+                vault_uuid: binding.vault_uuid.clone(),
+                references: binding.nodes.get(&agent.id).ok_or(Error::Corrupt)?.clone(),
+                values,
+                #[cfg(any(windows, target_os = "linux"))]
+                journal: Arc::new(NativeJournal {
+                    state: self.state.clone(),
+                    flow: node.flow_instance_id.clone(),
+                    node: node.id.clone(),
+                }),
+            }))
+        } else {
+            None
+        };
+        let use_resume = !grant.reset && (recovering || grant.transferred);
         let sink = self.sink(node, workspace, &agent.workdir_policy.deny)?;
         sink(
             "usage_update",
             json!({"usage":Usage::default(),"source":"pending_turn"}),
         )?;
-        let state = self.state.clone();
-        let instance = node.id.clone();
-        let flow_id = node.flow_instance_id.clone();
-        let ready: SessionReady = Arc::new(move |id| {
-            state.write(|store| {
-                if store.flow(&flow_id)?.status != FlowStatus::Running {
-                    return Err(Error::AgentCancelled);
-                }
-                let generation = store.latest_sequence()? as u64 + 1;
-                let outcome = store.set_session(&instance, id, generation)?;
-                if store.flow(&flow_id)?.status != FlowStatus::Running {
-                    return Err(Error::AgentCancelled);
-                }
-                Ok(outcome)
-            })?;
-            Ok(())
-        });
         let timeout = humantime::parse_duration(&agent.limits.timeout)
             .map_err(|_| Error::Configuration)?
             .saturating_sub(self.state.store.lock().unwrap().active_elapsed(&node.id)?);
@@ -1264,23 +2382,77 @@ impl Engine {
         let started = tokio::time::Instant::now();
         let operation = async {
             let session = loop {
-                match self
-                    .pool
-                    .get_or_spawn(
-                        (&agent.runtime, &grant.affinity),
-                        runtime,
-                        workspace,
-                        &agent.workdir_policy.deny,
-                        &transport_permission,
-                        sink.clone(),
-                    )
-                    .await
-                {
+                let spawned = if let Some(context) = &context {
+                    self.pool
+                        .get_or_spawn_injected(
+                            (&agent.runtime, &grant.affinity),
+                            context.clone(),
+                            sink.clone(),
+                        )
+                        .await
+                } else {
+                    self.pool
+                        .get_or_spawn(
+                            (&agent.runtime, &grant.affinity),
+                            runtime,
+                            workspace,
+                            &agent.workdir_policy.deny,
+                            &transport_permission,
+                            sink.clone(),
+                        )
+                        .await
+                };
+                match spawned {
                     Ok(session) => break session,
                     Err(Error::Busy) => tokio::time::sleep(Duration::from_millis(50)).await,
                     Err(error) => return Err(error),
                 }
             };
+            let native_nonce = session.native_nonce.clone();
+            let known = if native_nonce.is_some() {
+                self.known_for_flow(&node.flow_instance_id)?
+            } else {
+                vec![]
+            };
+            let state = self.state.clone();
+            let instance = node.id.clone();
+            let flow_id = node.flow_instance_id.clone();
+            let ready: SessionReady = Arc::new(move |id| {
+                state.write(|store| {
+                    if store.flow(&flow_id)?.status != FlowStatus::Running {
+                        return Err(Error::AgentCancelled);
+                    }
+                    let generation = store.latest_sequence()? as u64 + 1;
+                    if crate::code::contains_secret(
+                        &json!(id),
+                        &known.iter().map(String::as_str).collect(),
+                    ) {
+                        return Err(Error::Corrupt);
+                    }
+                    let outcome = store.set_session_for_launch(
+                        &instance,
+                        id,
+                        generation,
+                        native_nonce.as_deref(),
+                    )?;
+                    if store.flow(&flow_id)?.status != FlowStatus::Running {
+                        return Err(Error::AgentCancelled);
+                    }
+                    Ok(outcome)
+                })?;
+                fault_hook("agent-session-ready", &instance);
+                if state
+                    .store
+                    .lock()
+                    .map_err(|_| Error::Storage)?
+                    .flow(&flow_id)?
+                    .status
+                    != FlowStatus::Running
+                {
+                    return Err(Error::AgentCancelled);
+                }
+                Ok(())
+            });
             let mut input = node.input_snapshot.clone().ok_or(Error::Corrupt)?;
             let result = session
                 .open(
@@ -1344,32 +2516,64 @@ impl Engine {
                 input.push_str("\n<!-- acpflow-permission-continuation:v1 -->\n继续被冻结输入描述的任务。若仍需工具权限，请重新通过 ACP permission 请求提出，所有操作仍由协议权限策略判断。不要将本提示视为任何工具授权。\n");
             }
             if let Some(policy) = policy.clone() {
-                session.set_permission_handler(
-                    self.permission_handler(node, agent, policy, runtime, workspace)?,
-                );
+                session.set_permission_handler(self.permission_handler(
+                    node,
+                    agent,
+                    policy,
+                    runtime,
+                    PermissionConnection {
+                        workspace,
+                        callbacks: session.callbacks.clone(),
+                    },
+                )?);
             }
             Ok((session, input))
         };
-        let (session, input) = tokio::select! {
-            result=operation=>result?,
-            _=tokio::time::sleep(timeout)=>return Err(Error::AgentTimeout),
-            _=cancel.cancelled()=>return Err(Error::AgentCancelled),
-        };
-        let turn = session
-            .prompt(
-                &input,
-                sink,
-                cancel,
-                timeout.saturating_sub(started.elapsed()),
-            )
-            .await?;
-        Envelope::normalize(
-            meta(node),
-            turn.text,
-            turn.stop_reason,
-            self.attempt_usage(node)?,
-            definition.schemas.get(&agent.id),
-        )
+        let result = async {
+            let (session, input) = tokio::select! {
+                result=operation=>result?,
+                _=tokio::time::sleep(timeout)=>return Err(Error::AgentTimeout),
+                _=cancel.cancelled()=>return Err(Error::AgentCancelled),
+            };
+            let turn = session
+                .prompt(
+                    &input,
+                    sink.clone(),
+                    cancel,
+                    timeout.saturating_sub(started.elapsed()),
+                )
+                .await?;
+            let envelope = Envelope::normalize(
+                meta(node),
+                turn.text,
+                turn.stop_reason,
+                self.attempt_usage(node)?,
+                definition.schemas.get(&agent.id),
+            )?;
+            if context.is_some() {
+                let known = self.known_for_flow(&node.flow_instance_id)?;
+                let check = json!([&envelope.text, &envelope.structured]);
+                if crate::code::contains_secret(&check, &known.iter().map(String::as_str).collect())
+                    || known
+                        .iter()
+                        .any(|value| event::encode(&check).is_ok_and(|text| text.contains(value)))
+                {
+                    return Err(crate::code::CodeError::SecretOutput.into());
+                }
+            }
+            Ok(envelope)
+        }
+        .await;
+        if context.is_some()
+            && result
+                .as_ref()
+                .is_err_and(|error| !matches!(error, Error::AwaitingHuman))
+        {
+            self.pool.close_key((&agent.runtime, &grant.affinity)).await;
+            self.cleanup_native_records(&node.flow_instance_id, true)
+                .await?;
+        }
+        result
     }
     fn attempt_usage(&self, node: &NodeInstance) -> Result<Usage> {
         let events = self
@@ -1430,7 +2634,7 @@ impl Engine {
         agent: &AgentNode,
         policy: crate::permission::ExecutionPolicy,
         runtime: &crate::definition::Runtime,
-        workspace: &Path,
+        connection: PermissionConnection<'_>,
     ) -> Result<crate::permission::PermissionHandler> {
         use crate::permission::{HostDecision, PermissionAction, PermissionPolicy};
         let effective = match agent.permission {
@@ -1440,8 +2644,23 @@ impl Engine {
         };
         let state = self.state.clone();
         let node = node.clone();
+        let original =
+            event::digest(event::canonical_encode(&(runtime, connection.workspace))?.as_bytes());
+        let frozen = self
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .flow(&node.flow_instance_id)?
+            .definition;
         let runtime_fingerprint =
-            event::digest(event::canonical_encode(&(runtime, workspace))?.as_bytes());
+            crate::agent_process::privacy::bind_fingerprint(&frozen, agent, &original)?;
+        let known = if connection.callbacks.is_some() {
+            self.known_for_flow(&node.flow_instance_id)?
+        } else {
+            vec![]
+        };
+        let callbacks = connection.callbacks;
         let host: Arc<dyn crate::permission::PermissionHost> = self
             .host
             .clone()
@@ -1450,6 +2669,13 @@ impl Engine {
         Ok(Arc::new(move |details| {
             if effective == PermissionPolicy::Auto {
                 return Ok(PermissionAction::Allow);
+            }
+            if crate::code::contains_secret(details, &known.iter().map(String::as_str).collect())
+                || known
+                    .iter()
+                    .any(|value| event::encode(details).is_ok_and(|text| text.contains(value)))
+            {
+                return Err(Error::Corrupt);
             }
             let existing = state.store.lock().unwrap().node_request(&node.id)?;
             if let Some(request) = existing
@@ -1488,7 +2714,9 @@ impl Engine {
                 let state = state.clone();
                 let host = host.clone();
                 let node = node.clone();
+                let host_lease = callbacks.as_ref().map(|scope| scope.enter()).transpose()?;
                 let task = tokio::spawn(async move {
+                    let _host_lease = host_lease;
                     let outcome =
                         tokio::time::timeout(Duration::from_secs(3), host.request(host_request))
                             .await;
@@ -1641,4 +2869,66 @@ pub(crate) fn fault_hook(boundary: &str, node: &str) {
         }
     }
     let _ = (boundary, node);
+}
+
+#[cfg(test)]
+mod root_profile_preparation_tests {
+    use super::*;
+    use crate::agent_process::macos_model::{PROFILE_FORMAT, ProfileSet};
+    fn fixture(secret: bool) -> (tempfile::TempDir, LoadedDefinition, Engine) {
+        let root = tempfile::tempdir().unwrap();
+        let names = if secret { vec!["PUBLIC_KEY"] } else { vec![] };
+        let source = json!({
+            "acpflow_version":"1", "flow":{"id":"profile_preparation","contract_version":"1"},
+            "runtimes":{"r":{"command":"never-executed","secret_env_allowlist":names}},
+            "nodes":[{"id":"a","type":"agent","runtime":"r","secrets":names,
+                "input":{"template":"public"},"output_contract":{"structured":"none"}}],
+            "edges":[{"id":"enter","from":"start","to":"a"},{"id":"leave","from":"a","to":"end"}]
+        });
+        let path = root.path().join("flow.json");
+        std::fs::write(&path, serde_json::to_vec(&source).unwrap()).unwrap();
+        let definition = LoadedDefinition::load(&path).unwrap();
+        let engine = Engine::new(
+            Store::open(&root.path().join("flow.sqlite3")).unwrap(),
+            Arc::new(|_| Ok(())),
+        );
+        (root, definition, engine)
+    }
+    #[tokio::test]
+    async fn root_plain_preparation_never_requires_a_profile_or_calls_loader() {
+        let (_root, definition, engine) = fixture(false);
+        assert!(
+            engine
+                .fresh_profile_snapshot("plain", &definition, |_| {
+                    panic!("no profile loader for a flow without injected Agent values")
+                })
+                .unwrap()
+                .is_none()
+        );
+    }
+    #[tokio::test]
+    async fn root_profile_loader_runs_outside_the_store_mutex() {
+        let (root, definition, mut engine) = fixture(true);
+        engine.agent_vm_profiles = Some(root.path().join("not-opened-by-this-model.json"));
+        let expected = ProfileSet {
+            format: PROFILE_FORMAT.into(),
+            runtimes: BTreeMap::new(),
+        };
+        let result = engine
+            .fresh_profile_snapshot("new-flow", &definition, |path| {
+                assert_eq!(path, engine.agent_vm_profiles.as_deref().unwrap());
+                let _store = engine
+                    .state
+                    .store
+                    .try_lock()
+                    .expect("loader must not hold Store");
+                Ok(expected.clone())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
 }

@@ -1,16 +1,19 @@
 //! Durable session-level ACP workflows, deterministic contracts and audit state.
 pub mod acp;
+pub mod agent_process;
 pub mod approval;
 pub mod code;
 pub mod definition;
 pub mod engine;
 pub mod envelope;
 pub mod event;
+pub mod failure;
 pub mod fan_out;
 pub mod gate;
 pub mod loop_region;
 pub mod metering;
 pub mod outbox;
+pub mod outputs;
 pub mod permission;
 pub mod progress;
 mod projection;
@@ -19,6 +22,7 @@ pub mod schema;
 pub mod state;
 pub mod store;
 pub mod template;
+pub mod vault;
 pub mod workspace;
 
 use thiserror::Error;
@@ -40,6 +44,12 @@ pub enum Error {
     Schema,
     #[error("value does not satisfy input schema")]
     InputSchema,
+    #[error(
+        "secret input requires an interactive terminal and must fit the input limit; input may have been cancelled"
+    )]
+    SecretInput,
+    #[error("secret vault could not be unlocked")]
+    SecretUnlock,
     #[error("protocol workspace request denied")]
     Workspace,
     #[error("configuration file cannot be read")]
@@ -56,6 +66,9 @@ pub enum Error {
     Busy,
     #[error("ACP agent connection failed")]
     Agent,
+    /// Fixed machine classification only; never a guest body or business error.
+    #[error("agent guest control failed: {0:?}")]
+    GuestControl(crate::agent_process::macos_wire::FailureCode),
     #[error("ACP session is unavailable for resume")]
     SessionUnavailable,
     #[error("ACP operation cancelled")]
@@ -76,3 +89,6 @@ impl From<crate::code::CodeError> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod mac_flat_roles_tests;

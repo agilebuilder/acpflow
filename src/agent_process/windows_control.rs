@@ -1,0 +1,505 @@
+//! Private controller endpoint. It authenticates the connected native process,
+//! metadata credential and job before the caller may commit/authorize execution.
+use super::*;
+use std::{
+    fs::File,
+    mem::zeroed,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Storage::FileSystem::*,
+    System::{IO::*, JobObjects::*, Pipes::*, Threading::*},
+};
+
+const IO_TIMEOUT_MS: u32 = 30_000;
+const JOB_QUERY: u32 = 4;
+fn checked(value: i32) -> std::io::Result<()> {
+    if value == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain([0]).collect()
+}
+
+struct Pipe(File);
+impl Pipe {
+    fn operation(
+        &self,
+        buffer: *mut u8,
+        length: u32,
+        write: bool,
+        connect: bool,
+    ) -> std::io::Result<usize> {
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if event.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let mut overlapped: OVERLAPPED = unsafe { zeroed() };
+        overlapped.hEvent = event.as_raw_handle();
+        let ok = unsafe {
+            if connect {
+                ConnectNamedPipe(self.0.as_raw_handle(), &mut overlapped)
+            } else if write {
+                WriteFile(
+                    self.0.as_raw_handle(),
+                    buffer,
+                    length,
+                    ptr::null_mut(),
+                    &mut overlapped,
+                )
+            } else {
+                ReadFile(
+                    self.0.as_raw_handle(),
+                    buffer,
+                    length,
+                    ptr::null_mut(),
+                    &mut overlapped,
+                )
+            }
+        };
+        if ok == 0 {
+            let error = unsafe { GetLastError() };
+            if connect && error == ERROR_PIPE_CONNECTED {
+                return Ok(0);
+            }
+            if error != ERROR_IO_PENDING {
+                return Err(std::io::Error::from_raw_os_error(error as i32));
+            }
+            if unsafe { WaitForSingleObject(event.as_raw_handle(), IO_TIMEOUT_MS) } != WAIT_OBJECT_0
+            {
+                unsafe {
+                    CancelIoEx(self.0.as_raw_handle(), &overlapped);
+                    // The stack OVERLAPPED and its buffer must outlive completion.
+                    let mut cancelled = 0;
+                    GetOverlappedResult(self.0.as_raw_handle(), &overlapped, &mut cancelled, 1);
+                }
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+        }
+        let mut transferred = 0;
+        checked(unsafe {
+            GetOverlappedResult(self.0.as_raw_handle(), &overlapped, &mut transferred, 0)
+        })?;
+        Ok(transferred as usize)
+    }
+}
+impl Read for Pipe {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let size = buffer.len().min(65536) as u32;
+        if size == 0 {
+            return Ok(0);
+        }
+        self.operation(buffer.as_mut_ptr(), size, false, false)
+    }
+}
+impl Write for Pipe {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let size = buffer.len().min(65536) as u32;
+        if size == 0 {
+            return Ok(0);
+        }
+        self.operation(buffer.as_ptr().cast_mut(), size, true, false)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        unsafe {
+            DisconnectNamedPipe(self.0.as_raw_handle());
+        }
+    }
+}
+
+/// Keep this endpoint open for the connection lifetime. Closing/revoking it
+/// instructs the trusted launcher to terminate its entire contained tree.
+pub struct Control {
+    pipe: Pipe,
+    nonce: String,
+    ready: bool,
+    authorized: bool,
+    identity: Option<Ready>,
+}
+impl Control {
+    pub fn new(nonce: &str) -> Result<Self> {
+        if !valid_nonce(nonce) {
+            return Err(Error::Corrupt);
+        }
+        let path = wide(&format!("\\\\.\\pipe\\acpflow-agent-{nonce}"));
+        let file = crate::vault::private_file::with_owner_security(GENERIC_ALL, |security| {
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    path.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    65536,
+                    65536,
+                    0,
+                    security,
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(Error::Storage);
+            }
+            Ok(unsafe { File::from_raw_handle(handle) })
+        })?;
+        Ok(Self {
+            pipe: Pipe(file),
+            nonce: nonce.into(),
+            ready: false,
+            authorized: false,
+            identity: None,
+        })
+    }
+    /// Sample metadata before helper creation. The trusted caller must supply
+    /// the protected, kernel-readonly credential guard (never a business file).
+    pub fn prepare(&self, credential: &File) -> Result<LaunchOrigin> {
+        if self.ready || self.authorized {
+            return Err(Error::Transition);
+        }
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        if unsafe { GetFileInformationByHandle(credential.as_raw_handle(), &mut info) } == 0 {
+            return Err(Error::Storage);
+        }
+        if info.nNumberOfLinks != 1
+            || info.nFileSizeHigh != 0
+            || info.nFileSizeLow != 0
+            || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+                != 0
+        {
+            return Err(Error::Corrupt);
+        }
+        let mut creation: FILETIME = unsafe { zeroed() };
+        let (mut exit, mut kernel, mut user) = (creation, creation, creation);
+        if unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } == 0
+        {
+            return Err(Error::Storage);
+        }
+        Ok(LaunchOrigin(Origin {
+            linux: None,
+            macos: None,
+            nonce: self.nonce.clone(),
+            parent_pid: unsafe { GetCurrentProcessId() },
+            parent_creation: format!(
+                "windows:{}",
+                (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
+            ),
+            credential: Credential::Windows {
+                volume: info.dwVolumeSerialNumber,
+                index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            },
+        }))
+    }
+    pub fn accept_verified(&mut self, expected_pid: u32, credential: &File) -> Result<Accepted> {
+        let ready = self.accept(expected_pid, credential)?;
+        Ok(Accepted {
+            ready,
+            controller_pid: unsafe { GetCurrentProcessId() },
+            controller_creation: process_creation(unsafe { GetCurrentProcess() })?,
+        })
+    }
+    /// Call outside Store locks. A pipe alone cannot authenticate a PID; its
+    /// native birth and membership are independently checked before returning.
+    pub fn accept(&mut self, expected_pid: u32, credential: &File) -> Result<Ready> {
+        if self.ready || self.authorized || expected_pid == 0 {
+            return Err(Error::Transition);
+        }
+        self.pipe
+            .operation(ptr::null_mut(), 0, false, true)
+            .map_err(|_| Error::Storage)?;
+        let mut actual = 0;
+        if unsafe { GetNamedPipeClientProcessId(self.pipe.0.as_raw_handle(), &mut actual) } == 0
+            || actual != expected_pid
+        {
+            return Err(Error::Corrupt);
+        }
+        let ready: Ready = read_frame(&mut self.pipe)?;
+        if ready.protocol != PROTOCOL
+            || ready.nonce != self.nonce
+            || ready.pid != expected_pid
+            || ready.container
+                != (Container::WindowsJob {
+                    name: format!("Global\\acpflow-agent-{}", self.nonce),
+                })
+        {
+            return Err(Error::Corrupt);
+        }
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        if unsafe { GetFileInformationByHandle(credential.as_raw_handle(), &mut info) } == 0 {
+            return Err(Error::Storage);
+        }
+        if ready.credential
+            != (Credential::Windows {
+                volume: info.dwVolumeSerialNumber,
+                index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            })
+        {
+            return Err(Error::Corrupt);
+        }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, expected_pid) };
+        if process.is_null() {
+            return Err(Error::Storage);
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        let mut creation: FILETIME = unsafe { zeroed() };
+        let (mut exit, mut kernel, mut user) = (creation, creation, creation);
+        if unsafe {
+            GetProcessTimes(
+                process.as_raw_handle(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } == 0
+        {
+            return Err(Error::Storage);
+        }
+        let birth = format!(
+            "windows:{}",
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
+        );
+        if ready.creation != birth {
+            return Err(Error::Corrupt);
+        }
+        let job = open_job(&ready)?.ok_or(Error::Corrupt)?;
+        let mut member = 0;
+        if unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut member) } == 0
+            || member == 0
+        {
+            return Err(Error::Corrupt);
+        }
+        self.ready = true;
+        self.identity = Some(ready.clone());
+        Ok(ready)
+    }
+    /// Engine path: consumes a fresh, committed Store capability. Values are
+    /// intentionally absent from its binding hash; refs/runtime/workspace match.
+    pub fn authorize_committed(
+        &mut self,
+        permit: LaunchPermit,
+        payload: &Authorization,
+    ) -> Result<()> {
+        permit.validate_payload(payload)?;
+        if self.identity.as_ref() != Some(permit.ready()) {
+            return Err(Error::Conflict);
+        }
+        self.authorize(payload)
+    }
+    /// The caller MUST commit the verified identity/authorization before this
+    /// call. This transport primitive does not itself perform a SQLite commit.
+    pub fn authorize(&mut self, payload: &Authorization) -> Result<()> {
+        if !self.ready || self.authorized {
+            return Err(Error::Transition);
+        }
+        payload.validate(&self.nonce)?;
+        write_frame(&mut self.pipe, payload)?;
+        self.authorized = true;
+        Ok(())
+    }
+    pub fn revoke(&self) -> Result<()> {
+        let result = unsafe { DisconnectNamedPipe(self.pipe.0.as_raw_handle()) };
+        if result != 0 || unsafe { GetLastError() } == ERROR_PIPE_NOT_CONNECTED {
+            Ok(())
+        } else {
+            Err(Error::Storage)
+        }
+    }
+}
+fn open_job(ready: &Ready) -> Result<Option<OwnedHandle>> {
+    let birth = ready.creation.strip_prefix("windows:");
+    let valid_birth = birth.is_some_and(|text| {
+        text.parse::<u64>()
+            .is_ok_and(|value| value > 0 && value.to_string() == text)
+    });
+    if !valid_nonce(&ready.nonce)
+        || ready.protocol != PROTOCOL
+        || ready.pid == 0
+        || !valid_birth
+        || !matches!(ready.credential, Credential::Windows { .. })
+    {
+        return Err(Error::Corrupt);
+    }
+    let expected = format!("Global\\acpflow-agent-{}", ready.nonce);
+    if ready.container
+        != (Container::WindowsJob {
+            name: expected.clone(),
+        })
+    {
+        return Err(Error::Corrupt);
+    }
+    named_job(&ready.nonce)
+}
+fn named_job(nonce: &str) -> Result<Option<OwnedHandle>> {
+    if !valid_nonce(nonce) {
+        return Err(Error::Corrupt);
+    }
+    let name = wide(&format!("Global\\acpflow-agent-{nonce}"));
+    let handle = unsafe { OpenJobObjectW(JOB_QUERY, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return if unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
+            Ok(None)
+        } else {
+            Err(Error::Storage)
+        };
+    }
+    Ok(Some(unsafe { OwnedHandle::from_raw_handle(handle) }))
+}
+/// Read-only confirmation. Never terminate a job reopened by name: if it is an
+/// unknown replacement, killing it could affect unrelated processes.
+pub fn confirm_exit(ready: &Ready) -> Result<bool> {
+    let Some(job) = open_job(ready)? else {
+        return Ok(true);
+    };
+    job_empty(&job)
+}
+fn job_empty(job: &OwnedHandle) -> Result<bool> {
+    let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+    if unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+            std::mem::size_of_val(&info) as u32,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(Error::Storage);
+    }
+    Ok(info.ActiveProcesses == 0)
+}
+
+fn process_creation(process: HANDLE) -> Result<String> {
+    let mut creation: FILETIME = unsafe { zeroed() };
+    let (mut exit, mut kernel, mut user) = (creation, creation, creation);
+    if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return Err(Error::Storage);
+    }
+    Ok(format!(
+        "windows:{}",
+        (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime)
+    ))
+}
+pub(super) fn credential_identity(file: &File) -> Result<Credential> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(Error::Storage);
+    }
+    if info.nNumberOfLinks != 1
+        || info.nFileSizeHigh != 0
+        || info.nFileSizeLow != 0
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(Credential::Windows {
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+pub(super) fn parent_exited(origin: &Origin) -> Result<bool> {
+    origin.validate()?;
+    // SYNCHRONIZE is query/wait only, never permission to terminate a reused PID.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | 0x0010_0000,
+            0,
+            origin.parent_pid,
+        )
+    };
+    if handle.is_null() {
+        return if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+            Ok(true)
+        } else {
+            Err(Error::Storage)
+        };
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if process_creation(process.as_raw_handle())? != origin.parent_creation {
+        return Ok(true);
+    }
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(Error::Storage),
+    }
+}
+pub(super) fn confirm_origin_exit(origin: &Origin, ready: Option<&Ready>) -> Result<bool> {
+    origin.validate()?;
+    if let Some(ready) = ready {
+        if ready.nonce != origin.nonce || ready.credential != origin.credential {
+            return Err(Error::Corrupt);
+        }
+        return confirm_exit(ready);
+    }
+    // Unowned bootstrap: the caller also holds exclusive proof that every
+    // inherited credential is gone and that its creator/callback scope is done.
+    match named_job(&origin.nonce)? {
+        Some(job) => job_empty(&job),
+        None => Ok(true),
+    }
+}
+pub(super) fn revoke_verified(ready: Option<&Ready>) -> Result<()> {
+    let Some(ready) = ready else {
+        return Ok(());
+    };
+    // First validate all persisted fields; a name alone is never kill authority.
+    drop(open_job(ready)?);
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | 0x0010_0000,
+            0,
+            ready.pid,
+        )
+    };
+    if handle.is_null() {
+        return if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+            Ok(())
+        } else {
+            Err(Error::Storage)
+        };
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if process_creation(process.as_raw_handle())? != ready.creation {
+        return Ok(());
+    }
+    let name = wide(&format!("Global\\acpflow-agent-{}", ready.nonce));
+    // JOB_OBJECT_TERMINATE (0x8), only after exact birth and on this opened object.
+    let handle = unsafe { OpenJobObjectW(JOB_QUERY | 0x8, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return if unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(Error::Storage)
+        };
+    }
+    let job = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut member = 0;
+    if unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut member) } == 0 {
+        return Err(Error::Storage);
+    }
+    if member == 0 {
+        return Err(Error::Corrupt);
+    }
+    if unsafe { TerminateJobObject(job.as_raw_handle(), 73) } == 0 {
+        return Err(Error::Storage);
+    }
+    Ok(())
+}
