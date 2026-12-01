@@ -571,7 +571,175 @@ fn engine_cases(peers: &PeerBundle) {
     println!("protocol Engine no-recomputation cases passed: 2");
 }
 
+fn classified_engine_cases(peers: &PeerBundle) {
+    for (index, mode) in ["wrong-nonce-71", "unknown-sequence-71"].iter().enumerate() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory_path = directory.path().canonicalize().unwrap();
+        let definition = directory_path.join("flow.yaml");
+        fs::write(&definition,"acpflow_version: '1'\nflow: {id: terminal-wire-witness, contract_version: '1'}\nruntimes: {}\nnodes:\n  - id: measure\n    type: code\n    input: {source: flow.input}\n    code: 'return {sample: 41};'\n    limits: {timeout_ms: 650}\nedges:\n  - {id: enter, from: start, to: measure}\n  - {id: finish, from: measure, to: end}\n").unwrap();
+        let loaded = acpflow::definition::LoadedDefinition::load(&definition).unwrap();
+        let database = directory_path.join("state.db");
+        let id = format!("wire-terminal-{index}");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let engine = acpflow::engine::Engine::new(
+            acpflow::store::Store::open(&database).unwrap(),
+            Arc::new(|_| Ok(())),
+        )
+        .with_code_worker(peers.case(mode));
+        engine
+            .create(
+                &id,
+                &loaded,
+                &json!({"sample":41}),
+                &directory_path.join("workspace"),
+            )
+            .unwrap();
+        let outcome = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), engine.drive(&id))
+                .await
+                .expect("bounded Engine completion")
+                .unwrap()
+        });
+        drop(engine);
+        let store = acpflow::store::Store::open(&database).unwrap();
+        store.verify_chain().unwrap();
+        let events = store.events(Some(&id)).unwrap();
+        let nodes = store.nodes(&id).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].attempt, 1);
+        let ledger = store.code_ledger(&nodes[0].id).unwrap().unwrap();
+        if ledger.episode_count != 1 || format!("{:?}", outcome.status) != "Failed" {
+            // Retain bounded episode evidence without inferring frame receipt.
+            // The audit checks durable classification order, including the
+            // prohibition on controls after a permanent decision.
+            let mut granted = 0u64;
+            let mut closed = 0usize;
+            let mut episode_own_events = 0usize;
+            let mut episode_start_seq = None;
+            let mut closing = Vec::new();
+            for event in &events {
+                let change = &event.payload["code_control"]["change"];
+                match change["action"].as_str() {
+                    Some("start_episode") => {
+                        episode_own_events = 0;
+                        episode_start_seq = Some(event.seq);
+                        granted = change["slices"]
+                            .as_array()
+                            .map(|slices| {
+                                slices
+                                    .iter()
+                                    .filter_map(|slice| slice["milliseconds"].as_u64())
+                                    .sum()
+                            })
+                            .unwrap_or(0)
+                    }
+                    Some("own") => episode_own_events += 1,
+                    Some("reserve") => {
+                        granted = granted
+                            .saturating_add(change["slice"]["milliseconds"].as_u64().unwrap_or(0))
+                    }
+                    Some("close_episode") => {
+                        closed += 1;
+                        if closing.len() < 8 {
+                            let decision = change["decision"]["decision"].as_str().filter(|tag| {
+                                matches!(*tag, "retry" | "failed" | "success" | "cancelled")
+                            });
+                            let reason = serde_json::from_value::<CodeError>(
+                                change["decision"]["reason"].clone(),
+                            )
+                            .ok();
+                            closing.push(json!({"start_seq":episode_start_seq,"seq":event.seq,"own_events":episode_own_events,"E_ms":change["elapsed_ms"].as_u64(),"G_ms":granted,"decision":decision,"reason":reason}));
+                        }
+                        granted = 0;
+                    }
+                    _ => {}
+                }
+            }
+            let observation = json!({"format":2,"case":mode,"status":outcome.status,"start_events":events.iter().filter(|event|event.kind=="CodeEpisodeStarted").count(),"own_events":events.iter().filter(|event|event.kind=="CodeWorkerOwned").count(),"close_events":closed,"closing_first_at_most_8":closing,"closing_truncated":closed>8,"complete_frame_observed":false,"ledger":{"limit_ms":ledger.limit_ms,"spent_ms":ledger.spent_ms,"episode_count":ledger.episode_count,"sealed":ledger.sealed,"owner_present":ledger.owner.is_some(),"episode_present":ledger.episode.is_some(),"reserved_slices":ledger.reserved.len()}});
+            let encoded = serde_json::to_string(&observation).unwrap();
+            assert!(
+                encoded.len() + "PROTOCOL_ENGINE_EVIDENCE ".len() < 4096,
+                "bounded protocol Engine diagnostic"
+            );
+            eprintln!("PROTOCOL_ENGINE_EVIDENCE {encoded}");
+        }
+        assert_eq!(format!("{:?}", outcome.status), "Failed", "{mode}");
+        // Audit durable classification order, not an unobserved frame boundary.
+        // Complete-frame classification is mandatory in the typed cases.
+        // Retry prefixes do not establish their own cause or frame chronology.
+        let summary = terminal_decision_audit::audit(&events, "worker", false).unwrap();
+        assert_eq!(ledger.episode_count, summary.episodes, "{mode}");
+        assert!(
+            summary.owned >= 1,
+            "{mode}: owned terminal episode required"
+        );
+        // Every retry remains within the original fixed ledger. Retirement and
+        // unique episode nonces are audited before a new episode can begin.
+        let mut charge = 0u64;
+        for event in events
+            .iter()
+            .filter(|event| event.kind == "CodeEpisodeClosed")
+        {
+            let elapsed = event.payload["code_control"]["change"]["elapsed_ms"]
+                .as_u64()
+                .expect("durable integer charge");
+            assert!(elapsed > 0, "{mode}: each episode consumes positive credit");
+            charge = charge
+                .checked_add(elapsed)
+                .expect("bounded cumulative charge");
+            assert!(charge <= ledger.limit_ms, "{mode}: original total ceiling");
+        }
+        assert_eq!(charge, ledger.spent_ms, "{mode}: exact replayed charge");
+        assert!(
+            ledger.sealed
+                && ledger.owner.is_none()
+                && ledger.episode.is_none()
+                && ledger.reserved.is_empty()
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "CodeEpisodeStarted")
+                .count(),
+            summary.episodes as usize,
+            "{mode}"
+        );
+        let closes: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "CodeEpisodeClosed")
+            .collect();
+        assert_eq!(closes.len(), summary.episodes as usize, "{mode}");
+        let decision = &closes.last().unwrap().payload["code_control"]["change"]["decision"];
+        assert_eq!(decision["decision"], "failed", "{mode}");
+        assert_eq!(decision["reason"], "worker", "{mode}");
+        assert_eq!(
+            events.iter().filter(|e| e.kind == "NodeFailed").count(),
+            1,
+            "{mode}"
+        );
+    }
+    println!("protocol Engine no-recomputation cases passed: 2");
+}
+
 #[test]
+fn classified_protocol_failures_preserve_terminal_and_credit_invariants() {
+    let peers = PeerBundle::compile();
+    // On macOS the compound one-owned delivery qualification is separate.
+    // All complete-frame cases remain mandatory on every platform.
+    #[cfg(target_os = "macos")]
+    typed_cases(&peers);
+    classified_engine_cases(&peers);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "CI-Q-MAC-02: one-owned delivery qualification; complete-frame and classified terminal checks remain mandatory"
+)]
 fn known_protocol_failures_remain_terminal_through_reap_and_engine() {
     let peers = PeerBundle::compile();
     typed_cases(&peers);

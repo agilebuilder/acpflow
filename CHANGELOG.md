@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Separate CI-Q-MAC-02 one-owned protocol delivery qualification from mandatory
+  complete-frame classification and Engine permanent-decision/credit checks.
+  Preserve the original strict body and red, limits and production behavior.
+
 - CI-Q-WIN-04/05: explicitly isolate two Windows sustained-Grant success
   qualifications (native Ready positive and 900KB payload streaming). Their
   original bodies, assertions and limits remain unchanged; both passed locally

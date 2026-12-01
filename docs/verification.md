@@ -283,3 +283,18 @@ Windows discovery gains two ignored qualifications, not two passes. Other
 platforms still execute these positives. Native lease expiry, parent EOF,
 malformed/order/nonce/commit controls, fixed resource ceilings, exact accounting,
 cancellation, secret custody and observed retirement remain mandatory.
+
+
+CI-Q-MAC-02 retains the original compound protocol one-owned delivery test as an
+explicit macOS qualification ignore. Ownership precedes Ready/Begin/Commit and
+does not establish complete malformed-frame receipt. The original red remains
+unexplained; this is not a production fix or proof of an environmental cause.
+The mandatory replacement scope executes the original25 typed protocol cases,
+including complete-frame controls, on macOS and the classified Engine cases
+on every platform. It forbids
+recomputation after a permanent decision, checks distinct closed episode nonces,
+empty owners/reservations, positive per-episode charges, exact cumulative credit
+and the unchanged total limit. Original typed cases remain mandatory on other
+platforms through their original compound test. The strict body/assertions are
+retained unchanged; ignored qualification is not passed. A Retry prefix alone is
+not proof of its source or frame chronology.

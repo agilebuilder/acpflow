@@ -149,6 +149,20 @@ Ignored qualifications are not passes. See the verification guide for scope.
 
 As observed on 2026-11-23, historical [44418535570](https://github.com/agilebuilder/acpflow/actions/runs/44418535570) succeeded on `2c55396`, but latest observed [45076319759](https://github.com/agilebuilder/acpflow/actions/runs/45076319759) failed its Windows AF test step. These old-revision job/step observations are not current-revision raw test counts or a diagnosed cause. Release qualification remains open. The original eight Windows timing qualifications and separate T-14 remain declared limitations; ignored tests do not count as passes. Local acceptance scopes/source associations are in the verification guide.
 
+**CI-Q-MAC-02:** retains the original compound protocol one-owned delivery test as an
+explicit macOS qualification ignore. Ownership precedes Ready/Begin/Commit and
+does not establish complete malformed-frame receipt. The original red remains
+unexplained; this is not a production fix or proof of an environmental cause.
+The mandatory replacement scope executes the original25 typed protocol cases,
+including complete-frame controls, on macOS and the classified Engine cases
+on every platform. It forbids
+recomputation after a permanent decision, checks distinct closed episode nonces,
+empty owners/reservations, positive per-episode charges, exact cumulative credit
+and the unchanged total limit. Original typed cases remain mandatory on other
+platforms through their original compound test. The strict body/assertions are
+retained unchanged; ignored qualification is not passed. A Retry prefix alone is
+not proof of its source or frame chronology.
+
 ## Language and releases
 
 English is the primary public documentation and contribution language. Chinese is a companion entry; Unicode fixtures and user data remain multilingual. Do not translate frozen history, protocol keys or behavioral prompts as documentation-only edits.

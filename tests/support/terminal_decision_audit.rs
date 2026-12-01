@@ -271,3 +271,154 @@ mod independent_terminal_controls {
         }
     }
 }
+
+#[cfg(test)]
+mod independent_classified_scope_dec02 {
+    use super::records;
+    use serde_json::{Value, json};
+
+    type Item = (&'static str, Option<&'static str>, Value);
+
+    fn event(kind: &'static str, nonce: u8, node: &'static str) -> Item {
+        let nonce = format!("{nonce:032x}");
+        let change = match kind {
+            "CodeEpisodeStarted" => json!({"nonce":nonce}),
+            "CodeWorkerOwned" => json!({"identity":{"nonce":nonce}}),
+            "CodeEpisodeClosed" => json!({"nonce":nonce,"decision":{"decision":"retry"}}),
+            _ => json!({}),
+        };
+        (kind, Some(node), json!({"code_control":{"change":change}}))
+    }
+
+    fn sample() -> Vec<Item> {
+        let mut result = vec![
+            event("CodeEpisodeStarted", 3, "subject"),
+            event("CodeWorkerOwned", 3, "subject"),
+            event("CodeEpisodeClosed", 3, "subject"),
+            event("CodeEpisodeStarted", 4, "subject"),
+            event("CodeWorkerOwned", 4, "subject"),
+            event("CodeEpisodeClosed", 4, "subject"),
+        ];
+        result[5].2["code_control"]["change"]["decision"] =
+            json!({"decision":"failed","reason":"worker"});
+        result.push(("NodeFailed", Some("subject"), json!({"reason":"worker"})));
+        result
+    }
+
+    fn accepted(trace: &[Item]) -> bool {
+        records(
+            trace
+                .iter()
+                .map(|(kind, node, payload)| (*kind, *node, payload)),
+            "worker",
+            false,
+        )
+        .is_ok()
+    }
+
+    #[test]
+    fn classified_prefix_can_own_but_is_not_a_frame_receipt() {
+        let trace = sample();
+        let summary = records(
+            trace
+                .iter()
+                .map(|(kind, node, payload)| (*kind, *node, payload)),
+            "worker",
+            false,
+        )
+        .unwrap();
+        assert_eq!((summary.episodes, summary.owned), (2, 2));
+        assert!(
+            records(
+                trace
+                    .iter()
+                    .map(|(kind, node, payload)| (*kind, *node, payload)),
+                "worker",
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn classified_permanent_decision_forbids_every_new_control_before_node_failure() {
+        // Insert directly after durable permanent closure, not merely after NodeFailed.
+        for kind in [
+            "CodeEpisodeStarted",
+            "CodeWorkerOwned",
+            "CodeEpisodeClosed",
+            "CodeSliceReserved",
+            "CodeSliceSettled",
+            "CodeEpisodeRecovered",
+            "NodeStart",
+            "Start",
+            "RetryScheduled",
+            "NodeComplete",
+            "NodeCancelled",
+        ] {
+            let mut trace = sample();
+            trace.insert(6, event(kind, 5, "subject"));
+            assert!(!accepted(&trace), "post-permanent control accepted: {kind}");
+        }
+    }
+
+    #[test]
+    fn classified_prefix_cannot_reuse_nonce_or_transfer_to_another_node() {
+        let mut reused = sample();
+        for (position, item) in reused.iter_mut().enumerate().skip(3).take(3) {
+            let kind = item.0;
+            let replacement = event(kind, 3, "subject");
+            if position == 5 {
+                item.2["code_control"]["change"]["nonce"] =
+                    replacement.2["code_control"]["change"]["nonce"].clone();
+            } else {
+                *item = replacement;
+            }
+        }
+        assert!(!accepted(&reused));
+        for position in 0..7 {
+            for node in [None, Some("different-subject")] {
+                let mut trace = sample();
+                trace[position].1 = node;
+                assert!(!accepted(&trace), "foreign lineage accepted at {position}");
+            }
+        }
+    }
+
+    #[test]
+    fn classified_prefix_cannot_hide_a_known_permanent_reason_in_retry() {
+        for reason in [
+            Value::Null,
+            json!("worker"),
+            json!("js_error"),
+            json!("schema"),
+        ] {
+            let mut trace = sample();
+            trace[2].2["code_control"]["change"]["decision"]["reason"] = reason;
+            assert!(!accepted(&trace));
+        }
+        let mut missing_failure = sample();
+        missing_failure.pop();
+        assert!(!accepted(&missing_failure));
+        let mut wrong_failure = sample();
+        wrong_failure[6].2["reason"] = json!("js_error");
+        assert!(!accepted(&wrong_failure));
+    }
+
+    #[test]
+    fn classified_prefix_cannot_overlap_or_omit_ownership_at_terminal() {
+        let mut overlap = sample();
+        overlap.remove(2);
+        assert!(!accepted(&overlap));
+        let mut missing_terminal_owner = sample();
+        missing_terminal_owner.remove(4);
+        assert!(!accepted(&missing_terminal_owner));
+        let mut duplicated_owner = sample();
+        duplicated_owner.insert(5, event("CodeWorkerOwned", 4, "subject"));
+        assert!(!accepted(&duplicated_owner));
+        let mut wrong_close = sample();
+        wrong_close[5].2["code_control"]["change"]["nonce"] =
+            json!("00000000000000000000000000000009");
+        assert!(!accepted(&wrong_close));
+    }
+}
