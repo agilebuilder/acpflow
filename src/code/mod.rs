@@ -263,7 +263,7 @@ fn encoded_json(value: &impl Serialize, cap: usize, error: CodeError) -> CodeRes
     Ok(output.bytes)
 }
 
-fn contains_secret(value: &Value, secrets: &BTreeSet<&str>) -> bool {
+pub(crate) fn contains_secret(value: &Value, secrets: &BTreeSet<&str>) -> bool {
     match value {
         Value::String(v) => secrets.iter().any(|s| v.contains(s)),
         Value::Array(v) => v.iter().any(|v| contains_secret(v, secrets)),

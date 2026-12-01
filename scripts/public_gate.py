@@ -37,18 +37,36 @@ def check():
     exemptions = {(x["path"], x["rule"], x["line_sha256"]) for x in policy.get("synthetic_exemptions", [])}
     # Public history is part of the boundary: deleting a secret in a later commit is insufficient.
     commits = command("git", "rev-list", "--all").decode().splitlines()
+    # These already-published imports predate the inventory file. Pin the
+    # complete tree as well as the commit; all other history scans still apply.
+    legacy_inventory_trees = {
+        "91ff16db4ae6664cef497169ccfae26984394c12": "c4eefc320b5bf99f0139489e141e078f0afb965d",
+        "a70593464ad7b15ed32d94b61b5aabea61c88c4f": "ddce11b934a024878d3b74569e3c36092b95f76a",
+        "1b3a4edd76b7b568ce404c8adab7ffcceb6cf438": "7de0674d78333a76e7f7fa19d896eb992201b62e",
+    }
     seen = set()
     for commit in commits:
-        message = command("git", "show", "-s", "--format=%B", commit).decode()
+        message = command("git", "show", "-s", "--format=%an%n%ae%n%cn%n%ce%n%B", commit).decode()
         for label, rule in rules.items():
             if rule.search(message):
                 errors.append({"commit": commit, "rule": label})
         tree = command("git", "ls-tree", "-rz", commit).decode().split("\0")
+        history_files = set()
+        history_policy = None
         for entry in tree:
             if not entry:
                 continue
             info, name = entry.split("\t", 1)
             mode, kind, blob = info.split()
+            history_files.add(name)
+            for label, rule in rules.items():
+                if rule.search(name):
+                    errors.append({"commit": commit, "path": name, "rule": label})
+            if name == "scripts/public-files.json" and kind == "blob":
+                try:
+                    history_policy = json.loads(command("git", "cat-file", "blob", blob))
+                except (ValueError, UnicodeDecodeError):
+                    errors.append({"commit": commit, "invalid_history_inventory": True})
             if mode not in ("100644", "100755") or name.startswith(private_prefixes):
                 errors.append({"commit": commit, "invalid_history_path": name})
             if blob in seen or kind != "blob":
@@ -60,6 +78,13 @@ def check():
                     key = (name, label, hashlib.sha256(line.encode()).hexdigest())
                     if rule.search(line) and key not in exemptions:
                         errors.append({"commit": commit, "path": name, "rule": label})
+        if not isinstance(history_policy, dict) or not isinstance(history_policy.get("files"), list):
+            actual_tree = command("git", "rev-parse", commit + "^{tree}").decode().strip()
+            if history_policy is not None or legacy_inventory_trees.get(commit) != actual_tree:
+                errors.append({"commit": commit, "missing_history_inventory": True})
+        elif history_files != set(history_policy["files"]):
+            errors.append({"commit": commit, "history_inventory_missing": sorted(set(history_policy["files"])-history_files),
+                           "history_inventory_extra": sorted(history_files-set(history_policy["files"]))})
     manifest = []
     for name in files:
         path = root / name

@@ -62,6 +62,10 @@ pub(crate) struct Capture {
 }
 
 pub struct Session {
+    pub(crate) callbacks: Option<Arc<super::callback_scope::Scope>>,
+    pub(crate) native_nonce: Option<String>,
+    #[cfg(target_os = "macos")]
+    pub(crate) privacy: Option<Arc<super::macos_send::PrivacyGuard>>,
     #[cfg(feature = "test-hooks")]
     pub(crate) suspend_completed_response: AtomicBool,
     // 0: usable, 1: suspended-idle, 2: atomically claimed by cache eviction.
@@ -122,6 +126,15 @@ impl Session {
         sink: EventSink,
         ready: SessionReady,
     ) -> Result<String> {
+        let _foreground = self
+            .callbacks
+            .as_ref()
+            .map(|scope| scope.enter())
+            .transpose()?;
+        let sink = self
+            .callbacks
+            .as_ref()
+            .map_or_else(|| sink.clone(), |scope| scope.sink(sink.clone()));
         self.wake()?;
         let _slot = tokio::time::timeout(Duration::from_secs(30), self.slots.acquire())
             .await
@@ -228,6 +241,15 @@ impl Session {
         cancel: CancellationToken,
         timeout: Duration,
     ) -> Result<Turn> {
+        let _foreground = self
+            .callbacks
+            .as_ref()
+            .map(|scope| scope.enter())
+            .transpose()?;
+        let sink = self
+            .callbacks
+            .as_ref()
+            .map_or_else(|| sink.clone(), |scope| scope.sink(sink.clone()));
         self.wake()?;
         let deadline = tokio::time::Instant::now() + timeout;
         let slot = tokio::select! {

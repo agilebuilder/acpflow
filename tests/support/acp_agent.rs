@@ -49,6 +49,18 @@ async fn main() -> Result<(), Error> {
             cx.spawn(async move {
             let cx=work_cx;
             let input=r.prompt.iter().filter_map(|c|match c{ContentBlock::Text(t)=>Some(t.text.as_str()),_=>None}).collect::<String>();
+            if input=="TEST_ENV_PROBE" || input=="TEST_ENV_STREAM" {
+                let value=std::env::var("ACPFLOW_FIXTURE_TOKEN").unwrap_or_default();
+                if input=="TEST_ENV_STREAM" {
+                    for character in value.chars() {
+                        cx.send_notification(SessionNotification::new(r.session_id.clone(),SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(character.to_string()))))))?;
+                    }
+                } else {
+                    let ok=value=="public-native-context-value";
+                    cx.send_notification(SessionNotification::new(r.session_id.clone(),SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(format!("env_ok={ok}")))))))?;
+                }
+                return responder.respond(PromptResponse::new(StopReason::EndTurn).usage(Usage::new(8,2,3)));
+            }
             if input.contains("TEST_PERMISSION") {
                 let path=std::env::current_dir().map_err(|_|Error::internal_error())?.join(if input.contains("TEST_PERMISSION_ESCAPE"){ "../outside.txt" }else{"approved.txt"});
                 let tool:ToolCallUpdate=serde_json::from_value(serde_json::json!({"toolCallId":format!("call-{}-{:?}",std::process::id(),std::time::SystemTime::now()),"kind":"edit","title":"edit test file","locations":[{"path":path}],"rawInput":{"path":path,"content":"approved content"}})).map_err(|_|Error::internal_error())?;

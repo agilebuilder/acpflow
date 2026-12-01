@@ -2,7 +2,7 @@
 name = "acpflow"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "Apache-2.0"
 description = "Deterministic workflows for session-level ACP agents"
 default-run = "acpflow"
@@ -16,6 +16,7 @@ include = [
     "/src/**/*.rs", "/tests/**/*.rs",
     "/tests/support/verify_m2_fan_out_peer.py",
     "/tests/support/verify_m2_loop_region_peer.py",
+    "/tests/support/fixtures/*.json", "/tests/support/fixtures/README.md",
     "/examples/acp_probe.rs", "/examples/scenario-a/flow.yaml",
     "/examples/scenario-a/runtimes.yaml", "/examples/scenario-a/input.json",
     "/examples/scenario-a/input-ready.json", "/examples/scenario-a/input-reject.json",
@@ -31,10 +32,12 @@ include = [
     "/scripts/diagnostics.py", "/scripts/test_diagnostics.py",
     "/scripts/test_probe_trace_independent.py",
     "/migrations/001_initial.sql", "/migrations/002_progress.sql", "/migrations/003_m2_core.sql", "/migrations/004_code.sql",
-    "/migrations/005_code_episodes.sql", "/migrations/006_fan_out.sql", "/migrations/007_loop_region.sql",
-    "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE",
+    "/migrations/005_code_episodes.sql", "/migrations/006_fan_out.sql", "/migrations/007_loop_region.sql", "/migrations/008_failure_outputs_vault.sql", "/migrations/009_failure_facts_session_history.sql",
+    "/Cargo.toml", "/Cargo.lock", "/README.md", "/README.zh-CN.md", "/LICENSE",
     "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md",
     "/docs/verification.md",
+    "/docs/secrets.md",
+    "/docs/metering.md",
     "/docs/m2-1.1.md",
     "/docs/m2-1.2.md",
     "/docs/m2-1.3.md",
@@ -47,12 +50,16 @@ serde_yaml = "0.9"
 thiserror = "2"
 regex = "1"
 jsonschema = { version = "0.61", default-features = false }
-url = "2"
+url = "2.5.9"
 sha2 = "0.10"
+argon2 = { version = "=0.5.3", default-features = false, features = ["zeroize"] }
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
+getrandom = "=0.3.4"
+zeroize = "=1.8.2"
 humantime = "2"
 dunce = "1"
 num-cmp = "0.1"
-rusqlite = { version = "0.38", features = ["bundled"] }
+rusqlite = { version = "=0.41.0", features = ["bundled"] }
 fs2 = "0.4"
 agent-client-protocol = { version = "=5.2.0", features = ["unstable_end_turn_token_usage"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "signal"] }
@@ -63,8 +70,11 @@ rquickjs = { version = "=0.14.0", default-features = false }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+tokio = { version = "1", features = ["net"] }
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_Security"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_Security", "Win32_UI_Shell", "Win32_System_Console", "Win32_System_IO"] }
 
 [features]
 test-hooks = ["agent-client-protocol/stdio"]
@@ -84,3 +94,15 @@ required-features = ["test-hooks"]
 
 [lints.clippy]
 all = "warn"
+
+[[bin]]
+name = "acpflow-agent-launcher"
+path = "src/bin/agent_launcher.rs"
+
+# Native deployment checks hash complete VM images even in development builds.
+# Keep that cryptographic work fast without weakening any validation or deadline.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3

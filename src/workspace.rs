@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 pub struct Workspace {
     root: PathBuf,
     deny: Vec<Regex>,
+    guest: bool,
 }
 impl Workspace {
     pub fn new(root: &Path, deny: &[String]) -> Result<Self> {
@@ -17,10 +18,28 @@ impl Workspace {
             .iter()
             .map(|r| Regex::new(r).map_err(|_| Error::Workspace))
             .collect::<Result<_>>()?;
-        Ok(Self { root, deny })
+        Ok(Self {
+            root,
+            deny,
+            guest: false,
+        })
+    }
+    /// ACP callbacks from an isolated Linux guest name a logical workspace,
+    /// never the host's absolute root. Files still use the same host policy.
+    pub fn guest(root: &Path, deny: &[String]) -> Result<Self> {
+        let mut policy = Self::new(root, deny)?;
+        policy.guest = true;
+        Ok(policy)
     }
     pub fn root(&self) -> &Path {
         &self.root
+    }
+    pub fn session_root(&self) -> &Path {
+        if self.guest {
+            Path::new("/workspace")
+        } else {
+            &self.root
+        }
     }
 
     /// Existing ancestors are canonicalized so symlinks/junctions cannot escape.
@@ -40,6 +59,9 @@ impl Workspace {
             return Err(Error::Workspace);
         }
         let portable = raw.replace('\\', "/");
+        if self.guest && (raw.contains('\\') || raw.contains(':')) {
+            return Err(Error::Workspace);
+        }
         for (i, c) in portable.char_indices() {
             if c == ':'
                 && !(cfg!(windows)
@@ -50,7 +72,23 @@ impl Workspace {
                 return Err(Error::Workspace);
             }
         }
-        let path = Path::new(&portable);
+        let logical = if self.guest {
+            if portable == "/workspace" {
+                "."
+            } else if let Some(relative) = portable.strip_prefix("/workspace/") {
+                if relative.starts_with('/') {
+                    return Err(Error::Workspace);
+                }
+                relative
+            } else if portable.starts_with('/') {
+                return Err(Error::Workspace);
+            } else {
+                &portable
+            }
+        } else {
+            &portable
+        };
+        let path = Path::new(logical);
         if path.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(Error::Workspace);
         }

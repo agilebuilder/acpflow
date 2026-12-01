@@ -3,6 +3,8 @@
 use acpflow::{definition::LoadedDefinition, engine::Engine, state::FlowStatus, store::Store};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
+#[path = "support/independent_legacy_schema.rs"]
+mod legacy_schema;
 
 fn document(fan: Value) -> Value {
     json!({"acpflow_version":"1", "flow":{"id":"independent-foreach","contract_version":"1"},
@@ -251,23 +253,18 @@ async fn independent_schema6_addition_preserves_schema5_history_bytes() {
     a.remove("fan_out");
     a["input"] = json!({"template":"{{flow.input.marker}}"});
     let definition = load(dir.path(), &doc).unwrap();
-    let e = engine(&db);
-    e.create(
-        "legacy",
+    legacy_schema::seed_pending(
+        &db,
+        5,
         &definition,
+        "legacy",
         &json!({"marker":"preserve \" bytes\n及JSON"}),
         &dir.path().join("workspace"),
-    )
-    .unwrap();
-    drop(e);
-    // Schema5-equivalent fixture: no fan_out definitions or linkage existed.
-    let c = rusqlite::Connection::open(&db).unwrap();
-    c.execute_batch(
-        "DROP TABLE loop_role_owners; DROP TABLE loop_rounds; DROP TABLE fan_out_failures; DROP TABLE fan_out_children; PRAGMA user_version=5;",
-    )
-    .unwrap();
-    drop(c);
+        &[],
+    );
     let before = old_rows(&db);
+    let original_rows = legacy_schema::rows(&db);
+    let original_schema = legacy_schema::schema(&db);
     let s = Store::open(&db).unwrap();
     assert!(acpflow::recovery::scan(&s).is_ok());
     drop(s);
@@ -276,8 +273,14 @@ async fn independent_schema6_addition_preserves_schema5_history_bytes() {
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        7
+        9
     );
+    let after = legacy_schema::rows(&db);
+    for (name, rows) in original_rows {
+        assert_eq!(after.get(&name), Some(&rows));
+    }
+    let after_schema = legacy_schema::schema(&db);
+    assert!(original_schema.iter().all(|row| after_schema.contains(row)));
 }
 
 struct PeerBarrier {
@@ -333,7 +336,7 @@ impl PeerBarrier {
 }
 fn peer_definition(dir: &Path, port: u16, concurrency: usize, retries: u32) -> LoadedDefinition {
     let mut doc = document(fan());
-    doc["runtimes"]["r"]["command"] = json!("python");
+    doc["runtimes"]["r"]["command"] = json!(if cfg!(windows) { "python" } else { "python3" });
     doc["runtimes"]["r"]["args"] = json!([
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/support/verify_m2_fan_out_peer.py")
@@ -1029,22 +1032,28 @@ async fn independent_schema6_failed_migration_rolls_back_added_table_and_version
     doc["nodes"][0].as_object_mut().unwrap().remove("fan_out");
     doc["nodes"][0]["input"] = json!({"template":"{{flow.input.marker}}"});
     let definition = load(dir.path(), &doc).unwrap();
-    let e = engine(&db);
-    e.create(
-        "legacy-rollback",
+    legacy_schema::seed_pending(
+        &db,
+        5,
         &definition,
+        "legacy-rollback",
         &json!({"marker":"old bytes"}),
         &dir.path().join("workspace"),
-    )
-    .unwrap();
-    e.shutdown().await;
-    drop(e);
+        &[],
+    );
     let c = rusqlite::Connection::open(&db).unwrap();
-    c.execute_batch("DROP TABLE loop_role_owners; DROP TABLE loop_rounds; DROP TABLE fan_out_failures; DROP TABLE fan_out_children; CREATE TABLE fan_out_failures(sentinel TEXT); PRAGMA user_version=5;").unwrap();
+    c.execute_batch("CREATE TABLE fan_out_failures(sentinel TEXT);")
+        .unwrap();
     drop(c);
     let before = old_rows(&db);
-    assert!(Store::open(&db).is_err());
+    let original_rows = legacy_schema::rows(&db);
+    let original_schema = legacy_schema::schema(&db);
+    let rejected = Store::open(&db);
+    assert!(rejected.is_err());
+    assert!(matches!(rejected, Err(acpflow::Error::Storage)));
     assert_eq!(old_rows(&db), before);
+    assert_eq!(legacy_schema::rows(&db), original_rows);
+    assert_eq!(legacy_schema::schema(&db), original_schema);
     let c = rusqlite::Connection::open(&db).unwrap();
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))

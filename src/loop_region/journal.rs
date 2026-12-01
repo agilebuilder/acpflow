@@ -163,25 +163,14 @@ impl Store {
             _ => Err(Error::Corrupt),
         }
     }
-    pub(crate) fn scoped_outputs(
+    pub(crate) fn input_outputs(
         &self,
         node: &NodeInstance,
     ) -> Result<BTreeMap<String, crate::envelope::Envelope>> {
-        let all = self.completed_outputs(&node.flow_instance_id)?;
-        if node.region_id.is_none() {
-            return Ok(all);
-        }
-        let mut outputs = BTreeMap::new();
-        for instance in self.nodes(&node.flow_instance_id)? {
-            if instance.region_id == node.region_id
-                && instance.iteration == node.iteration
-                && instance.status == NodeStatus::Succeeded
-                && let Some(output) = instance.output_envelope
-            {
-                outputs.insert(instance.node_id, output);
-            }
-        }
-        Ok(outputs)
+        self.consistent_read(|store| {
+            crate::recovery::validate_snapshot(store, &store.flow(&node.flow_instance_id)?)?;
+            crate::failure::scoped_values(&store.connection, node, true)
+        })
     }
     pub(crate) fn scoped_input(&self, node: &NodeInstance) -> Result<Value> {
         if node.region_id.is_some() {
@@ -194,11 +183,18 @@ impl Store {
     }
     pub(crate) fn advance_loop(&mut self, node: &NodeInstance) -> Result<Option<LoopAdvance>> {
         let flow = self.flow(&node.flow_instance_id)?;
-        let Some(region) = flow.definition.definition.loop_region.as_ref().filter(|r| {
-            node.region_id.as_deref() == Some(&r.id) && r.last().is_ok_and(|id| id == node.node_id)
-        }) else {
+        if !flow
+            .definition
+            .definition
+            .loop_region
+            .as_ref()
+            .is_some_and(|r| {
+                node.region_id.as_deref() == Some(&r.id)
+                    && r.last().is_ok_and(|id| id == node.node_id)
+            })
+        {
             return Ok(None);
-        };
+        }
         let before = self.loop_round(node)?.ok_or(Error::Corrupt)?;
         if before.status != "active" {
             return before
@@ -207,156 +203,219 @@ impl Store {
                 .map(Some)
                 .ok_or(Error::Corrupt);
         }
-        for plan in before.plan.values().filter(|p| p.state == "selected") {
-            if self
-                .node(plan.instance_id.as_deref().ok_or(Error::Corrupt)?)?
-                .status
-                != NodeStatus::Succeeded
-            {
-                return Err(Error::Transition);
-            }
-        }
-        let outputs = self.scoped_outputs(node)?;
-        let nodes = outputs
-            .iter()
-            .map(|(id, e)| Ok((id.clone(), json!({"output":e.as_value()?}))))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let context = json!({"flow":{"input":before.input},"nodes":nodes});
-        let exit = Expression::parse(&region.exit_gate)?.matches(&context);
-        let repeat = !exit && before.iteration < region.max_iterations;
-        let mut after = before.clone();
-        let mut next_round = None;
-        let edge = if repeat {
-            None
-        } else if !exit {
-            Some(region.on_exhausted.clone())
-        } else {
-            let definition_node = flow
-                .definition
-                .definition
-                .nodes
-                .iter()
-                .find(|n| n.id() == node.node_id)
+        let built = std::cell::RefCell::new(None::<AdvancePlan>);
+        let chosen = std::cell::RefCell::new(None::<String>);
+        self.apply_events(
+            |tx| {
+                let flow = store::get_flow(tx, &node.flow_instance_id)?;
+                if flow.status.terminal() {
+                    return Ok(vec![]);
+                }
+                let current = store::get_node(tx, &node.id)?;
+                if flow.status != FlowStatus::Running
+                    || flow.current_node_ids != vec![node.id.clone()]
+                {
+                    return Err(Error::Conflict);
+                }
+                let completion = store::find_event(
+                    tx,
+                    &format!("{}:{}:NodeComplete", current.id, current.attempt),
+                )?
                 .ok_or(Error::Corrupt)?;
-            let edge = if let Node::Approval(a) = definition_node {
-                if node
-                    .output_envelope
+                if completion.payload["output_hash"]
+                    != current.output_hash().ok_or(Error::Corrupt)?
+                {
+                    return Err(Error::Corrupt);
+                }
+                let output = current.output_envelope.as_ref().ok_or(Error::Corrupt)?;
+                let outputs = crate::failure::scoped_values(tx, &current, false)?;
+                let plan = plan_advance(tx, &current, outputs, output)?;
+                *chosen.borrow_mut() = plan.edge.clone();
+                let event = plan.event.clone();
+                *built.borrow_mut() = Some(plan);
+                Ok(vec![event])
+            },
+            None,
+            |tx, events| {
+                built
+                    .borrow()
                     .as_ref()
                     .ok_or(Error::Corrupt)?
-                    .structured["approved"]
+                    .project(tx, events[0].seq)
+            },
+        )?;
+        Ok(Some(match chosen.into_inner() {
+            Some(edge) => LoopAdvance::Route(edge),
+            None => LoopAdvance::Continue,
+        }))
+    }
+}
+
+pub(crate) struct AdvancePlan {
+    pub(crate) event: crate::event::NewEvent,
+    pub(crate) edge: Option<String>,
+    after: Round,
+    next: Option<(Round, String, String)>,
+}
+impl AdvancePlan {
+    pub(crate) fn project(&self, tx: &Transaction<'_>, seq: i64) -> Result<bool> {
+        write(tx, &self.after)?;
+        if let Some((next, key, id)) = &self.next {
+            write(tx, next)?;
+            store::insert_pending(tx, &self.after.flow_instance_id, key, id, seq)?;
+            sql(tx.execute(
+                "UPDATE flow_instances SET current_node_ids=?2 WHERE id=?1",
+                params![self.after.flow_instance_id, event::encode(&vec![id])?],
+            ))?;
+        }
+        Ok(self.next.is_some())
+    }
+}
+pub(crate) fn plan_advance(
+    connection: &Connection,
+    node: &NodeInstance,
+    mut outputs: BTreeMap<String, crate::envelope::Envelope>,
+    logical: &crate::envelope::Envelope,
+) -> Result<AdvancePlan> {
+    let flow = store::get_flow(connection, &node.flow_instance_id)?;
+    let region = flow
+        .definition
+        .definition
+        .loop_region
+        .as_ref()
+        .filter(|r| {
+            node.region_id.as_deref() == Some(&r.id) && r.last().is_ok_and(|id| id == node.node_id)
+        })
+        .ok_or(Error::Corrupt)?;
+    let before = read(
+        connection,
+        &flow.id,
+        &region.id,
+        node.iteration.ok_or(Error::Corrupt)?,
+    )?
+    .ok_or(Error::Corrupt)?;
+    if before.status != "active" {
+        return Err(Error::Conflict);
+    }
+    for plan in before.plan.values().filter(|p| p.state == "selected") {
+        let id = plan.instance_id.as_deref().ok_or(Error::Corrupt)?;
+        if id == node.id {
+            continue;
+        }
+        let selected = store::get_node(connection, id)?;
+        if selected.status != NodeStatus::Succeeded
+            && crate::failure::journal_read(connection, &selected)?.is_none()
+        {
+            return Err(Error::Transition);
+        }
+    }
+    outputs.insert(node.node_id.clone(), logical.clone());
+    let nodes = outputs
+        .iter()
+        .map(|(id, e)| Ok((id.clone(), json!({"output":e.as_value()?}))))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let context = json!({"flow":{"input":before.input},"nodes":nodes});
+    let expression = Expression::parse(&region.exit_gate)?;
+    let exit = if flow.definition.engine_semantics.is_some() {
+        expression.evaluate(&context).ok_or(Error::MissingOutput)?
+    } else {
+        expression.matches(&context)
+    };
+    let repeat = !exit && before.iteration < region.max_iterations;
+    let edge = if repeat {
+        None
+    } else if !exit {
+        Some(region.on_exhausted.clone())
+    } else {
+        let spec = flow
+            .definition
+            .definition
+            .nodes
+            .iter()
+            .find(|n| n.id() == node.node_id)
+            .ok_or(Error::Corrupt)?;
+        Some(match spec {
+            Node::Approval(a) => {
+                if logical.structured["approved"]
                     .as_bool()
-                    .ok_or(Error::Corrupt)?
+                    .ok_or(Error::MissingOutput)?
                 {
-                    &a.approve_edge
+                    a.approve_edge.clone()
                 } else {
-                    &a.reject_edge
+                    a.reject_edge.clone()
                 }
-            } else {
+            }
+            _ => {
                 let exits = flow
                     .definition
                     .definition
                     .edges
                     .iter()
-                    .filter(|e| e.from == node.node_id)
+                    .filter(|e| {
+                        e.from == node.node_id && !flow.definition.definition.failure_edge(e)
+                    })
                     .collect::<Vec<_>>();
-                &exits
+                exits
                     .iter()
                     .find(|e| e.id != region.on_exhausted)
                     .or_else(|| exits.first())
                     .ok_or(Error::Corrupt)?
                     .id
-            };
-            Some(edge.to_owned())
-        };
-        after.close(
-            node,
-            if repeat {
-                "continued"
-            } else if exit {
-                "exited"
-            } else {
-                "exhausted"
-            },
-            exit,
-            edge.clone(),
-        );
-        if repeat {
-            let input = node
-                .output_envelope
-                .as_ref()
-                .ok_or(Error::Corrupt)?
-                .as_value()?;
-            if event::encode(&input)?.len() > 1024 * 1024 {
-                self.terminate(&flow.id, FlowStatus::Failed, "loop_input_limit")?;
-                return Ok(Some(LoopAdvance::Continue));
+                    .clone()
             }
-            let mut next = Round::new(
-                &flow.id,
-                region,
-                before.iteration.checked_add(1).ok_or(Error::Corrupt)?,
-                input,
-            );
-            let key = physical(&region.id, next.iteration, region.first()?);
-            let id = store::node_instance_id(&flow.id, &key);
-            next.select(region.first()?, &id)?;
-            next_round = Some((next, key, id));
+        })
+    };
+    let mut after = before.clone();
+    after.close(
+        node,
+        if repeat {
+            "continued"
+        } else if exit {
+            "exited"
+        } else {
+            "exhausted"
+        },
+        exit,
+        edge.clone(),
+    );
+    let next = if repeat {
+        let input = logical.as_value()?;
+        if event::encode(&input)?.len() > 1024 * 1024 {
+            return Err(crate::code::CodeError::InputLimit.into());
         }
-        let kind = if repeat {
+        let mut next = Round::new(
+            &flow.id,
+            region,
+            before.iteration.checked_add(1).ok_or(Error::Corrupt)?,
+            input,
+        );
+        let key = physical(&region.id, next.iteration, region.first()?);
+        let id = store::node_instance_id(&flow.id, &key);
+        next.select(region.first()?, &id)?;
+        Some((next, key, id))
+    } else {
+        None
+    };
+    let mut payload = json!({"region_id":region.id,"iteration":before.iteration,"exit_gate_result":exit,"edge_id":edge,"round_hash":event::digest(event::encode(&after)?.as_bytes()),"plan_hash":event::digest(event::encode(&after.plan)?.as_bytes())});
+    if let Some((next, _, _)) = &next {
+        payload["next_iteration"] = json!(next.iteration);
+        payload["input_hash"] = json!(event::digest(event::encode(&next.input)?.as_bytes()));
+    }
+    let event = store::node_event(
+        node,
+        if repeat {
             "LoopNextIteration"
         } else {
             "LoopRoundClosed"
-        };
-        let mut payload = json!({"region_id":region.id,"iteration":before.iteration,"exit_gate_result":exit,"edge_id":edge,"round_hash":event::digest(event::encode(&after)?.as_bytes()),"plan_hash":event::digest(event::encode(&after.plan)?.as_bytes())});
-        if let Some((next, _, _)) = &next_round {
-            payload["next_iteration"] = json!(next.iteration);
-            payload["input_hash"] = json!(event::digest(event::encode(&next.input)?.as_bytes()));
-        }
-        let new = store::node_event(node, kind, payload);
-        self.apply_events(
-            |tx| {
-                let current_flow = store::get_flow(tx, &flow.id)?;
-                if current_flow.status.terminal() {
-                    return Ok(vec![]);
-                }
-                if current_flow.status != FlowStatus::Running
-                    || current_flow.current_node_ids != vec![node.id.clone()]
-                    || store::get_node(tx, &node.id)?.status != NodeStatus::Succeeded
-                    || read(tx, &flow.id, &region.id, before.iteration)?.as_ref() != Some(&before)
-                {
-                    return Err(Error::Conflict);
-                }
-                let completion =
-                    store::find_event(tx, &format!("{}:{}:NodeComplete", node.id, node.attempt))?
-                        .ok_or(Error::Corrupt)?;
-                if completion.payload["output_hash"]
-                    != event::digest(
-                        event::encode(node.output_envelope.as_ref().ok_or(Error::Corrupt)?)?
-                            .as_bytes(),
-                    )
-                {
-                    return Err(Error::Corrupt);
-                }
-                Ok(vec![new])
-            },
-            None,
-            |tx, event| {
-                write(tx, &after)?;
-                if let Some((next, key, id)) = &next_round {
-                    write(tx, next)?;
-                    store::insert_pending(tx, &flow.id, key, id, event[0].seq)?;
-                    sql(tx.execute(
-                        "UPDATE flow_instances SET current_node_ids=?2 WHERE id=?1",
-                        params![flow.id, event::encode(&vec![id])?],
-                    ))?;
-                }
-                Ok(repeat)
-            },
-        )?;
-        Ok(Some(match edge {
-            Some(edge) => LoopAdvance::Route(edge),
-            None => LoopAdvance::Continue,
-        }))
-    }
+        },
+        payload,
+    );
+    Ok(AdvancePlan {
+        event,
+        edge,
+        after,
+        next,
+    })
 }
 
 /// Reconstruct all round snapshots from committed control events. The mutable
@@ -386,6 +445,7 @@ pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
             expected.insert(1, round);
         }
         let mut completed = BTreeMap::new();
+        let mut routed = std::collections::BTreeSet::new();
         for event in events
             .iter()
             .filter(|e| e.payload["_engine_audit_only"] != true)
@@ -397,11 +457,23 @@ pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
                     .find(|n| n.id == id)
                     .ok_or(Error::Corrupt)?;
                 let output = node.output_envelope.as_ref().ok_or(Error::Corrupt)?;
-                if event.payload["output_hash"] != event::digest(event::encode(output)?.as_bytes())
-                {
+                if event.payload["output_hash"] != node.output_hash().ok_or(Error::Corrupt)? {
                     return Err(Error::Corrupt);
                 }
                 completed.insert(id.to_owned(), output.clone());
+            } else if event.kind == "NodeFailureDefaulted" {
+                let id = event.node_instance_id.as_deref().ok_or(Error::Corrupt)?;
+                let node = instances
+                    .iter()
+                    .find(|n| n.id == id)
+                    .ok_or(Error::Corrupt)?;
+                completed.insert(
+                    id.to_owned(),
+                    crate::failure::logical_output(&store.connection, node, false)?
+                        .ok_or(Error::Corrupt)?,
+                );
+            } else if event.kind == "NodeFailedRouted" {
+                routed.insert(event.node_instance_id.clone().ok_or(Error::Corrupt)?);
             } else if event.kind == "EdgeSelected" {
                 let next = event.payload["to"].as_str().ok_or(Error::Corrupt)?;
                 let source = instances
@@ -458,13 +530,20 @@ pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
                 }
                 let mut outputs = BTreeMap::new();
                 for (node, plan) in before.plan.iter().filter(|(_, p)| p.state == "selected") {
-                    let output = completed
-                        .get(plan.instance_id.as_deref().ok_or(Error::Corrupt)?)
-                        .ok_or(Error::Corrupt)?;
-                    outputs.insert(node.clone(), json!({"output":output.as_value()?}));
+                    let id = plan.instance_id.as_deref().ok_or(Error::Corrupt)?;
+                    if let Some(output) = completed.get(id) {
+                        outputs.insert(node.clone(), json!({"output":output.as_value()?}));
+                    } else if !routed.contains(id) {
+                        return Err(Error::Corrupt);
+                    }
                 }
                 let context = json!({"flow":{"input":before.input},"nodes":outputs});
-                let exit = Expression::parse(&region.exit_gate)?.matches(&context);
+                let expression = Expression::parse(&region.exit_gate)?;
+                let exit = if flow.definition.engine_semantics.is_some() {
+                    expression.evaluate(&context).ok_or(Error::Corrupt)?
+                } else {
+                    expression.matches(&context)
+                };
                 let repeat = !exit && iteration < region.max_iterations;
                 let edge = if repeat {
                     None
@@ -479,11 +558,7 @@ pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
                         .find(|n| n.id() == source.node_id)
                         .ok_or(Error::Corrupt)?;
                     Some(if let Node::Approval(approval) = node {
-                        if source
-                            .output_envelope
-                            .as_ref()
-                            .ok_or(Error::Corrupt)?
-                            .structured["approved"]
+                        if completed.get(&source.id).ok_or(Error::Corrupt)?.structured["approved"]
                             .as_bool()
                             .ok_or(Error::Corrupt)?
                         {
@@ -497,7 +572,10 @@ pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
                             .definition
                             .edges
                             .iter()
-                            .filter(|e| e.from == source.node_id)
+                            .filter(|e| {
+                                e.from == source.node_id
+                                    && !flow.definition.definition.failure_edge(e)
+                            })
                             .collect::<Vec<_>>();
                         exits
                             .iter()
@@ -540,9 +618,8 @@ pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
                 }
                 expected.insert(iteration, after);
                 if repeat {
-                    let input = source
-                        .output_envelope
-                        .as_ref()
+                    let input = completed
+                        .get(&source.id)
                         .ok_or(Error::Corrupt)?
                         .as_value()?;
                     if event::encode(&input)?.len() > 1024 * 1024

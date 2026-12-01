@@ -1,4 +1,7 @@
 //! Independent B provider witness: own public-observer delay, no developer fixture.
+//! v0.6 maintenance: legacy cases use schema007 data; original assertions remain.
+#[path = "support/legacy_schema7.rs"]
+mod legacy_schema7;
 use acpflow::{
     code::{CodeResult, SecretProvider},
     definition::LoadedDefinition,
@@ -76,6 +79,13 @@ async fn committed_episodes_each_resolve_the_frozen_revision_and_terminal_is_qui
     let obs_provider = provider.clone();
     let obs_counts = observations.clone();
     let obs_delayed = delayed.clone();
+    legacy_schema7::create_engine(
+        &db,
+        "orchid",
+        &loaded,
+        &json!({"base":43}),
+        &root.join("work"),
+    );
     let engine = Engine::new(
         Store::open(&db).unwrap(),
         Arc::new(move |event| {
@@ -100,9 +110,7 @@ async fn committed_episodes_each_resolve_the_frozen_revision_and_terminal_is_qui
     )
     .with_code_worker(env!("CARGO_BIN_EXE_acpflow-code-worker"))
     .with_secret_provider(provider.clone());
-    engine
-        .create("orchid", &loaded, &json!({"base":43}), &root.join("work"))
-        .unwrap();
+
     let outcome = tokio::time::timeout(Duration::from_secs(30), engine.drive("orchid"))
         .await
         .unwrap()

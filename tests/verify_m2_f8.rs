@@ -1,4 +1,7 @@
 //! Independent F8 gate. Authored from approved requirements, not developer tests.
+//! v0.6 maintenance: legacy cases use schema007 data; original assertions remain.
+#[path = "support/legacy_schema7.rs"]
+mod legacy_schema7;
 use acpflow::{
     Error,
     definition::LoadedDefinition,
@@ -44,9 +47,8 @@ edges:
     )
     .unwrap();
     let def = LoadedDefinition::load(&root.join("flow.yaml")).unwrap();
-    let mut store = Store::open(&root.join("db.sqlite")).unwrap();
-    store.create_flow("f", &def, &secrets, root).unwrap();
-    store
+    legacy_schema7::create(&root.join("db.sqlite"), "f", &def, &secrets, root);
+    Store::open(&root.join("db.sqlite")).unwrap()
 }
 fn audit(id: &str, kind: &str, payload: Value) -> NewEvent {
     NewEvent {

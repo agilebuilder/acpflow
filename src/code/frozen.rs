@@ -22,6 +22,8 @@ pub struct FrozenInputs {
     pub limits: super::CodeLimits,
     pub input: Value,
     pub secret_refs: SecretRefs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_uuid: Option<String>,
     pub artifacts: BTreeMap<String, FrozenArtifact>,
     pub preparation_error: Option<CodeError>,
 }
@@ -33,6 +35,7 @@ impl FrozenInputs {
             limits: node.limits.clone(),
             input: Value::Null,
             secret_refs: BTreeMap::new(),
+            vault_uuid: None,
             artifacts: BTreeMap::new(),
             preparation_error: Some(error),
         }
@@ -49,6 +52,7 @@ impl FrozenInputs {
             limits: node.limits.clone(),
             input: Value::Null,
             secret_refs: BTreeMap::new(),
+            vault_uuid: None,
             artifacts: BTreeMap::new(),
             preparation_error: None,
         };
@@ -79,6 +83,26 @@ impl FrozenInputs {
             Err(error) => frozen.preparation_error = Some(error),
         }
         frozen
+    }
+    pub(crate) fn prepare_vault(
+        node: &CodeNode,
+        input: Value,
+        workspace: &Path,
+        bindings: &crate::vault::bindings::BindingSet,
+    ) -> crate::Result<Self> {
+        struct Fixed<'a>(&'a SecretRefs);
+        impl SecretProvider for Fixed<'_> {
+            fn version(&self, name: &str) -> CodeResult<String> {
+                self.0.get(name).cloned().ok_or(CodeError::ProviderMissing)
+            }
+            fn resolve(&self, _: &str, _: &str) -> CodeResult<String> {
+                Err(CodeError::ProviderMissing)
+            }
+        }
+        let refs = bindings.nodes.get(&node.id).ok_or(crate::Error::Corrupt)?;
+        let mut frozen = Self::prepare(node, input, workspace, &Fixed(refs));
+        frozen.vault_uuid = Some(bindings.vault_uuid.clone());
+        Ok(frozen)
     }
     pub fn validate(&self, node: &CodeNode) -> crate::Result<()> {
         self.validate_mode(node, false)

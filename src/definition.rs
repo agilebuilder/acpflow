@@ -34,8 +34,12 @@ pub struct Flow {
     pub contract_version: String,
     #[serde(default)]
     pub input_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<Vec<crate::outputs::OutputField>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Runtime {
     pub command: String,
@@ -43,6 +47,8 @@ pub struct Runtime {
     pub args: Vec<String>,
     #[serde(default = "ttl")]
     pub idle_ttl: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env_allowlist: Vec<String>,
 }
 fn ttl() -> String {
     "5m".into()
@@ -56,6 +62,14 @@ pub enum Node {
     Code(CodeNode),
 }
 impl Node {
+    pub fn failure_policy(&self) -> Option<&crate::failure::FailurePolicy> {
+        match self {
+            Self::Agent(n) => n.on_failure.as_ref(),
+            Self::Gate(n) => n.on_failure.as_ref(),
+            Self::Approval(n) => n.on_failure.as_ref(),
+            Self::Code(n) => n.on_failure.as_ref(),
+        }
+    }
     pub fn id(&self) -> &str {
         match self {
             Self::Agent(n) => &n.id,
@@ -69,6 +83,8 @@ impl Node {
 #[serde(deny_unknown_fields)]
 pub struct AgentNode {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<crate::failure::FailurePolicy>,
     #[serde(default)]
     pub title: Option<String>,
     pub runtime: String,
@@ -82,6 +98,8 @@ pub struct AgentNode {
     pub permission: Permission,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_out: Option<FanOut>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +121,8 @@ pub enum FanOutFailurePolicy {
 #[serde(deny_unknown_fields)]
 pub struct GateNode {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<crate::failure::FailurePolicy>,
     #[serde(default)]
     pub title: Option<String>,
     pub input: GateInput,
@@ -114,6 +134,8 @@ pub struct GateNode {
 #[serde(deny_unknown_fields)]
 pub struct ApprovalNode {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<crate::failure::FailurePolicy>,
     #[serde(default)]
     pub title: Option<String>,
     pub input: AgentInput,
@@ -129,6 +151,8 @@ pub struct AgentInput {
 #[serde(deny_unknown_fields)]
 pub struct CodeNode {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<crate::failure::FailurePolicy>,
     #[serde(default)]
     pub title: Option<String>,
     pub input: GateInput,
@@ -279,6 +303,17 @@ fn duration(s: &str) -> Result<()> {
 }
 
 impl Definition {
+    pub(crate) fn failure_edge(&self, edge: &Edge) -> bool {
+        self.nodes
+            .iter()
+            .find(|n| n.id() == edge.from)
+            .and_then(Node::failure_policy)
+            .is_some_and(|p| {
+                p.actions().any(
+                    |a| matches!(a, crate::failure::FailureAction::Route(id) if id == &edge.id),
+                )
+            })
+    }
     /// Structural graph checks do not execute templates, Agent tools, or expressions.
     pub fn validate(&self, runtimes: &BTreeMap<String, Runtime>) -> Result<()> {
         if self.acpflow_version != "1"
@@ -298,7 +333,27 @@ impl Definition {
             {
                 return Err(invalid("invalid runtime registration"));
             }
+            crate::vault::bindings::validate_allowlist(&runtime.secret_env_allowlist)?;
             duration(&runtime.idle_ttl)?;
+        }
+        if self.flow.output_schema.is_some() && self.flow.outputs.is_none() {
+            return Err(invalid("output_schema requires outputs"));
+        }
+        if let Some(outputs) = &self.flow.outputs {
+            let mut names = BTreeSet::new();
+            for field in outputs {
+                let reference = template::output_ref(&field.from)?;
+                if field.name.is_empty()
+                    || !names.insert(&field.name)
+                    || !self.nodes.iter().any(|n| n.id() == reference.node_id)
+                    || reference
+                        .fields
+                        .first()
+                        .is_some_and(|f| !ENVELOPE_FIELDS.contains(&f.as_str()))
+                {
+                    return Err(invalid("invalid flow output mapping"));
+                }
+            }
         }
         let mut ids = BTreeSet::from(["start", "end"]);
         let mut nodes = BTreeMap::new();
@@ -335,6 +390,7 @@ impl Definition {
                 }
             }
             if let Node::Agent(agent) = node {
+                crate::vault::bindings::validate_agent(agent, runtimes)?;
                 if let Some(fan) = &agent.fan_out {
                     if fan.max_items == 0 || !(1..=16).contains(&fan.concurrency) {
                         return Err(invalid(
@@ -389,11 +445,42 @@ impl Definition {
                 Expression::parse(condition)?;
             }
         }
+        for node in &self.nodes {
+            if let Some(policy) = node.failure_policy() {
+                if policy.actions().next().is_none() {
+                    return Err(invalid("empty failure policy"));
+                }
+                for action in policy.actions() {
+                    if let crate::failure::FailureAction::Route(id) = action {
+                        let edge = self
+                            .edges
+                            .iter()
+                            .find(|e| &e.id == id)
+                            .ok_or_else(|| invalid("unknown failure route"))?;
+                        if edge.from != node.id()
+                            || edge.when.is_some()
+                            || matches!(node, Node::Gate(g) if &g.default_edge == id || g.fallback_edge.as_ref() == Some(id))
+                            || matches!(node, Node::Approval(a) if &a.approve_edge == id || &a.reject_edge == id)
+                            || self
+                                .loop_region
+                                .as_ref()
+                                .is_some_and(|r| r.contains(node.id()) && !r.contains(&edge.to))
+                        {
+                            return Err(invalid("invalid failure route ownership or boundary"));
+                        }
+                    }
+                }
+            }
+        }
         if outgoing["start"].len() != 1 || incoming["end"].is_empty() {
             return Err(invalid("one entry and at least one end edge required"));
         }
         for node in &self.nodes {
-            let edges = &outgoing[node.id()];
+            let edges = outgoing[node.id()]
+                .iter()
+                .filter(|e| !self.failure_edge(e))
+                .copied()
+                .collect::<Vec<_>>();
             match node {
                 Node::Agent(_) | Node::Code(_)
                     if self.loop_region.as_ref().is_some_and(|r| {
@@ -512,7 +599,7 @@ impl Definition {
                 ) {
                     continue;
                 }
-                if edge.to == "end" {
+                if edge.to == "end" && self.flow.outputs.is_none() {
                     return Err(invalid(
                         "every execution path needs an agent, code or approval",
                     ));
@@ -605,6 +692,7 @@ const ENVELOPE_FIELDS: &[&str] = &[
     "reattempted",
     "text",
     "stop_reason",
+    "error_class",
     "structured",
     "structured_provenance",
     "artifacts",
@@ -634,6 +722,21 @@ pub struct FrozenDefinition {
     pub execution_policy: Option<crate::permission::ExecutionPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_executor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_semantics: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_bindings: Option<crate::vault::bindings::BindingSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_executor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_privacy: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_process::macos_bindings::deserialize"
+    )]
+    pub agent_vm_profiles:
+        Option<BTreeMap<String, crate::agent_process::macos_model::FrozenBinding>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -641,6 +744,18 @@ struct RuntimeFile {
     runtimes: BTreeMap<String, Runtime>,
 }
 impl LoadedDefinition {
+    fn validate_failure_defaults(&self) -> Result<()> {
+        for node in &self.definition.nodes {
+            if let Some(policy) = node.failure_policy() {
+                let cap = match node {
+                    Node::Code(c) => c.limits.output_bytes,
+                    _ => crate::code::FRAME_BYTES,
+                };
+                policy.validate_defaults(self.schemas.get(node.id()), cap)?;
+            }
+        }
+        Ok(())
+    }
     pub fn freeze(&self) -> FrozenDefinition {
         FrozenDefinition {
             definition: self.definition.clone(),
@@ -653,6 +768,21 @@ impl LoadedDefinition {
             input_schema: self.input_schema.as_ref().map(|s| s.snapshot.clone()),
             def_version: self.def_version.clone(),
             execution_policy: None,
+            agent_vm_profiles: None,
+            secret_bindings: None,
+            agent_executor: self
+                .definition
+                .nodes
+                .iter()
+                .any(|node| matches!(node, Node::Agent(agent) if !agent.secrets.is_empty()))
+                .then(|| crate::agent_process::current_protocol().into()),
+            event_privacy: self
+                .definition
+                .nodes
+                .iter()
+                .any(|node| matches!(node,Node::Agent(agent) if !agent.secrets.is_empty()))
+                .then(|| crate::agent_process::privacy::FORMAT.into()),
+            engine_semantics: Some(crate::outputs::SEMANTICS.into()),
             code_executor: self
                 .definition
                 .nodes
@@ -668,7 +798,25 @@ impl LoadedDefinition {
         Self::from_frozen_mode(frozen, true)
     }
     fn from_frozen_mode(frozen: FrozenDefinition, audit: bool) -> Result<Self> {
+        crate::agent_process::journal::validate_frozen(&frozen)?;
+        crate::agent_process::macos_bindings::validate_shape(&frozen)?;
+        crate::agent_process::privacy::validate_frozen(&frozen)?;
+        crate::vault::bindings::validate_shape(&frozen)?;
         let executor = frozen.code_executor.clone();
+        if frozen
+            .engine_semantics
+            .as_deref()
+            .is_some_and(|s| s != crate::outputs::SEMANTICS)
+            || (frozen.engine_semantics.is_none()
+                && (frozen.definition.flow.outputs.is_some()
+                    || frozen
+                        .definition
+                        .nodes
+                        .iter()
+                        .any(|n| n.failure_policy().is_some())))
+        {
+            return Err(crate::code::CodeError::IncompatibleExecutor.into());
+        }
         frozen.definition.validate(&frozen.runtimes)?;
         let has_code = frozen
             .definition
@@ -704,6 +852,9 @@ impl LoadedDefinition {
                 return Err(Error::Corrupt);
             }
         }
+        if frozen.definition.flow.output_schema.is_some() != schemas.contains_key("@flow_outputs") {
+            return Err(Error::Corrupt);
+        }
         let input_schema = frozen
             .input_schema
             .map(CompiledSchema::from_snapshot)
@@ -720,6 +871,7 @@ impl LoadedDefinition {
             input_schema,
             def_version: frozen.def_version,
         };
+        result.validate_failure_defaults()?;
         if result.content_version(executor.as_deref().unwrap_or(crate::code::EXECUTOR_VERSION))?
             != result.def_version
         {
@@ -785,12 +937,27 @@ impl LoadedDefinition {
                 schemas.insert(a.id.clone(), CompiledSchema::load(&base.join(file))?);
             }
         }
+        if let Some(schema) = &definition.flow.output_schema {
+            schemas.insert(
+                "@flow_outputs".into(),
+                CompiledSchema::inline(schema.clone(), base)?,
+            );
+        }
         let input_schema = definition
             .flow
             .input_schema
             .clone()
             .map(|s| CompiledSchema::inline(s, base))
             .transpose()?;
+        for node in &definition.nodes {
+            if let Some(policy) = node.failure_policy() {
+                let cap = match node {
+                    Node::Code(c) => c.limits.output_bytes,
+                    _ => crate::code::FRAME_BYTES,
+                };
+                policy.validate_defaults(schemas.get(node.id()), cap)?;
+            }
+        }
         let snapshots: BTreeMap<_, _> = schemas
             .iter()
             .map(|(id, s)| Ok((id, s.snapshot.content()?)))
@@ -822,10 +989,13 @@ impl LoadedDefinition {
     pub(crate) fn fan_out_child(&self, agent: &AgentNode) -> Result<Self> {
         let mut child = agent.clone();
         child.fan_out = None;
+        child.on_failure = None;
         child.limits.retry.max_attempts = 1;
         child.input.template = "{{flow.input.prompt}}".into();
         let mut definition = self.definition.clone();
         definition.flow.input_schema = None;
+        definition.flow.outputs = None;
+        definition.flow.output_schema = None;
         definition.loop_region = None;
         definition.nodes = vec![Node::Agent(child)];
         definition.edges = serde_json::from_value(serde_json::json!([
@@ -904,7 +1074,8 @@ impl LoadedDefinition {
                 template::lookup(&envelope, &source_ref.fields)
                     .cloned()
                     .unwrap_or(Value::Null),
-                upstream.extraction_status(requested) == ExtractionStatus::Failed,
+                upstream.error_class.is_none()
+                    && upstream.extraction_status(requested) == ExtractionStatus::Failed,
             )
         };
         if extraction_failed {
@@ -917,7 +1088,12 @@ impl LoadedDefinition {
             });
         }
         let mut evaluations = Vec::new();
-        for edge in self.definition.edges.iter().filter(|e| e.from == gate.id) {
+        for edge in self
+            .definition
+            .edges
+            .iter()
+            .filter(|e| e.from == gate.id && !self.definition.failure_edge(e))
+        {
             if let Some(condition) = &edge.when {
                 let matched = Expression::parse(condition)?.matches(&source);
                 evaluations.push(ConditionResult {

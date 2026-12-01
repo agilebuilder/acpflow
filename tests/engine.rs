@@ -1,4 +1,6 @@
 #![cfg(feature = "test-hooks")]
+#[path = "support/m1_fixture.rs"]
+mod m1_fixture;
 use acpflow::{
     definition::LoadedDefinition,
     engine::Engine,
@@ -443,30 +445,62 @@ async fn v1_projection_migrates_and_progress_corruption_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     let definition = fixture(dir.path(), "TEST_REJECT", true);
     let db = dir.path().join("state.db");
-    let first = make_engine(&db);
-    first
-        .create(
-            "flow",
-            &definition,
-            &json!({"text":"task"}),
-            &dir.path().join("work"),
+    let original = m1_fixture::seed(
+        &db,
+        1,
+        &definition,
+        &json!({"text":"task"}),
+        &dir.path().join("work"),
+        None,
+    );
+    let original_snapshot: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT definition_snapshot FROM flow_instances WHERE id='flow'",
+            [],
+            |r| r.get(0),
         )
         .unwrap();
-    first.shutdown().await;
-    drop(first);
-    let sql = rusqlite::Connection::open(&db).unwrap();
-    sql.execute_batch(
-        "DROP TABLE loop_role_owners; DROP TABLE loop_rounds; DROP TABLE fan_out_failures; DROP TABLE fan_out_children; DROP TABLE human_requests; DROP TABLE outbox; DROP TABLE outbox_consumers; DROP TABLE engine_meta; ALTER TABLE node_instances DROP COLUMN progress_snapshot; PRAGMA user_version=1;",
-    )
-    .unwrap();
-    drop(sql);
     let engine = make_engine(&db);
+    let migrated = Store::open(&db).unwrap();
+    assert_eq!(
+        migrated.events(Some("flow")).unwrap()[0].hash,
+        original[0].hash
+    );
+    assert!(
+        migrated
+            .flow("flow")
+            .unwrap()
+            .definition
+            .engine_semantics
+            .is_none()
+    );
+    let migrated_snapshot: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT definition_snapshot FROM flow_instances WHERE id='flow'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(migrated_snapshot, original_snapshot);
+    drop(migrated);
     assert_eq!(
         engine.drive("flow").await.unwrap().status,
         FlowStatus::Succeeded
     );
     engine.shutdown().await;
     drop(engine);
+    for node in Store::open(&db).unwrap().nodes("flow").unwrap() {
+        if let Some(raw) = node.raw_output_envelope() {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .unwrap()
+                    .get("error_class")
+                    .is_none()
+            );
+        }
+    }
     let count = Store::open(&db)
         .unwrap()
         .events(Some("flow"))
@@ -496,39 +530,75 @@ async fn v1_projection_migrates_and_progress_corruption_fails_closed() {
 }
 #[tokio::test]
 async fn missing_template_input_terminates_without_sending_a_prompt() {
-    let dir = tempfile::tempdir().unwrap();
-    let definition = fixture(dir.path(), "{{flow.input.absent}}", true);
-    let db = dir.path().join("state.db");
-    let engine = make_engine(&db);
-    engine
-        .create(
-            "flow",
-            &definition,
-            &json!({"text":"task"}),
-            &dir.path().join("work"),
-        )
-        .unwrap();
-    assert_eq!(
-        engine.drive("flow").await.unwrap().status,
-        FlowStatus::Failed
-    );
-    engine.shutdown().await;
-    let store = Store::open(&db).unwrap();
-    assert!(
-        !store
-            .events(Some("flow"))
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == "process_spawned")
-    );
-    assert!(
-        store
-            .events(Some("flow"))
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == "FlowFailed" && e.payload["reason"] == "input_resolution")
-    );
-    acpflow::recovery::scan(&store).unwrap();
+    for legacy in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let definition = fixture(dir.path(), "{{flow.input.absent}}", true);
+        let db = dir.path().join("state.db");
+        if legacy {
+            m1_fixture::seed(
+                &db,
+                1,
+                &definition,
+                &json!({"text":"task"}),
+                &dir.path().join("work"),
+                None,
+            );
+        }
+        let engine = make_engine(&db);
+        if !legacy {
+            engine
+                .create(
+                    "flow",
+                    &definition,
+                    &json!({"text":"task"}),
+                    &dir.path().join("work"),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            engine.drive("flow").await.unwrap().status,
+            FlowStatus::Failed
+        );
+        engine.shutdown().await;
+        let store = Store::open(&db).unwrap();
+        let events = store.events(Some("flow")).unwrap();
+        assert!(!events.iter().any(|e| e.kind == "process_spawned"));
+        if legacy {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.kind == "FlowFailed" && e.payload["reason"] == "input_resolution")
+            );
+            assert!(!events.iter().any(|e| e.kind == "NodeFailed"));
+        } else {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.kind == "NodeStart" && e.payload["preparation_failed"] == true)
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.kind == "NodeFailed" && e.payload["code"] == "input_resolution")
+                    .count(),
+                1
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.kind == "FlowFailed"
+                        && e.payload["reason"] == "node_failure_exhausted")
+            );
+            let node = store.node("flow:check").unwrap();
+            assert_eq!(node.status, NodeStatus::Failed);
+            assert_eq!(
+                node.error_class,
+                Some(acpflow::state::ErrorClass::Permanent)
+            );
+            assert!(store.failure_resolution("flow:check").unwrap().is_none());
+        }
+        acpflow::recovery::scan(&store).unwrap();
+    }
 }
 #[tokio::test]
 async fn raw_side_effect_checkpoint_survives_death_before_derived_progress() {
@@ -689,7 +759,7 @@ fn concurrent_store_open_serializes_wal_bootstrap_and_migration() {
         assert_eq!(
             sql.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                 .unwrap(),
-            7
+            9
         );
     }
 }

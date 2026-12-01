@@ -1,5 +1,6 @@
 /target/
 /.acpflow/
+.acpflow-agent-lifetimes/
 /.verify-evidence/
 .env
 .env.*

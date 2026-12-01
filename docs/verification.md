@@ -1,11 +1,96 @@
 # Verification scope
 
+## Current merge candidate
+
+This candidate includes the engine-core additions and authenticated metering
+reads described in the Unreleased changelog. It is prepared locally for review;
+preparation does not mean that it has been pushed, merged, tagged or published.
+
+The frozen Engine source for this candidate is 53ee1b7. Its complete Windows
+native default execution recorded 511 passed, zero failed and 20 ignored across
+77 executed programs. Ignored tests remain unexecuted. The new read-only
+snapshot API retains full authentication before the callback and private-cache
+retirement on success, error and unwinding; Windows, Linux and macOS each have
+33 independently checked targeted passes for its Engine/application integration.
+
+The current Linux native-filesystem default-suite qualification at `b94359e`
+covers all 77 test programs: 459 passed, zero failed and ten ignored, plus an
+actual zero-case documentation test run. Source and all producer/deployed ELF
+identities were independently checked. Programs run serially as an ordinary
+user in private containment domains. Default workers and test-hook workers are
+distinct and retain their original bytes, features, limits and assertions.
+
+This is complete coverage assembled from three non-overlapping groups of
+13, 44 and 20 successful programs, rather than one uninterrupted Cargo test
+invocation. Two deployment preparation failures are retained: a missing Rust
+compiler environment and a missing original helper basename. A program that
+failed preparation was rerun in full; its earlier passing prefix was not used.
+
+An earlier Linux default attempt stopped with 197 passed, one failed and one
+ignored: `numeric_secret_output_remains_permanent` expected a permanent
+secret-output error and observed a lost lease. Its original cause remains
+unproven. The current complete nine-case program passes without weakening that
+assertion. The new qualification does not rewrite the old failure, prove that
+it was environmental, or guarantee behavior on arbitrary mounted filesystems
+or under arbitrary scheduling delays. No correctness waiver is claimed.
+
+On the tested arm64 Mac, native cancellation, approval regrant and the two-child
+fan-out completed in the application integration checks. A subsequent separate
+secret-Code run exhausted its unchanged 500ms execution allowance, leaving the
+combined audit-export qualification incomplete. This is not a full macOS pass
+and does not establish compatibility with arbitrary VM profiles or runtimes.
+
+A separate current macOS full Engine execution recorded 470 passed, one failed
+and 14 ignored. The unresolved protocol-terminal qualification observed ECHILD
+while checking an unreaped-child exit witness; the original exact exit and typed
+outcome assertions remain unchanged. A separately scoped application fixture
+passed after aligning its environment allowlist with the officially qualified
+VM profile, including two secret-Agent children and its Code review. That pass
+does not replace the older native secret-Code failure or certify all macOS
+business checks. Local diagnosis has stopped under the bounded-attempt policy.
+
+Required remote default checks on Windows, Linux and macOS, plus the public
+boundary gate, have not qualified this candidate. Historical runner-startup
+refusals do not establish the current account state or a code failure. Full
+all-features checks remain informational nightly checks under CI-AF-01.
+
+## Historical and platform-specific evidence
+
 This is an early developer release, not a completed visual workflow product or a production support commitment. The codebase includes deterministic fault-injection tests and separately qualified real-runtime scenarios. Historical acceptance is evidence for its specific build and platform; the current Actions run determines the current platform check result.
 
 The initial import covers the M1 engine and the subsequent approval/outbox, JavaScript sandbox, fan-out and bounded-loop additions. Independent verification covered event replay, frozen definitions, migration preservation, permission decisions, cancellation races, session ownership, sandbox resource controls and aggregation without double-counting.
 
-The latest Windows acceptance included both routing paths, two forced-stop recovery boundaries, Agent-to-code/fan-out and two-round Agent/code-review examples. A continuous 100-instance run succeeded: 49 normal development paths, 50 normal rejection paths and one permitted extraction-fallback rejection; 161265 events, 249 nodes and 149 actual Agent turns were independently recalculated. Costs were unknown. Empty observed-live-process lists do not establish a complete final state for every possible descendant.
+The closed M2 1.3 Windows acceptance included both routing paths, two forced-stop recovery boundaries, Agent-to-code/fan-out and two-round Agent/code-review examples. That historical build's continuous 100-instance run succeeded: 49 normal development paths, 50 normal rejection paths and one permitted extraction-fallback rejection; 161265 events, 249 nodes and 149 actual Agent turns were independently recalculated. Costs were unknown. This historical result does not certify a later working tree. Empty observed-live-process lists do not establish a complete final state for every possible descendant.
 
-Ordinary Windows CI excludes eight timing-sensitive qualification cases; ignored tests are not passes. Auxiliary child-process actors and historical-database qualifications may also be listed as ignored by ordinary test discovery. Historical fixtures are not shipped as customer execution data. See [code-node limitations](m2-1.2.md).
+Ordinary Windows CI retains the original eight timing-sensitive qualification cases and separately isolates T-14: success within the unchanged 3000ms limit for a newly copied Unicode/space-path worker. This candidate has not obtained T-14 qualification; only historical positive records exist, and no unique environmental cause is proven. There are now nine Windows qualification cases; ignored tests are not passes, and hard resource, memory and cleanup assertions remain mandatory. Auxiliary child-process actors and historical-database qualifications may also be listed as ignored by ordinary test discovery. Historical fixtures are not shipped as customer execution data. See [code-node limitations](m2-1.2.md).
+
+On Linux, two binding/restart tests require an explicitly administrator-delegated cgroup root through `ACPFLOW_TEST_AGENT_CGROUP_ROOT`. Ordinary test discovery lists these capability-required cases as ignored; they must be run explicitly in that environment before claiming their positive binding/restart coverage. They are distinct from timing qualifications and child-process actors. A passing no-capability refusal test does not establish these positive assertions or actual Agent execution. See [platform requirements](secrets.md).
 
 No current test result guarantees arbitrary host latency, exactly-once Agent side effects, containment of Agent-native tools, complete recognition of derived secrets, or compatibility of every external runtime. Follow [SECURITY](../SECURITY.md) and run the current platform checks before deployment.
+
+On arm64 macOS, secret-Agent execution needs an explicit officially qualified
+fixed VM deployment. Ordinary `cargo test` cannot create that capability.
+The two host-executable binding/restart fixtures compile only for Windows/Linux;
+Mac binding metadata and real guest compound/lifecycle tests are qualified
+separately on the actual machine. Those scenarios are not claimed to reproduce
+every original restart interleaving. Refusal, static-format or ordinary-Cargo
+success never certifies the VM lifecycle, an arbitrary runtime profile, or a
+whole platform acceptance. See [platform setup](secrets.md).
+
+Local engine-core records for `c06b57a` and the nonbehavioral Mac lint follow-up
+`4bf34fe` include Windows GNU default 493 passed / 20 ignored and all-features
+594 passed / 32 ignored, plus arm64 macOS default 450 passed / 14 ignored and
+all-features 527 passed / 18 ignored. All these runs had zero failed tests.
+Mac lint, format and package checks passed after the two source-only lint
+adjustments; their no-behavior source bridge associates the prior full runs,
+without claiming that old programs executed changed bytes. Rust 1.89 compiled
+all 80 Mac all-features executable targets; that is compile evidence, not
+execution of those targets with that toolchain.
+
+Separate deterministic Mac checks combine real SQLite authority with the
+production send core and synthetic native metadata. They do not replace the
+separately qualified live-VM, cancellation and cold-recovery scenarios. None of
+these local records certifies every crash window, external profile, runtime or
+current Actions build. Ignored qualifications, actors and historical fixtures
+are not passes. The complete M2 visual product and remote-CI milestone remain
+open.

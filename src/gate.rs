@@ -414,6 +414,9 @@ impl Expression {
         walk(&self.0, &mut out);
         out
     }
+    pub(crate) fn evaluate(&self, source: &Value) -> Option<bool> {
+        self.0.eval(source)
+    }
     pub fn matches(&self, source: &Value) -> bool {
         self.0.eval(source) == Some(true)
     }
