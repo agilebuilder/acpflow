@@ -35,6 +35,33 @@ struct SpawnCancellation {
     stop: CancellationToken,
     armed: bool,
 }
+
+// The original single Ready deadline, factored for deterministic clock tests.
+pub(super) async fn wait_ready<T>(
+    receiver: oneshot::Receiver<T>,
+) -> std::result::Result<T, super::diagnostic::Category> {
+    match tokio::time::timeout(Duration::from_secs(30), receiver).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) => Err(super::diagnostic::Category::LocalReadyClosed),
+        Err(_) => Err(super::diagnostic::Category::LocalReadyTimeout),
+    }
+}
+
+// Same post-cleanup machine write; a failed native finish must never call it.
+pub(super) fn emit_exit(
+    native_cleanup: bool,
+    pid: u32,
+    diagnostic: &super::diagnostic::Diagnostic,
+    sink: &EventSink,
+) {
+    if native_cleanup {
+        let mut payload = json!({"pid":pid});
+        if let Ok(diagnostic) = diagnostic.payload() {
+            payload["connection_diagnostic"] = diagnostic;
+        }
+        let _ = sink("process_exit", payload);
+    }
+}
 impl Drop for SpawnCancellation {
     fn drop(&mut self) {
         if self.armed {
@@ -141,6 +168,8 @@ async fn spawn_inner(
     context: Option<Arc<super::injected::Context>>,
 ) -> Result<Session> {
     let callbacks = context.as_ref().map(|context| context.scope.clone());
+    let connection_id = uuid::Uuid::new_v4();
+    let diagnostic_sink = sink.clone();
     let exit_sink = sink.clone();
     let sink = callbacks
         .as_ref()
@@ -250,6 +279,8 @@ async fn spawn_inner(
     let read_scope = callbacks.clone();
     let write_scope = callbacks.clone();
     tokio::spawn(async move {
+        let initialized = Arc::new(AtomicBool::new(false));
+        let initialized_request = initialized.clone();
         let connection = Client
             .v1()
             .on_receive_notification(
@@ -404,16 +435,21 @@ async fn spawn_inner(
                             .write_text_file(write_capable)),
                     );
                     cx.send_request(init).block_task().await?;
+                    initialized_request.store(true, Ordering::Release);
                     let _ = ready_tx.send(cx.clone());
                     foreground_stop.cancelled().await;
                     Ok(())
                 },
             );
-        tokio::select! {
-            _=connection=>{},
-            _=process.wait()=>{driver_stop.cancel();},
-            _=driver_stop.cancelled()=>{},
-        }
+        let owner_diagnostic = tokio::select! {
+            result=connection=>super::diagnostic::Diagnostic::connection(
+                &connection_id, initialized.load(Ordering::Acquire), result),
+            result=process.wait()=>{
+                driver_stop.cancel();
+                super::diagnostic::Diagnostic::wait(&connection_id, &result)
+            },
+            _=driver_stop.cancelled()=>super::diagnostic::Diagnostic::stop(&connection_id),
+        };
         driver_dead.store(true, Ordering::Release);
         let native_cleanup = match process {
             #[cfg(target_os = "macos")]
@@ -468,20 +504,30 @@ async fn spawn_inner(
             drain.abort();
             let _ = drain.await;
         }
-        if native_cleanup {
-            let _ = exit_sink("process_exit", json!({"pid":pid}));
-        }
+        emit_exit(native_cleanup, pid, &owner_diagnostic, &exit_sink);
         driver_exited.cancel();
     });
-    let cx = match tokio::time::timeout(Duration::from_secs(30), ready_rx).await {
-        Ok(Ok(cx)) => cx,
-        _ => {
+    let cx = match wait_ready(ready_rx).await {
+        Ok(cx) => cx,
+        Err(category) => {
+            let diagnostic = super::diagnostic::Diagnostic::local(
+                &connection_id,
+                super::diagnostic::Phase::InitializeReady,
+                category,
+            );
             stop.cancel();
             exited.cancelled().await;
+            super::diagnostic::resolve(
+                &capture,
+                callbacks.as_ref(),
+                &diagnostic_sink,
+                Some(&diagnostic),
+            )?;
             return Err(Error::Agent);
         }
     };
     let session = Session {
+        connection_id,
         #[cfg(feature = "test-hooks")]
         suspend_completed_response: AtomicBool::new(false),
         suspension_state: std::sync::atomic::AtomicU8::new(0),

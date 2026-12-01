@@ -529,6 +529,38 @@ pub(crate) fn append_uncommitted(
             payload[*key] = value.clone();
         }
     }
+    // Only the closed diagnostic DTO is exempt. No free-form field, sibling
+    // body or same-named Agent/session_update metadata gains an exemption.
+    if new.kind == "agent_connection_diagnostic" {
+        let mut original = new.payload.clone();
+        if let Some(map) = original.as_object_mut() {
+            map.remove("attempt");
+            map.remove("turn_id");
+        }
+        if let Some(control) = crate::acp::diagnostic::control_payload(&original) {
+            for (key, value) in control.as_object().ok_or(Error::Storage)? {
+                payload[key] = value.clone();
+            }
+            if let Some(attempt) = new.payload.get("attempt").and_then(Value::as_u64)
+                && attempt > 0
+                && attempt <= u32::MAX as u64
+            {
+                payload["attempt"] = json!(attempt);
+            }
+            if let Some(turn) = new.payload.get("turn_id").and_then(Value::as_str)
+                && uuid::Uuid::parse_str(turn).is_ok_and(|id| id.to_string() == turn)
+            {
+                payload["turn_id"] = json!(turn);
+            }
+        }
+    } else if new.kind == "process_exit"
+        && let Some(control) = new
+            .payload
+            .get("connection_diagnostic")
+            .and_then(crate::acp::diagnostic::control_payload)
+    {
+        payload["connection_diagnostic"] = control;
+    }
     // Restore only the engine's exact nested routing references. Free text
     // beside these fields, and same-named Agent/schema metadata, stays masked.
     if new.kind == "EdgeSelected"
@@ -1550,6 +1582,7 @@ impl Store {
             "node_progress",
             "process_spawned",
             "process_exit",
+            "agent_connection_diagnostic",
             "session_resume",
             "prompt_dispatch",
             "recovery",

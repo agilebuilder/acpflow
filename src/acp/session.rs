@@ -62,6 +62,7 @@ pub(crate) struct Capture {
 }
 
 pub struct Session {
+    pub(crate) connection_id: uuid::Uuid,
     pub(crate) callbacks: Option<Arc<super::callback_scope::Scope>>,
     pub(crate) native_nonce: Option<String>,
     #[cfg(target_os = "macos")]
@@ -126,6 +127,7 @@ impl Session {
         sink: EventSink,
         ready: SessionReady,
     ) -> Result<String> {
+        let diagnostic_sink = sink.clone();
         let _foreground = self
             .callbacks
             .as_ref()
@@ -165,6 +167,7 @@ impl Session {
             id: resume.map(str::to_string),
             armed: true,
         };
+        let mut diagnostic = None;
         let operation = async {
             if let Some(id) = resume {
                 let coordination = session_lock(&self.namespace, id, true)?;
@@ -181,10 +184,13 @@ impl Session {
                         Ok((id.to_string(), coordination.clone()))
                     }
                     Err(e) => {
-                        let code = serde_json::to_value(&e)
-                            .ok()
-                            .and_then(|v| v["code"].as_i64());
-                        if code == Some(-32002) || code == Some(-32601) {
+                        diagnostic = Some(super::diagnostic::Diagnostic::rpc(
+                            &self.connection_id,
+                            super::diagnostic::Phase::ResumeSession,
+                            &e,
+                        ));
+                        let code = e.code.value();
+                        if code == -32002 || code == -32601 {
                             Err(Error::SessionUnavailable)
                         } else {
                             Err(Error::Agent)
@@ -196,7 +202,14 @@ impl Session {
                     .send_request(NewSessionRequest::new(&self.workspace))
                     .block_task()
                     .await
-                    .map_err(|_| Error::Agent)
+                    .map_err(|error| {
+                        diagnostic = Some(super::diagnostic::Diagnostic::rpc(
+                            &self.connection_id,
+                            super::diagnostic::Phase::NewSession,
+                            &error,
+                        ));
+                        Error::Agent
+                    })
                     .and_then(|r| {
                         let id = r.session_id.to_string();
                         let coordination = session_lock(&self.namespace, &id, false)?;
@@ -212,8 +225,12 @@ impl Session {
                 return Err(Error::AgentTimeout);
             }
         };
-        let failure = self.capture.lock().unwrap().failure.take();
-        if let Some(error) = failure {
+        if let Err(error) = super::diagnostic::resolve(
+            &self.capture,
+            self.callbacks.as_ref(),
+            &diagnostic_sink,
+            diagnostic.as_ref(),
+        ) {
             self.stop.cancel();
             return Err(error);
         }
@@ -241,6 +258,7 @@ impl Session {
         cancel: CancellationToken,
         timeout: Duration,
     ) -> Result<Turn> {
+        let diagnostic_sink = sink.clone();
         let _foreground = self
             .callbacks
             .as_ref()
@@ -306,10 +324,15 @@ impl Session {
             ))
             .block_task();
         tokio::pin!(request);
+        let mut diagnostic = None;
         let (outcome, request_finished) = tokio::select! {
             biased;
             _=suspension.cancelled()=>(Err(Error::AwaitingHuman),false),
-            response=&mut request=>(response.map_err(|_|Error::Agent),true),
+            response=&mut request=>(response.map_err(|error| {
+                diagnostic = Some(super::diagnostic::Diagnostic::rpc(
+                    &self.connection_id, super::diagnostic::Phase::Prompt, &error));
+                Error::Agent
+            }),true),
             _=cancel.cancelled()=>(Err(Error::AgentCancelled),false),
             _=tokio::time::sleep_until(deadline)=>(Err(Error::AgentTimeout),false),
         };
@@ -323,6 +346,7 @@ impl Session {
         }
         let mut cancelled_usage = None;
         let outcome = if suspension.is_cancelled() {
+            diagnostic = None;
             if let Ok(response) = outcome {
                 cancelled_usage = serde_json::to_value(response).ok();
             }
@@ -357,10 +381,12 @@ impl Session {
         }
         self.capture.lock().unwrap().accumulate = false;
         *self.last_used.lock().unwrap() = Instant::now();
-        let failure = self.capture.lock().unwrap().failure.take();
-        if let Some(error) = failure {
-            return Err(error);
-        }
+        super::diagnostic::resolve(
+            &self.capture,
+            self.callbacks.as_ref(),
+            &diagnostic_sink,
+            diagnostic.as_ref(),
+        )?;
         let response = match outcome {
             Ok(r) => r,
             Err(e) => {

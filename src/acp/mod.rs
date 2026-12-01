@@ -1,6 +1,7 @@
 //! Official ACP SDK transport, pooled processes and session coordination.
 pub(crate) mod callback_scope;
 mod client;
+pub(crate) mod diagnostic;
 pub(crate) mod injected;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_injected;

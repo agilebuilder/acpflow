@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Add bounded, typed Agent connection diagnostics at failed RPC/Ready boundaries
+  and the existing process-exit event. Preserve callback error precedence,
+  closed-scope fences, retry/cancel rules and native cleanup order. Raw error
+  bodies, stderr, process arguments/environment and their hashes are excluded.
+- Verify trusted SDK error origins, controlled Ready deadlines, delivery races
+  and exact metadata redaction exemptions with independent regression fixtures.
+  Resolve the actual Python interpreter for EOF fixtures; retain the original
+  peer and success/error assertions instead of testing a launcher alias.
+
 - Align native test premises with the approved execution contract: explicitly
   expired dispatch inputs do not qualify as successful Ready positives; the
   original eight-sample bound and all success assertions remain.

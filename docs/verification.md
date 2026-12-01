@@ -240,3 +240,28 @@ designs execute as 14 harness cases because the six event controls are compiled
 in two integration targets. Local affected34/0 and final scoped V5 rerun14/0,
 fmt/Clippy and independent source/actual review pass. This exact source still
 requires the full mandatory remote matrix before main merge.
+
+
+## Bounded connection diagnostics (v1)
+
+New failed Prompt/New/Resume operations can record an
+`agent_connection_diagnostic` event. Ready closure/timeout is separate from a
+received RPC error. The existing `process_exit` event can contain a nested
+`connection_diagnostic` after its original cleanup path. Inspect them through
+the normal event interface; no extra logging switch is required.
+
+Descriptors contain only a fresh Engine connection UUID, finite phase/category,
+allowlisted typed RPC code, selected owner branch and available wait outcome.
+Native exit code remains null where the held wait exposes only Result<()>.
+No SDK message/data, raw Runtime stderr, process arguments/environment, wire
+session identifiers, business body or fingerprint of those values is recorded.
+A peer cannot claim a trusted local SDK origin through its error data.
+
+Use connection_id to correlate a reused Session. Its exit sink retains the
+original spawn attempt; it is not relabelled as the latest turn. A selected stop
+branch does not prove causal ordering against simultaneously ready branches.
+Missing evidence remains unavailable. Closing a callback scope suppresses new
+foreground diagnostic work rather than reopening permission or changing the
+original operation result; admitted storage failures remain real errors.
+These observations do not change execution limits, budgets, retries, cancellation,
+permissions, callback drain, native retirement or secret-pin release.
