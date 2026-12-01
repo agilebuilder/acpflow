@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Separate CI-Q-WIN-06 finite-success qualification from mandatory default
+  callback lifetime, held identity completion and standalone credit conservation.
+  Retain original strict mode5 and limits; production behavior is unchanged.
+
 - Separate CI-Q-MAC-02 one-owned protocol delivery qualification from mandatory
   complete-frame classification and Engine permanent-decision/credit checks.
   Preserve the original strict body and red, limits and production behavior.

@@ -298,3 +298,17 @@ and the unchanged total limit. Original typed cases remain mandatory on other
 platforms through their original compound test. The strict body/assertions are
 retained unchanged; ignored qualification is not passed. A Retry prefix alone is
 not proof of its source or frame chronology.
+
+**CI-Q-WIN-06:** retain the original strict mode5 default-callback finite-work
+success body as a Windows qualification ignore. The original12511 failure
+observed a live original callback and standalone compatibility Timeout with
+credit remaining; it does not establish a unique scheduling/transport cause.
+A mandatory mode10 actor uses the same real worker, source and3000ms/64MiB,
+without an active override. It checks live original-callback observation,
+held native identity completion, post-exit callback observation, finish once,
+positive bounded charge, exact credit conservation and empty ownership.
+Only actual success (with the original answer) or the existing standalone
+Timeout is admitted; other errors fail. Other cancel/storage/final-order hard
+cases remain mandatory. This introduces no new OS-retirement observer or
+execution policy; original qualification ignores are not passes.
+

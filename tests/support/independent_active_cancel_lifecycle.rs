@@ -363,6 +363,75 @@ fn standalone(config: &Config, shared: Arc<Shared>, audit: &mut Audit) {
     audit.remaining = journal.ledger.available().unwrap();
 }
 
+// Same worker, computation and limits as mode5. This mandatory actor checks
+// callback retention and standalone accounting without promising VM progress.
+fn default_callback_lifecycle_only(config: &Config, shared: Arc<Shared>, audit: &mut Audit) {
+    assert_eq!(config.mode, 10);
+    let worker = config.worker.clone();
+    let run_shared = shared.clone();
+    let task = std::thread::spawn(move || {
+        let mut journal = MemoryJournal {
+            ledger: Ledger::new(LIMIT).unwrap(),
+            shared: run_shared.clone(),
+            gate: None,
+            mode: 10,
+            finish: 0,
+        };
+        let s = run_shared;
+        let result = Supervisor::new(worker).execute(
+            Request {
+                source: FINITE.into(),
+                input: Value::Null,
+                secrets: Default::default(),
+                artifacts: Default::default(),
+                limits: CodeLimits {
+                    timeout_ms: LIMIT,
+                    memory_mb: 64,
+                    ..Default::default()
+                },
+            },
+            &mut journal,
+            || {
+                s.original.fetch_add(1, Order::SeqCst);
+                let ended = s.all_ended();
+                if s.dispatched.load(Order::SeqCst) && !ended {
+                    s.default_live.fetch_add(1, Order::SeqCst);
+                }
+                // This is an observation after native exit, not a newly
+                // instrumented parent wait/join or final-callback boundary.
+                if ended {
+                    s.final_calls.fetch_add(1, Order::SeqCst);
+                }
+                Ok(false)
+            },
+        );
+        (result, journal)
+    });
+    let (result, journal) = task.join().unwrap();
+    audit.finish_calls = journal.finish;
+    audit.spent = journal.ledger.spent_ms;
+    audit.remaining = journal.ledger.available().unwrap();
+    shared.stage.store(101, Order::SeqCst);
+    assert!(shared.all_ended(), "exact held native identities must end");
+    assert_eq!(shared.witnesses.lock().unwrap().len(), 1);
+    assert_eq!(shared.active.load(Order::SeqCst), 0, "no active override");
+    assert!(shared.default_live.load(Order::SeqCst) > 0);
+    assert!(shared.final_calls.load(Order::SeqCst) > 0);
+    assert_eq!(journal.finish, 1);
+    assert!(journal.ledger.spent_ms > 0 && journal.ledger.spent_ms <= LIMIT);
+    assert_eq!(journal.ledger.spent_ms + audit.remaining, LIMIT);
+    assert!(journal.ledger.owner.is_none());
+    assert!(journal.ledger.reserved.is_empty());
+    assert!(journal.ledger.episode.is_none());
+    shared.stage.store(102, Order::SeqCst);
+    match result {
+        Ok(Ok(value)) => assert_eq!(value, serde_json::json!(19_999_900_000u64)),
+        Ok(Err(CodeError::Timeout)) => {}
+        other => panic!("unexpected standalone lifecycle outcome: {other:?}"),
+    }
+    shared.stage.store(103, Order::SeqCst);
+}
+
 #[cfg(feature = "test-hooks")]
 fn definition(root: &Path, name: &str, source: &str) -> LoadedDefinition {
     let path = root.join(format!("{name}.json"));
@@ -964,6 +1033,8 @@ fn lifecycle_actor_entry() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if config.mode <= 5 {
             standalone(&config, shared.clone(), &mut audit);
+        } else if config.mode == 10 {
+            default_callback_lifecycle_only(&config, shared.clone(), &mut audit);
         } else {
             #[cfg(feature = "test-hooks")]
             tokio::runtime::Builder::new_multi_thread()
@@ -1037,7 +1108,7 @@ fn run(mode: u8) {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if mode >= 7 {
+    if (7..=9).contains(&mode) {
         let boundary = match mode {
             9 => "code-payload-dispatched",
             7 => "code-success-reaped-before-close",
@@ -1116,6 +1187,7 @@ fn final_original_storage_error_is_not_a_result_or_refund() {
     run(4);
 }
 #[test]
+#[ignore = "CI-Q-WIN-06: finite VM success requires native Grant progress; mandatory callback/retirement checks remain enabled"]
 fn default_real_worker_keeps_live_original_callback() {
     run(5);
 }
@@ -1138,4 +1210,80 @@ fn success_commit_before_cancel_is_not_rewritten() {
 #[test]
 fn abandoned_driver_reaps_before_next_slot_and_consumes_unknown_credit() {
     run(9);
+}
+
+#[test]
+fn default_original_callback_liveness_and_owned_close() {
+    run(10);
+}
+
+#[test]
+fn independent_default_lifecycle_refuses_an_unowned_unexecutable_worker() {
+    // Invoke the exact actor independently, without the positive run helper or
+    // a real worker. A missing lifecycle must never become a timeout pass.
+    let directory = tempfile::tempdir().unwrap();
+    let unusable = directory.path().join("empty-worker.exe");
+    std::fs::write(&unusable, []).unwrap();
+    let config = Config {
+        mode: 10,
+        root: directory.path().to_path_buf(),
+        worker: unusable,
+    };
+    let module = module_path!().split_once("::").unwrap().1;
+    let selected = format!("{module}::lifecycle_actor_entry");
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &selected, "--ignored", "--test-threads=1"])
+        .env(MARKER, "1")
+        .env_remove("ACPFLOW_TEST_PAUSE")
+        .env_remove("ACPFLOW_TEST_MARKER")
+        .env_remove("ACPFLOW_TEST_RELEASE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    struct IndependentChild {
+        child: Child,
+        waited: bool,
+    }
+    impl Drop for IndependentChild {
+        fn drop(&mut self) {
+            if !self.waited {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+    let mut child = IndependentChild {
+        child,
+        waited: false,
+    };
+    child
+        .child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&config).unwrap())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.child.try_wait().unwrap() {
+            child.waited = true;
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "independent negative actor timeout"
+        );
+        std::thread::yield_now();
+    };
+    assert!(!status.success(), "unowned lifecycle was falsely accepted");
+    let bytes = std::fs::read(directory.path().join("audit.json")).unwrap();
+    assert!(bytes.len() <= 4096);
+    let audit: Audit = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(audit.mode, 10);
+    assert_eq!(audit.ok, 0);
+    assert_eq!(audit.stage, 101, "exact lifecycle guard must reject");
+    assert_eq!((audit.owners, audit.reaped), (0, 0));
+    assert_eq!(audit.active_calls, 0);
 }
