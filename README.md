@@ -132,6 +132,14 @@ require exact accounting, bounded outstanding grants, one worker, native exit,
 and complete owner/reservation retirement, including an unignored native timeout
 conservation test. No unspent time is charged as consumed.
 
+**CI-Q-WIN-03:** the 900KB frozen-schema standalone success qualification is
+also an explicit Windows ignore, retaining its complete original body and local,
+focused-hosted and full-hosted passing signatures. Other hosted attempts lose
+a short lease with credit left; their cause remains unresolved. Schema enforcement,
+resource ceilings, grant accounting and native retirement remain mandatory.
+Secret privacy checks permit legitimate repeated resolution only at the same
+frozen revision; all persistence and leak assertions still run.
+
 As observed on 2026-11-23, historical [44418535570](https://github.com/agilebuilder/acpflow/actions/runs/44418535570) succeeded on `2c55396`, but latest observed [45076319759](https://github.com/agilebuilder/acpflow/actions/runs/45076319759) failed its Windows AF test step. These old-revision job/step observations are not current-revision raw test counts or a diagnosed cause. Release qualification remains open. The original eight Windows timing qualifications and separate T-14 remain declared limitations; ignored tests do not count as passes. Local acceptance scopes/source associations are in the verification guide.
 
 ## Language and releases

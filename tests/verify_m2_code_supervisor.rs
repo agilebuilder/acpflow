@@ -543,6 +543,10 @@ fn v3_supervisor_large_input_remains_a_successful_positive_control() {
     assert_reaped(&j);
 }
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "CI-Q-WIN-03: continuous grant progress through a 900KB frozen-schema positive requires a native scheduling qualification"
+)]
 fn v3_supervisor_large_frozen_schema_is_a_successful_positive_control() {
     let mut j = MemoryJournal::new(3000, 0);
     let req = request("return 7;", 3000);

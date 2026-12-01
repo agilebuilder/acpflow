@@ -7,7 +7,7 @@ reads described in the Unreleased changelog. It is prepared locally for review;
 preparation does not mean that it has been pushed, merged, tagged or published.
 
 Production code remains based on `53ee1b7`; the reviewed CI/fixture
-qualification source is `28f278a`. The complete Windows native default run
+qualification source is `476829f`. The complete Windows native default run
 on `53ee1b7` recorded 511 passed, zero failed and 20 ignored across
 77 executed programs. Ignored tests remain unexecuted. The new read-only
 snapshot API retains full authentication before the callback and private-cache
@@ -164,3 +164,26 @@ these local records certifies every crash window, external profile, runtime or
 current Actions build. Ignored qualifications, actors and historical fixtures
 are not passes. The complete M2 visual product and remote-CI milestone remain
 open.
+
+## Windows qualification and frozen-revision follow-up
+
+Full candidate739ed110 completes macOS476/0/15 and Linux465/0/10.
+Windows completes514/2/22: the schema success positive expires early and the
+privacy fixture rejects repeated resolution of the same frozen revision before
+its later scans. The latter failure is not evidence of persisted secret leakage.
+The approved execution contract allows trusted lease-loss recomputation with
+the same frozen revision. The corrected fixture checks every resolution and
+retains all six variants, retirement and original four-table privacy scans.
+Its complete local execution and the mandatory frozen-schema/input-limit case
+each pass; independent source and actual-result review clears blocker/major.
+
+CI-Q-WIN-03 applies only to the original900KB continuous-grant success positive
+on Windows. Its full body and resource limits are unchanged; it remains enabled
+on Linux/macOS. Original passing signatures include focused Windows46607096461
+and full candidate63118e0 Windows510/0/22. No unique cause is claimed for earlier
+host-scheduling/lease failures. Mandatory schema enforcement, privacy, native
+cleanup and bounded-grant accounting are not waived. The default callback
+lifecycle case passes both recent complete Windows matrices and the focused
+stage127 run; its old failure remains preserved without a production-fix claim.
+
+This exact candidate still requires its complete mandatory matrix before merge.

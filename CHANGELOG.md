@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Classify CI-Q-WIN-03: the unchanged 900KB schema success positive requires
+  continuous grant progress and is ignored on Windows shared runners. Preserve
+  its native passing signatures; mandatory schema enforcement, grant bounds,
+  cleanup, accounting and privacy checks remain enabled.
+- Permit trusted lease-loss recomputation in the secret privacy fixture while
+  requiring every resolution to use exactly the frozen name and revision.
+  Keep all six secret variants and original persistence/privacy assertions.
+  Production code and resource limits do not change.
+
 - Anchor the native capacity fixture's grant schedule to its captured Ready
   timestamp. Its unchanged 4MiB/exit72 oracle passes focused Linux execution.
 - Correct the native timeout test to the existing confirmed-reap refund formula

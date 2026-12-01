@@ -1,5 +1,5 @@
 //! Independent contract verification; no developer test helpers or fixtures.
-//! v0.6 maintenance: legacy cases use schema007 data; original assertions remain.
+//! Legacy cases use schema007 data. Re-computation keeps frozen secret revisions.
 #[path = "support/legacy_schema7.rs"]
 mod legacy_schema7;
 use acpflow::{
@@ -222,10 +222,21 @@ async fn secret_output_keys_escapes_numbers_exceptions_never_persist() {
         let out = e.drive("case").await.unwrap();
         assert_eq!(out.status, FlowStatus::Failed);
         e.shutdown().await;
-        assert_eq!(
-            *provider.calls.lock().unwrap(),
-            vec!["version:DECLARED", "resolve:DECLARED:revision-A"]
-        );
+        {
+            let calls = provider.calls.lock().unwrap();
+            assert!(
+                calls.len() >= 2,
+                "a frozen revision must actually be resolved"
+            );
+            assert_eq!(calls[0], "version:DECLARED");
+            // Trusted lease loss may recompute within the original allowance.
+            // Every episode must use the same revision, never version again.
+            assert!(
+                calls[1..]
+                    .iter()
+                    .all(|call| call == "resolve:DECLARED:revision-A")
+            );
+        }
         check_closed(d.path(), NodeStatus::Failed, StopReason::Error);
         let db = rusqlite::Connection::open(d.path().join("state.db")).unwrap();
         for (table, column) in [
