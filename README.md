@@ -140,6 +140,13 @@ resource ceilings, grant accounting and native retirement remain mandatory.
 Secret privacy checks permit legitimate repeated resolution only at the same
 frozen revision; all persistence and leak assertions still run.
 
+**CI-Q-WIN-04/05:** native Ready/subsequent-Grant and 900KB interleaved-payload
+success are explicit Windows qualification ignores with unchanged bodies, limits
+and strict local passing signatures on `6443c7e`. Hosted delivery versus Grant
+continuity remains unresolved. Other platforms retain these positives; hard
+expiry, protocol, accounting, privacy and native retirement remain mandatory.
+Ignored qualifications are not passes. See the verification guide for scope.
+
 As observed on 2026-11-23, historical [44418535570](https://github.com/agilebuilder/acpflow/actions/runs/44418535570) succeeded on `2c55396`, but latest observed [45076319759](https://github.com/agilebuilder/acpflow/actions/runs/45076319759) failed its Windows AF test step. These old-revision job/step observations are not current-revision raw test counts or a diagnosed cause. Release qualification remains open. The original eight Windows timing qualifications and separate T-14 remain declared limitations; ignored tests do not count as passes. Local acceptance scopes/source associations are in the verification guide.
 
 ## Language and releases

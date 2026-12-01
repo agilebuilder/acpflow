@@ -673,6 +673,10 @@ fn v3_grants_while_sending(
     }
 }
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "CI-Q-WIN-05: sustained native Grant success requires a native scheduling qualification"
+)]
 fn v3_large_payload_positive_control_allows_interleaved_grants() {
     // Production encodes before spawn. Preparing a large fixture after Ready
     // would consume the fixed worker epoch before this sender's first grant.

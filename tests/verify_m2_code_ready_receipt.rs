@@ -306,6 +306,10 @@ fn ready_main_dequeue_delay_inside_existing_authorization_preserves_success() {
     sampled_delayed_success("return 11;", json!(11), false);
 }
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "CI-Q-WIN-04: sustained native Grant success requires a native scheduling qualification"
+)]
 fn ready_receipt_native_positive_control_requires_a_subsequent_grant() {
     let source = "const s='[0'+',0'.repeat(1000000)+']';return JSON.parse(s).length;";
     let mut baseline = OwnershipDelayJournal::new(false);

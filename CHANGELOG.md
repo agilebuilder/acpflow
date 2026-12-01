@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- CI-Q-WIN-04/05: explicitly isolate two Windows sustained-Grant success
+  qualifications (native Ready positive and 900KB payload streaming). Their
+  original bodies, assertions and limits remain unchanged; both passed locally
+  on the diagnostic candidate before isolation. Hosted delivery versus Grant
+  continuity remains unresolved. Hard expiry/protocol/accounting/retirement
+  checks remain mandatory. Ignored qualifications are not passes.
+
 - Add bounded, typed Agent connection diagnostics at failed RPC/Ready boundaries
   and the existing process-exit event. Preserve callback error precedence,
   closed-scope fences, retry/cancel rules and native cleanup order. Raw error

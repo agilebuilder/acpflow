@@ -265,3 +265,21 @@ foreground diagnostic work rather than reopening permission or changing the
 original operation result; admitted storage failures remain real errors.
 These observations do not change execution limits, budgets, retries, cancellation,
 permissions, callback drain, native retirement or secret-pin release.
+
+## Windows sustained-Grant qualifications (CI-Q-WIN-04/05)
+
+The native Ready positive requiring a subsequent Grant and the 900KB payload
+positive requiring interleaved Grants are explicit Windows qualification ignores.
+Their complete original bodies, assertions and resource limits are retained.
+Both passed in the local default suite on diagnostic candidate `6443c7e`:
+564 passed, 0 failed, 23 pre-existing ignored. Hosted run46687617776 failed
+these two original positives; its source and logs remain retained. Ready ownership
+and dispatch were within their initial deadline; the later Timeout is not an
+expired-input fixture. Sender Grant authorization does not prove worker receipt.
+Delivery/scheduling versus Grant continuity remains unresolved; no unique host
+cause or production fix is claimed.
+
+Windows discovery gains two ignored qualifications, not two passes. Other
+platforms still execute these positives. Native lease expiry, parent EOF,
+malformed/order/nonce/commit controls, fixed resource ceilings, exact accounting,
+cancellation, secret custody and observed retirement remain mandatory.
