@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- CI-Q-WIN-01/02: separately declare the Windows large-input and continuous
+  full-budget native progress qualifications. Keep original bodies and local
+  passing signatures; shared-runner lease-loss causes remain unresolved.
+  An unignored native safety test requires exact accounting, one worker,
+  confirmed exit and full ledger retirement. No unspent budget is charged.
+
+- CI-Q-MAC-01: retain the duplicate-control timing qualification as an explicit
+  macOS ignore with an unchanged native local signature; ordinary discovery is
+  not a pass. Preserve its original test body, 200ms lease and exit assertions.
+  Use a trusted workspace directory for the root-retirement negative fixture.
+- Separate default-test compilation from execution within the existing bounded
+  platform job. Node budgets and mandatory resource/security checks are unchanged;
+  post-failure limit probes now require explicit opt-in.
+
 - Add authenticated actual-turn metering views for library consumers. Costs
   remain unknown unless an outer application supplies an explicit estimation
   policy; these views do not claim provider billing or model identity.

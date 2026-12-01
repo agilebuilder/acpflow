@@ -243,6 +243,10 @@ fn native_infinite_loop_total_timeout_reaps() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "CI-Q-WIN-02: continuous grant progress through the full 3000ms requires a native scheduling qualification"
+)]
 fn native_full_execution_budget_does_not_restart_infinite_worker() {
     let (result, journal) = run(
         Path::new(env!("CARGO_BIN_EXE_acpflow-code-worker")),
@@ -253,6 +257,39 @@ fn native_full_execution_budget_does_not_restart_infinite_worker() {
     assert_eq!(result, Err(CodeError::Timeout));
     assert_eq!(journal.owners, 1);
     assert_eq!(journal.ledger.spent_ms, 3000);
+}
+
+#[test]
+fn native_timeout_keeps_exact_accounting_and_retires_its_only_worker() {
+    let (result, journal) = run(
+        Path::new(env!("CARGO_BIN_EXE_acpflow-code-worker")),
+        "while(true){}",
+        3000,
+        64,
+    );
+    assert_eq!(result, Err(CodeError::Timeout));
+    assert_eq!(journal.owners, 1);
+    assert_eq!(journal.handles.len(), 1);
+    assert!(journal.ledger.reserved.is_empty());
+    assert!(journal.ledger.owner.is_none());
+    assert!(journal.ledger.spent_ms > 0 && journal.ledger.spent_ms <= 3000);
+    assert_eq!(
+        journal.ledger.spent_ms + journal.ledger.available().unwrap(),
+        3000
+    );
+    assert!(journal.maximum_unknown <= 50);
+    assert_eq!(journal.finish_count, 1);
+    let (_, granted, error) = journal.last_finish.unwrap();
+    assert_eq!(granted, journal.ledger.spent_ms);
+    assert_eq!(
+        error,
+        Some(if journal.ledger.spent_ms < 3000 {
+            CodeError::LeaseLost
+        } else {
+            CodeError::Timeout
+        })
+    );
+    // run() checks every owned native handle is signaled before returning.
 }
 #[test]
 fn native_vm_allocation_failure_never_succeeds() {

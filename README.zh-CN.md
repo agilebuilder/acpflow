@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-M1 和 M2 的 1.1–1.4 引擎阶段已完成本地验收。当前仍是开发者预览，画布、执行面板、管理台、密钥登记 UI、scheduler 和企业审计导出尚未实现。远端发布资格仍待完成，本地验收不代表任意 Actions 构建或外部 Runtime 已获资格。
+M1 和 M2 的 1.1–1.4 引擎阶段已有历史本地验收；当前仍是开发者预览，最新原生资格与限制见[验证范围](docs/verification.md)。外层产品已另行实现画布、执行面板、管理台、调度器和企业审计功能，它们不属于本引擎 crate，最终 M2 验收仍未完成。远端发布资格仍待完成，本地验收不代表任意 Actions 构建或外部 Runtime 已获资格。
 
 已支持 DAG、Agent/gate/approval/code、冻结输入、SQLite 事件与恢复、权限、独立 outbox、JS 沙箱、有界 fan_out/loop_region、on_failure、outputs 与本地密钥库核心。未知 YAML 字段会拒绝。
 
@@ -86,5 +86,9 @@ acpflow decide --db <state.db> --node <node-instance-id> --approve --comment "Re
 真实场景/100实例/强杀恢复命令见[英文主文档](README.md#acceptance-and-ci)。使用全新目录、配对二进制和哈希；探针只采 PID/创建身份，不采 argv/env，unknown 不算成功。Python 优化模式拒绝，count正、timeout有限正；recovery 需 test-hooks。这不承诺覆盖所有 Runtime/任意崩溃窗口。
 
 CI-AF-01：push/PR 检查三平台 default、fmt、Python、default Clippy/package 和边界；完整 AF 在 nightly 每日17:00 UTC，失败保持红灯。2026-11-23观察旧2c55396曾有44418535570成功，最近45076319759的 Windows AF test失败；旧任务元数据不代签当前候选，也未据此诊断根因。原八项时序资格及 T-14 保留声明，ignored 不算通过。
+
+CI-Q-MAC-01：Mac 重复控制帧调度资格在普通发现中标为 ignored，原测试体及额度保留。本机原生签名已通过；共享 runner 实际投递时已超过200ms租约。ignored 不算通过，其余授权、过期、协议及硬资源检查仍必过。default 测试编译与执行分设有界 CI 步骤，不修改节点额度。
+
+CI-Q-WIN-01/02：Windows 大输入成功与连续取得完整额度是单列的原生进展资格，保留原断言下的本机通过签名及完整测试体，以 Windows 条件标为 ignored。共享 runner 可能在总额度未用尽前失租；传输/调度与授权连续性两种原因尚未裁定。账本精确、有界在途授权、单 worker、真实退出及 owner/尾片完整退役仍必过，另有不忽略的原生超时守恒测试。不得把未用时间追记为已用。
 
 仓库仍 Private、publish=false；阶段关闭、Public、保护、tag、Release、crate 发布分别有门禁。见[贡献规范](CONTRIBUTING.md)、[安全说明](SECURITY.md)。英文为公开维护主文档，中文为配套入口；Unicode测试和用户内容保留多语言，历史/冻结数据/生产提示不作为普通文案覆盖翻译。

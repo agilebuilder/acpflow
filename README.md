@@ -6,7 +6,7 @@ A Rust workflow engine for session-level ACP agents. Deterministic control belon
 
 ## Status
 
-The M1 engine and M2 engine stages 1.1–1.4 have completed local acceptance. This is a developer preview, not the completed visual workflow product. The canvas, execution dashboard, management console, secret-registration UI, scheduler and enterprise audit export are not implemented yet. Remote release qualification remains open; local acceptance does not certify an Actions build or every external runtime.
+The M1 engine and M2 engine stages 1.1–1.4 have historical local acceptance. This is a developer preview; current native qualifications and limitations are described in [verification](docs/verification.md). The outer product has separate canvas, execution dashboard, management console, scheduler and enterprise audit implementations; they are outside this engine crate and their final M2 acceptance remains open. Remote release qualification remains open; local acceptance does not certify an Actions build or every external runtime.
 
 Implemented: DAG execution, Agent/gate/approval/code nodes, frozen inputs, SQLite event history and recovery, permission policies, tracked outbox delivery, sandboxed JavaScript, bounded fan-out/loops, node-level failure handling, workflow outputs and the local vault core. Unknown YAML fields are rejected.
 
@@ -115,6 +115,22 @@ python scripts/acceptance.py recovery --binary <test-hooks-acpflow> --runtimes <
 Recovery requires `--features test-hooks`, actual process termination, preservation of completed nodes, and the committed-update/derived-progress crash boundary. These checks do not qualify every external runtime or arbitrary crash window.
 
 **CI-AF-01:** push/PR gates run default three-platform tests, fmt, Python, default Clippy/package and the boundary gate. Building AF helpers there does not run the AF matrix. [nightly-all-features](.github/workflows/nightly-all-features.yml) runs AF tests/Clippy/package daily at 17:00 UTC; failures remain red with no `continue-on-error`.
+
+**CI-Q-MAC-01:** the macOS duplicate-control scheduling qualification is ignored
+by ordinary discovery, with its original body and limits preserved. Its local
+native signature passed; hosted execution delivered the duplicate after the
+200ms lease had expired. Ignored is not passed. Other grant, expiry, protocol
+and hard resource checks remain mandatory. Default test compilation and execution
+have separate bounded CI steps; node budgets are unchanged.
+
+**CI-Q-WIN-01/02:** Windows large-input success and continuous full-budget
+execution are separate native progress qualifications with unchanged local
+passing signatures. Hosted runs can lose a short lease before spending the total
+budget; transport/scheduling versus grant continuity remains unresolved. Their
+original bodies are retained as explicit Windows ignores. Mandatory checks still
+require exact accounting, bounded outstanding grants, one worker, native exit,
+and complete owner/reservation retirement, including an unignored native timeout
+conservation test. No unspent time is charged as consumed.
 
 As observed on 2026-11-23, historical [44418535570](https://github.com/agilebuilder/acpflow/actions/runs/44418535570) succeeded on `2c55396`, but latest observed [45076319759](https://github.com/agilebuilder/acpflow/actions/runs/45076319759) failed its Windows AF test step. These old-revision job/step observations are not current-revision raw test counts or a diagnosed cause. Release qualification remains open. The original eight Windows timing qualifications and separate T-14 remain declared limitations; ignored tests do not count as passes. Local acceptance scopes/source associations are in the verification guide.
 

@@ -387,7 +387,7 @@ mod root_close_receipt_tests {
         // commit gate. This is a negative test, not a fabricated exit success.
         let root = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in(std::env::current_dir().unwrap().canonicalize().unwrap())
             .unwrap();
         let value: serde_json::Value = serde_json::from_str(include_str!(
             "../../tests/support/fixtures/macos_profile_v1.json"

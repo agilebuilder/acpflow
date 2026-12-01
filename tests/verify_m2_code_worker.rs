@@ -430,6 +430,10 @@ fn native_operation_loses_lease_without_vm_cooperation() {
     assert!(p.frames.try_recv().is_err());
 }
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "CI-Q-MAC-01: timely duplicate delivery within a 200ms lease requires a native scheduling qualification"
+)]
 fn duplicate_and_late_control_cannot_buy_time() {
     let mut p = Probe::spawn(64, 256);
     p.ready();

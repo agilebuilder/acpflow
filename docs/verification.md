@@ -6,8 +6,9 @@ This candidate includes the engine-core additions and authenticated metering
 reads described in the Unreleased changelog. It is prepared locally for review;
 preparation does not mean that it has been pushed, merged, tagged or published.
 
-The frozen Engine source for this candidate is 53ee1b7. Its complete Windows
-native default execution recorded 511 passed, zero failed and 20 ignored across
+Production code remains based on `53ee1b7`; the reviewed CI/fixture
+qualification source is `8aebbbb`. The complete Windows native default run
+on `53ee1b7` recorded 511 passed, zero failed and 20 ignored across
 77 executed programs. Ignored tests remain unexecuted. The new read-only
 snapshot API retains full authentication before the callback and private-cache
 retirement on success, error and unwinding; Windows, Linux and macOS each have
@@ -53,6 +54,36 @@ Required remote default checks on Windows, Linux and macOS, plus the public
 boundary gate, have not qualified this candidate. Historical runner-startup
 refusals do not establish the current account state or a code failure. Full
 all-features checks remain informational nightly checks under CI-AF-01.
+
+## CI recovery qualifications
+
+CI-Q-MAC-01 isolates the sleep-dependent duplicate-control qualification on
+macOS only. The same source's complete native worker program passed 23/0/0,
+including this named case, before this classification. Hosted attempts wrote
+the duplicate after the original 200ms lease expired; the worker exited71.
+The test body, expected exit, no-result assertions and resource budgets remain
+unchanged. Ordinary discovery now lists it ignored; that is not remote positive
+qualification. All other native expiry/grant/protocol checks remain mandatory.
+
+CI-Q-WIN-01/02 retain the Windows large-input success and continuous3000ms
+execution qualifications as explicit platform ignores. Original bodies and
+local exact-source passing signatures remain intact. Hosted episodes lost a
+short lease with a remaining balance; transport/scheduling versus grant
+continuity remains unresolved. These qualifications do not waive sandbox,
+ledger, cancellation or native retirement correctness. A separate unignored
+native test requires exact timeout accounting, bounded outstanding grants,
+one worker, confirmed native exit and complete reservation/owner retirement.
+Its local total-exhaustion branch actually passes; early-loss semantics also
+remain checked by the mandatory grant/recovery tests. Unspent time is not charged.
+Ordinary Windows discovery now has two additional ignored qualifications;
+the original eight and separate T-14 remain distinct, and ignored is not passed.
+
+A separate root-retirement negative fixture now creates its private0700 root
+under the canonical workspace, matching the existing credential fixture. This
+changes test setup only; production no-symlink/UID/mode checks and the negative
+callback assertions are intact. Actual revised remote execution remains required.
+Default compilation and serial execution have separate bounded CI steps inside
+the existing45-minute job, without changing any node allowance.
 
 ## Historical and platform-specific evidence
 

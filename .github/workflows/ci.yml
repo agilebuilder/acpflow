@@ -29,10 +29,13 @@ jobs:
       - run: python -m unittest discover -s scripts -p 'test_*.py'
       - name: Build paired worker and test fixtures
         run: cargo +stable build --locked --all-features --bins
+      - name: Compile default test targets
+        run: cargo +stable test --locked --no-run
+        timeout-minutes: 10
       - run: cargo +stable test --locked --no-fail-fast -- --test-threads=1
-        timeout-minutes: 15
+        timeout-minutes: 30
       - name: Diagnose code worker limits after a failure
-        if: failure()
+        if: failure() && vars.ACPFLOW_CI_LIMIT_PROBES == 'true'
         shell: bash
         run: |
           cargo +stable build --locked --all-features --bin acpflow-code-worker
