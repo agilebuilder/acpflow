@@ -236,6 +236,7 @@
     "tests/verify_m2_code_supervisor.rs",
     "tests/verify_m2_code_tail_classification.rs",
     "tests/verify_m2_code_worker.rs",
+    "tests/verify_m2_confirmed_refund.rs",
     "tests/verify_m2_f8.rs",
     "tests/verify_m2_failure_contract.rs",
     "tests/verify_m2_failure_control_redaction.rs",

@@ -7,7 +7,7 @@ reads described in the Unreleased changelog. It is prepared locally for review;
 preparation does not mean that it has been pushed, merged, tagged or published.
 
 Production code remains based on `53ee1b7`; the reviewed CI/fixture
-qualification source is `28467ac`. The complete Windows native default run
+qualification source is `28f278a`. The complete Windows native default run
 on `53ee1b7` recorded 511 passed, zero failed and 20 ignored across
 77 executed programs. Ignored tests remain unexecuted. The new read-only
 snapshot API retains full authentication before the callback and private-cache
@@ -41,7 +41,7 @@ secret-Code run exhausted its unchanged 500ms execution allowance, leaving the
 combined audit-export qualification incomplete. This is not a full macOS pass
 and does not establish compatibility with arbitrary VM profiles or runtimes.
 
-A separate current macOS full Engine execution recorded 470 passed, one failed
+A separate local macOS full Engine execution at `53ee1b7` recorded470 passed, one failed
 and 14 ignored. The unresolved protocol-terminal qualification observed ECHILD
 while checking an unreaped-child exit witness; the original exact exit and typed
 outcome assertions remain unchanged. A separately scoped application fixture
@@ -51,7 +51,9 @@ does not replace the older native secret-Code failure or certify all macOS
 business checks. Local diagnosis has stopped under the bounded-attempt policy.
 
 Required remote default checks on Windows, Linux and macOS, plus the public
-boundary gate, have not qualified this candidate. Historical runner-startup
+boundary gate, must qualify this exact source before main merge. Consult the
+current commit's Actions checks for their actual status; historical local
+signatures do not substitute for them. Historical runner-startup
 refusals do not establish the current account state or a code failure. Full
 all-features checks remain informational nightly checks under CI-AF-01.
 
@@ -101,6 +103,26 @@ This qualifies those cases in that actual environment; it neither identifies
 the older failure's unique cause nor certifies a completed full matrix. No new
 ignore, resource setting or production fix is implied. Final default checks on
 this exact candidate remain required before main merge.
+
+## Capacity and accounting fixture follow-up
+
+The subsequent full source63118e0 qualifies Windows510/0/22ignored and
+macOS470/0/15, including both original Windows positives. Linux completes
+458/1/10: its capacity fixture expires before reaching the4MiB boundary.
+The new fixture uses the existing Ready timestamp rather than resetting its
+grant clock after the caller wakes. Its original6000ms,25ms grants,4MiB boundary
+and expected exit72 are retained. Focused native Linux execution reaches Data4096
+and exits72, with no result frame; six public refund regressions also pass.
+The earlier expiry remains recorded without a unique-cause claim.
+
+The native safety test now follows the existing confirmed-reap charge formula,
+including refundable committed credit and the1ms minimum; it does not infer
+the internal lease-loss type from final charged credit. Conservation, bounded
+grants, one confirmed-exited worker and complete ledger retirement stay mandatory.
+The additional public tests exercise the actual default Journal finish and Ledger
+with explicit expected settlements; they are not native retirement evidence.
+No production code, resource limit or qualification ignore changes. A complete
+default matrix on this exact source is still required before main merge.
 
 ## Historical and platform-specific evidence
 

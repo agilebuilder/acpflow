@@ -780,7 +780,9 @@ fn v3_payload_accumulation_stops_at_four_mib_under_live_grants() {
     let bytes = vec![32u8; 1024];
     let mut p = Probe::spawn_timeout(64, 256, 6000);
     p.ready();
-    let begin = Instant::now();
+    // Grants share the existing Ready epoch; waking the test thread must not
+    // reset its clock and postpone every subsequent renewal.
+    let begin = p.origin.unwrap();
     p.begin(50, 0, 6000);
     let (mut seq, mut authorized, mut next_due) = (1, 50, 25);
     for index in 0..=4096 {

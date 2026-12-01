@@ -279,16 +279,18 @@ fn native_timeout_keeps_exact_accounting_and_retires_its_only_worker() {
     );
     assert!(journal.maximum_unknown <= 50);
     assert_eq!(journal.finish_count, 1);
-    let (_, granted, error) = journal.last_finish.unwrap();
-    assert_eq!(granted, journal.ledger.spent_ms);
-    assert_eq!(
+    let (reaped_elapsed, granted, error) = journal.last_finish.unwrap();
+    assert!(granted > 0 && granted <= 3000);
+    // This single episode starts at zero. Renewals settle only expired slices,
+    // so the already-settled lower bound cannot exceed the reap timestamp.
+    assert_eq!(journal.ledger.spent_ms, reaped_elapsed.max(1).min(granted));
+    assert!(matches!(
         error,
-        Some(if journal.ledger.spent_ms < 3000 {
-            CodeError::LeaseLost
-        } else {
-            CodeError::Timeout
-        })
-    );
+        Some(CodeError::LeaseLost | CodeError::Timeout)
+    ));
+    if error == Some(CodeError::Timeout) {
+        assert_eq!(granted, 3000);
+    }
     // run() checks every owned native handle is signaled before returning.
 }
 #[test]

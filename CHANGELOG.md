@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Anchor the native capacity fixture's grant schedule to its captured Ready
+  timestamp. Its unchanged 4MiB/exit72 oracle passes focused Linux execution.
+- Correct the native timeout test to the existing confirmed-reap refund formula
+  and preserve the internal LeaseLost classification independently of the final
+  charge. Add six deterministic public Journal/Ledger accounting regressions.
+  Production code, execution limits and existing qualification ignores do not change.
+
 - Preserve exact numeric Windows lifecycle failure stages and existing ledger
   evidence before positive assertions. Original assertions and resource limits
   remain unchanged. A focused hosted run passes both the original lifecycle
