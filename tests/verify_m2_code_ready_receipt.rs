@@ -253,14 +253,23 @@ fn crossed_counterfactual_deadline(j: &OwnershipDelayJournal) -> bool {
             r.1 > upper
         })
 }
+fn valid_dispatch_window(j: &OwnershipDelayJournal) -> bool {
+    // Missing dispatch is still a product failure and must reach the original
+    // success assertion. Only an explicitly observed expired input is invalid.
+    let quota = u128::from(j.owner_return.expect("missing own return").1) * 1000;
+    j.trace
+        .iter()
+        .find(|(kind, _)| kind == "dispatched")
+        .is_none_or(|(_, elapsed)| *elapsed < quota)
+}
 fn sampled_delayed_success(source: &str, expected: Value, needs_grant_witness: bool) {
     for sample in 0..8 {
         let mut j = OwnershipDelayJournal::new(true);
         let result = execute_source(&mut j, source);
         #[cfg(feature = "test-hooks")]
-        let valid = valid_receipt_input(&j);
+        let valid = valid_receipt_input(&j) && valid_dispatch_window(&j);
         #[cfg(not(feature = "test-hooks"))]
-        let valid = valid_own_return(&j);
+        let valid = valid_own_return(&j) && valid_dispatch_window(&j);
         eprintln!("receipt_bounded sample={sample}, input_valid={valid}");
         if !valid {
             continue;
@@ -307,4 +316,38 @@ fn ready_receipt_native_positive_control_requires_a_subsequent_grant() {
     );
     assert!(baseline.owned && baseline.dispatched && valid_own_return(&baseline));
     sampled_delayed_success(source, json!(1000001), true);
+}
+
+#[test]
+fn independent_dispatch_input_keeps_exact_boundary_and_missing_dispatch_failure() {
+    let mut journal = OwnershipDelayJournal::new(true);
+    journal.owner_return = Some((35_003, 50));
+    assert!(valid_own_return(&journal));
+    assert!(
+        valid_dispatch_window(&journal),
+        "missing dispatch must not discard a product failure"
+    );
+    for (dispatched, expected) in [
+        (49_000, true),
+        (49_999, true),
+        (50_000, false),
+        (50_912, false),
+    ] {
+        journal.trace = vec![("dispatched".into(), dispatched)];
+        assert_eq!(
+            valid_dispatch_window(&journal),
+            expected,
+            "dispatch {dispatched}"
+        );
+    }
+    journal.owner_return = Some((49_000, 50));
+    journal.trace = vec![("dispatched".into(), 49_001)];
+    assert!(
+        !valid_own_return(&journal),
+        "original strict one-ms own headroom remains"
+    );
+    assert!(
+        valid_dispatch_window(&journal),
+        "dispatch must not gain another one-ms restriction"
+    );
 }

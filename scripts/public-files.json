@@ -214,6 +214,7 @@
     "tests/support/m1_fixture.rs",
     "tests/support/m2_protocol_peer.rs",
     "tests/support/mac_worker_process.rs",
+    "tests/support/terminal_decision_audit.rs",
     "tests/support/verify_m2_fan_out_peer.py",
     "tests/support/verify_m2_loop_region_peer.py",
     "tests/url_origin_security.rs",

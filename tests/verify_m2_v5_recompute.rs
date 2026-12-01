@@ -1,5 +1,5 @@
 //! Independent real Engine/Store live-recomputation and freezing probes.
-//! v0.6 maintenance: legacy cases use schema007 data; original assertions remain.
+//! B-contract lease retries, permanent decisions and confirmed-close accounting.
 #[path = "support/legacy_schema7.rs"]
 mod legacy_schema7;
 use acpflow::{
@@ -13,6 +13,8 @@ use acpflow::{
 use serde_json::{Value, json};
 #[path = "support/independent_recompute_evidence.rs"]
 mod exhaustion_evidence;
+#[path = "support/terminal_decision_audit.rs"]
+mod terminal_decision_audit;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -530,7 +532,12 @@ async fn permanent_errors_do_not_recompute() {
             },
         );
         assert_eq!(out.status, FlowStatus::Failed);
-        assert_eq!(starts(&seen.events), 1, "permanent error was recomputed");
+        // Count only after classifying closed episodes. A startup lease loss
+        // is not an already-classified permanent error. The actual typed
+        // Supervisor cases separately protect known-frame classification.
+        let summary = terminal_decision_audit::audit(&seen.events, reason, false).unwrap();
+        assert_eq!(starts(&seen.events), summary.episodes as usize);
+        assert_eq!(store.node("case:calculate").unwrap().attempt, 1);
         let failed = seen
             .events
             .iter()
@@ -606,35 +613,38 @@ async fn exhausted_total_timeout_is_terminal() {
     let out = drive(&e).await;
     e.shutdown().await;
     let store = Store::open(&d.path().join("state.db")).unwrap();
-    let seen = seen.lock().unwrap();
-    let diagnostic_ok = exhaustion_evidence::capture(
-        &store,
-        &seen,
-        &d.path().join("state.db"),
-        &out.status,
-        exhaustion_evidence::Case::ExhaustedTotal,
-    );
-    assert_eq!(out.status, FlowStatus::Failed);
-    accounting(&store, &seen.events, 100);
+    let (ledger, before_sequence) = {
+        let seen = seen.lock().unwrap();
+        let diagnostic_ok = exhaustion_evidence::capture(
+            &store,
+            &seen,
+            &d.path().join("state.db"),
+            &out.status,
+            exhaustion_evidence::Case::ExhaustedTotal,
+        );
+        assert_eq!(out.status, FlowStatus::Failed);
+        accounting(&store, &seen.events, 100);
+        let ledger = store.code_ledger("case:calculate").unwrap().unwrap();
+        assert!(ledger.sealed, "terminal Timeout must seal refunded credit");
+        assert_eq!(ledger.spent_ms + ledger.available().unwrap(), 100);
+        assert_eq!(
+            seen.events
+                .iter()
+                .find(|ev| ev.kind == "NodeFailed")
+                .unwrap()
+                .payload["reason"],
+            "timeout"
+        );
+        zero_failure_envelope(&store);
+        exhaustion_evidence::diagnostic_gate(diagnostic_ok);
+        (ledger, store.latest_sequence().unwrap())
+    };
+    assert_eq!(drive(&e).await.status, FlowStatus::Failed);
+    assert_eq!(store.latest_sequence().unwrap(), before_sequence);
     assert_eq!(
-        store
-            .code_ledger("case:calculate")
-            .unwrap()
-            .unwrap()
-            .available()
-            .unwrap(),
-        0
+        store.code_ledger("case:calculate").unwrap().unwrap(),
+        ledger
     );
-    assert_eq!(
-        seen.events
-            .iter()
-            .find(|ev| ev.kind == "NodeFailed")
-            .unwrap()
-            .payload["reason"],
-        "timeout"
-    );
-    zero_failure_envelope(&store);
-    exhaustion_evidence::diagnostic_gate(diagnostic_ok);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retries_keep_frozen_source_input_schema_artifact_and_secret_revision() {

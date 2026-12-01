@@ -139,3 +139,16 @@ fn last_committed_slice_can_be_refunded_without_retyping_lease_loss() {
     journal.assert_closed(2978, 22);
     assert_eq!(journal.settlements, vec![(1, 25, true), (2, 3, true)]);
 }
+
+#[test]
+fn terminal_timeout_can_refund_five_ms_without_retyping_or_creating_credit() {
+    // This standalone fixture checks the returned Timeout and debit only;
+    // the Engine test separately proves sealing and terminal re-drive no-op.
+    let mut journal = AccountingJournal::prepared(100, 50, 2);
+    assert_eq!(
+        journal.close(95, 100, CodeError::Timeout),
+        CodeError::Timeout
+    );
+    journal.assert_closed(95, 5);
+    assert_eq!(journal.settlements, vec![(1, 25, true), (2, 20, true)]);
+}

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Align native test premises with the approved execution contract: explicitly
+  expired dispatch inputs do not qualify as successful Ready positives; the
+  original eight-sample bound and all success assertions remain.
+- Distinguish zero-owned bootstrap retries from classified protocol failure.
+  Keep all 25 actual typed/exit checks and reject owned protocol retries.
+- Verify permanent decisions remain terminal after allowed lease-retry prefixes,
+  and exact confirmed-close accounting conserves credit even when Timeout leaves
+  a refund. Re-drive cannot reopen sealed credit. Add independent negative controls.
+  No production code, execution limits, workflow or ignore changes.
+
 - Preserve committed cancellation when a late code dispatch authorization is
   rejected. Return the existing cancellation classification instead of a generic
   transition error. Keep ledger reservations until confirmed-exit recovery;

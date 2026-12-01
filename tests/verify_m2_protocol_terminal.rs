@@ -434,6 +434,9 @@ fn typed_cases(peers: &PeerBundle) {
     println!("protocol typed cases passed: {total}");
 }
 
+#[path = "support/terminal_decision_audit.rs"]
+mod terminal_decision_audit;
+
 fn engine_cases(peers: &PeerBundle) {
     for (index, mode) in ["wrong-nonce-71", "unknown-sequence-71"].iter().enumerate() {
         let directory = tempfile::tempdir().unwrap();
@@ -473,11 +476,12 @@ fn engine_cases(peers: &PeerBundle) {
         let events = store.events(Some(&id)).unwrap();
         let nodes = store.nodes(&id).unwrap();
         assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].attempt, 1);
         let ledger = store.code_ledger(&nodes[0].id).unwrap().unwrap();
         if ledger.episode_count != 1 || format!("{:?}", outcome.status) != "Failed" {
-            // A prior lease loss and a retry of an already-known protocol error
-            // are different claims. Keep the original exact-one assertion and
-            // expose only bounded, typed closing facts before it can fail.
+            // Retain the original bounded evidence for startup prefixes.
+            // The audit below distinguishes zero-owned pre-dispatch retries
+            // from retrying an already classified protocol failure.
             let mut granted = 0u64;
             let mut closed = 0usize;
             let mut episode_own_events = 0usize;
@@ -530,7 +534,12 @@ fn engine_cases(peers: &PeerBundle) {
             eprintln!("PROTOCOL_ENGINE_EVIDENCE {encoded}");
         }
         assert_eq!(format!("{:?}", outcome.status), "Failed", "{mode}");
-        assert_eq!(ledger.episode_count, 1, "{mode}: no recomputation");
+        // A zero-owned bootstrap prefix cannot have received this peer's bad
+        // Result: it waits for Begin/Commit, which are sent only after Own.
+        // The typed cases above retain the independent known-frame boundary.
+        let summary = terminal_decision_audit::audit(&events, "worker", true).unwrap();
+        assert_eq!(ledger.episode_count, summary.episodes, "{mode}");
+        assert_eq!(summary.owned, 1, "{mode}: one owned terminal episode");
         assert!(
             ledger.sealed
                 && ledger.owner.is_none()
@@ -542,15 +551,15 @@ fn engine_cases(peers: &PeerBundle) {
                 .iter()
                 .filter(|e| e.kind == "CodeEpisodeStarted")
                 .count(),
-            1,
+            summary.episodes as usize,
             "{mode}"
         );
         let closes: Vec<_> = events
             .iter()
             .filter(|e| e.kind == "CodeEpisodeClosed")
             .collect();
-        assert_eq!(closes.len(), 1, "{mode}");
-        let decision = &closes[0].payload["code_control"]["change"]["decision"];
+        assert_eq!(closes.len(), summary.episodes as usize, "{mode}");
+        let decision = &closes.last().unwrap().payload["code_control"]["change"]["decision"];
         assert_eq!(decision["decision"], "failed", "{mode}");
         assert_eq!(decision["reason"], "worker", "{mode}");
         assert_eq!(

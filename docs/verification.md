@@ -7,7 +7,7 @@ reads described in the Unreleased changelog. It is prepared locally for review;
 preparation does not mean that it has been pushed, merged, tagged or published.
 
 Production code remains based on `53ee1b7`; the reviewed CI/fixture
-qualification source is `a394ef0`. The complete Windows native default run
+qualification source is `cf5938f`. The complete Windows native default run
 on `53ee1b7` recorded 511 passed, zero failed and 20 ignored across
 77 executed programs. Ignored tests remain unexecuted. The new read-only
 snapshot API retains full authentication before the callback and private-cache
@@ -209,3 +209,34 @@ and native worker6/0/3 pass with existing qualification ignores intact. Fmt and
 default all-target Clippy pass. Independent tests cover seven separate stop and
 negative-control scopes; synthetic ledger identities do not claim native reaping.
 This successor still requires exact-source full mandatory CI before main merge.
+
+## Existing-contract oracle alignment
+
+Full source180ca3e completes macOS484/0/15 and Linux473/0/10; Windows519/4/23
+passes callback, privacy and cancellation but fails four existing acceptance
+checks. Their original bodies/results remain reachable in history. This successor
+changes test oracles only; no production, execution limit or ignore changes.
+
+Ready samples with an explicitly recorded dispatch beyond their original
+authorization cannot certify successful progress. Missing dispatch still fails
+the original success assertion; at most eight samples must yield a valid success.
+Protocol Engine checks permit only zero-owned pre-dispatch closed retries before
+one owned Worker failure: this peer sends its invalid Result only after Begin/
+Commit. All 25 actual typed/exit cases remain mandatory and unchanged.
+
+Permanent-decision checks retain observed native retirement, distinct nonces,
+same attempt, exact billing and secret/zero-envelope safety. They require one
+permanent terminal classification and no subsequent start/control/retry/success.
+They do not claim an unobserved earlier retry lacked a permanent frame; the
+separate actual typed Supervisor cases protect that known-frame boundary.
+Timeout's existing exact per-event B accounting check had already passed before
+the old zero-balance assertion failed. The revised check preserves that replay,
+requires sealing/conservation/exact Timeout, and re-drives to prove refunded credit
+cannot reopen a terminal flow. No absent diagnostic payload is invented.
+
+Independent negative controls reject malformed episode lineage, owned protocol
+retries and operations after a permanent decision. Eight new independent test
+designs execute as 14 harness cases because the six event controls are compiled
+in two integration targets. Local affected34/0 and final scoped V5 rerun14/0,
+fmt/Clippy and independent source/actual review pass. This exact source still
+requires the full mandatory remote matrix before main merge.
