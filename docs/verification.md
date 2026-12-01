@@ -7,7 +7,7 @@ reads described in the Unreleased changelog. It is prepared locally for review;
 preparation does not mean that it has been pushed, merged, tagged or published.
 
 Production code remains based on `53ee1b7`; the reviewed CI/fixture
-qualification source is `476829f`. The complete Windows native default run
+qualification source is `a394ef0`. The complete Windows native default run
 on `53ee1b7` recorded 511 passed, zero failed and 20 ignored across
 77 executed programs. Ignored tests remain unexecuted. The new read-only
 snapshot API retains full authentication before the callback and private-cache
@@ -187,3 +187,25 @@ lifecycle case passes both recent complete Windows matrices and the focused
 stage127 run; its old failure remains preserved without a production-fix claim.
 
 This exact candidate still requires its complete mandatory matrix before merge.
+
+## Committed cancellation correction
+
+Full source21921ced qualifies Linux465/0/10 and macOS476/0/15. Windows514/1/23
+passes the original lifecycle and corrected privacy cases but fails its original
+cancellation test: cancel succeeds, then drive returns Transition. The aggregate
+gate fails; Windows Clippy/package do not run. This original red remains retained.
+
+The durable code authorization transaction now recognizes an already committed
+Cancelled/Failed stop as typed cancellation. The existing driver can then reach
+its original terminal cleanup rather than propagate a generic state error.
+The remote log does not identify the unique dispatch window; deterministic Store
+regressions reproduce the rejected late authorization. Existing action validation
+still rejects wrong identities and duplicate episodes; storage failures remain
+errors. Rejection changes no ledger, credit, events or outbox. A held lifetime
+continues to prevent retirement, and native cleanup/recovery code is unchanged.
+
+Local journal14/0, original real-worker cancellation1/0, complete code safety14/0/1
+and native worker6/0/3 pass with existing qualification ignores intact. Fmt and
+default all-target Clippy pass. Independent tests cover seven separate stop and
+negative-control scopes; synthetic ledger identities do not claim native reaping.
+This successor still requires exact-source full mandatory CI before main merge.

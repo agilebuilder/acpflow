@@ -654,7 +654,16 @@ impl Store {
             let node=get_node(tx,id)?;
             let status=get_flow_status(tx,&node.flow_instance_id)?;
             let settling=matches!(action,Action::Settle{..}|Action::Recover);
-            if !settling && (node.status!=NodeStatus::Running||status!=FlowStatus::Running){return Err(Error::Transition);}
+            if !settling && (node.status!=NodeStatus::Running||status!=FlowStatus::Running){
+                // Cancellation can commit between the supervisor's advisory
+                // sample and this authorization transaction. Keep the episode
+                // and reservations for confirmed-exit recovery; only classify
+                // this durable stop, never normalize an arbitrary transition.
+                if matches!(status,FlowStatus::Cancelled|FlowStatus::Failed){
+                    return Err(super::CodeError::Cancelled.into());
+                }
+                return Err(Error::Transition);
+            }
             let current=row(tx,id,node.attempt)?;
             if current.as_ref().map(|r|hash(&r.ledger)).transpose()?!=before_hash || current.as_ref().map_or(1,|r|r.revision+1)!=revision{return Err(Error::Conflict);}
             let encoded=event::encode(&after)?;
@@ -840,4 +849,73 @@ pub(crate) fn failure_reaped(
     Ok(row(connection, &node.id, node.attempt)?.is_none_or(|r| {
         r.ledger.owner.is_none() && r.ledger.episode.is_none() && r.ledger.reserved.is_empty()
     }))
+}
+
+#[cfg(test)]
+mod dispatch_cancellation_regression {
+    use super::*;
+
+    #[test]
+    fn committed_cancel_rejects_late_ownership_without_losing_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("flow.yaml");
+        std::fs::write(&path, "acpflow_version: '1'\nflow: {id: cancel-race, contract_version: '1'}\nruntimes: {}\nnodes:\n  - id: calc\n    type: code\n    input: {source: flow.input}\n    code: 'while(true){}'\nedges:\n  - {id: enter, from: start, to: calc}\n  - {id: finish, from: calc, to: end}\n").unwrap();
+        let definition = crate::definition::LoadedDefinition::load(&path).unwrap();
+        let code = match &definition.definition.nodes[0] {
+            Node::Code(code) => code,
+            _ => unreachable!(),
+        };
+        let frozen = FrozenInputs::prepare(
+            code,
+            json!({}),
+            directory.path(),
+            &super::super::DenySecrets,
+        );
+        let mut store = Store::open(&directory.path().join("state.db")).unwrap();
+        store
+            .create_flow("race", &definition, &json!({}), directory.path())
+            .unwrap();
+        let node = "race:calc";
+        store
+            .start_node(node, &event::encode(&frozen).unwrap())
+            .unwrap();
+        store.initialize_code(node).unwrap();
+        let nonce = "83a216e43c7049d9a2ab5a6ed5d5922c";
+        let guard =
+            super::super::lifetime::create(&store.code_lifetime_path(nonce).unwrap()).unwrap();
+        store
+            .start_code_episode(node, nonce, guard.identity.clone())
+            .unwrap();
+        store
+            .terminate("race", FlowStatus::Cancelled, "external_cancel")
+            .unwrap();
+        let before = store.code_ledger(node).unwrap().unwrap();
+        let sequence = store.latest_sequence().unwrap();
+        // Synthetic identity: this checks only the durable authorization boundary,
+        // never claims that a real process was created or reaped.
+        assert!(matches!(
+            store.own_code(
+                node,
+                WorkerIdentity {
+                    nonce: nonce.into(),
+                    pid: 424242,
+                    creation: "synthetic".into(),
+                }
+            ),
+            Err(Error::Code(super::super::CodeError::Cancelled))
+        ));
+        assert_eq!(store.code_ledger(node).unwrap().unwrap(), before);
+        assert_eq!(store.latest_sequence().unwrap(), sequence);
+        assert!(before.episode.is_some());
+        assert!(!before.reserved.is_empty());
+        assert!(!before.sealed);
+        assert_eq!(store.node(node).unwrap().status, NodeStatus::Running);
+        assert!(
+            !store
+                .events(Some("race"))
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "CodeEpisodeClosed")
+        );
+    }
 }

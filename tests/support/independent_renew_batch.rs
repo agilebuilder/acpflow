@@ -364,6 +364,183 @@ fn remaining_credit_and_noop_window_never_exceed_two_original_slices() {
     }
 }
 
+// These are transaction authorization tests only. The retained lifetime and
+// synthetic ledger must never be interpreted as native retirement evidence.
+fn prepared_idle_cancellation_store(initialize: bool) -> (Store, tempfile::TempDir, String) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cancel.yaml");
+    std::fs::write(&path, "acpflow_version: '1'\nflow: {id: independent-cancel, contract_version: '1'}\nruntimes: {}\nnodes:\n  - id: value\n    type: code\n    input: {source: flow.input}\n    code: 'return 19;'\n    limits: {timeout_ms: 100}\nedges:\n  - {id: enter, from: start, to: value}\n  - {id: finish, from: value, to: end}\n").unwrap();
+    let definition = LoadedDefinition::load(&path).unwrap();
+    let code = match &definition.definition.nodes[0] {
+        Node::Code(code) => code,
+        _ => panic!("expected independent code fixture"),
+    };
+    let frozen = super::super::frozen::FrozenInputs::prepare(
+        code,
+        json!({}),
+        directory.path(),
+        &super::super::DenySecrets,
+    );
+    let mut store = Store::open(&directory.path().join("state.db")).unwrap();
+    store
+        .create_flow("late", &definition, &json!({}), directory.path())
+        .unwrap();
+    let node = "late:value".to_owned();
+    store
+        .start_node(&node, &event::encode(&frozen).unwrap())
+        .unwrap();
+    if initialize {
+        store.initialize_code(&node).unwrap();
+    }
+    store
+        .terminate("late", FlowStatus::Cancelled, "independent_cancel")
+        .unwrap();
+    (store, directory, node)
+}
+
+#[test]
+fn committed_cancel_prevents_initialization_without_creating_a_ledger() {
+    let (mut store, _directory, node) = prepared_idle_cancellation_store(false);
+    let sequence = store.latest_sequence().unwrap();
+    let events = event::encode(&store.events(None).unwrap()).unwrap();
+    assert!(matches!(
+        store.initialize_code(&node),
+        Err(Error::Code(CodeError::Cancelled))
+    ));
+    assert!(store.code_ledger(&node).unwrap().is_none());
+    assert_eq!(store.latest_sequence().unwrap(), sequence);
+    assert_eq!(event::encode(&store.events(None).unwrap()).unwrap(), events);
+    assert_eq!(store.node(&node).unwrap().status, NodeStatus::Cancelled);
+}
+
+#[test]
+fn committed_cancel_prevents_a_new_idle_episode_without_reserving_credit() {
+    let (mut store, _directory, node) = prepared_idle_cancellation_store(true);
+    let before = store.code_ledger(&node).unwrap().unwrap();
+    let sequence = store.latest_sequence().unwrap();
+    let guard =
+        super::super::lifetime::create(&store.code_lifetime_path(FIXED_NONCE).unwrap()).unwrap();
+    assert!(matches!(
+        store.start_code_episode(&node, FIXED_NONCE, guard.identity.clone()),
+        Err(Error::Code(CodeError::Cancelled))
+    ));
+    assert_eq!(store.code_ledger(&node).unwrap().unwrap(), before);
+    assert_eq!(store.latest_sequence().unwrap(), sequence);
+    assert!(before.episode.is_none() && before.reserved.is_empty());
+}
+
+#[test]
+fn committed_cancel_rejects_valid_new_credit_without_closing_the_active_episode() {
+    let mut fixture = Fixture::new(1000);
+    fixture
+        .store
+        .settle_code(&fixture.node, fixture.slices[0].seq, 25, false)
+        .unwrap();
+    fixture
+        .store
+        .terminate("audit", FlowStatus::Cancelled, "independent_cancel")
+        .unwrap();
+    let before = fixture.snapshot();
+    assert!(matches!(
+        fixture.store.reserve_code(&fixture.node, FIXED_NONCE),
+        Err(Error::Code(CodeError::Cancelled))
+    ));
+    assert_eq!(fixture.snapshot(), before);
+    assert!(before.0.episode.is_some());
+    assert_eq!(before.0.reserved.len(), 1);
+    assert_eq!(before.0.spent_ms, 25);
+    assert!(!before.0.sealed);
+}
+
+#[test]
+fn committed_cancel_does_not_mask_invalid_nonce_or_duplicate_episode() {
+    let mut fixture = Fixture::new(1000);
+    fixture
+        .store
+        .terminate("audit", FlowStatus::Cancelled, "independent_cancel")
+        .unwrap();
+    let before = fixture.snapshot();
+    assert!(matches!(
+        fixture.store.own_code(
+            &fixture.node,
+            WorkerIdentity {
+                nonce: "11111111111111111111111111111111".into(),
+                pid: 12345,
+                creation: "synthetic-not-a-native-proof".into()
+            }
+        ),
+        Err(Error::Transition)
+    ));
+    assert!(matches!(
+        fixture.store.start_code_episode(
+            &fixture.node,
+            FIXED_NONCE,
+            fixture._guard.identity.clone()
+        ),
+        Err(Error::Transition)
+    ));
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn running_flow_storage_abort_remains_storage_and_preserves_the_ledger() {
+    let mut fixture = Fixture::new(1000);
+    fixture
+        .store
+        .settle_code(&fixture.node, fixture.slices[0].seq, 25, false)
+        .unwrap();
+    let before = fixture.snapshot();
+    fixture.store.connection.execute_batch("CREATE TRIGGER independent_reserve_abort BEFORE INSERT ON event_log WHEN NEW.kind='CodeSliceReserved' BEGIN SELECT RAISE(ABORT,'independent_storage_abort'); END;").unwrap();
+    assert!(matches!(
+        fixture.store.reserve_code(&fixture.node, FIXED_NONCE),
+        Err(Error::Storage)
+    ));
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn cancelled_active_episode_cannot_claim_retirement_while_its_lifetime_is_held() {
+    let mut fixture = Fixture::new(1000);
+    fixture
+        .store
+        .terminate("audit", FlowStatus::Cancelled, "independent_cancel")
+        .unwrap();
+    let before = fixture.snapshot();
+    let path = fixture.store.code_lifetime_path(FIXED_NONCE).unwrap();
+    assert!(matches!(
+        super::super::lifetime::confirm(&path, &fixture._guard.identity),
+        Err(Error::Code(CodeError::Worker))
+    ));
+    assert_eq!(fixture.snapshot(), before);
+    assert!(before.0.episode.is_some());
+    assert_eq!(before.0.reserved.len(), 2);
+    assert_eq!(before.0.spent_ms, 0);
+    assert!(!before.0.sealed);
+}
+
+#[test]
+fn committed_flow_failure_also_prevents_new_credit_without_refunding() {
+    let mut fixture = Fixture::new(1000);
+    fixture
+        .store
+        .settle_code(&fixture.node, fixture.slices[0].seq, 25, false)
+        .unwrap();
+    fixture
+        .store
+        .terminate("audit", FlowStatus::Failed, "independent_failure")
+        .unwrap();
+    let before = fixture.snapshot();
+    assert!(matches!(
+        fixture.store.reserve_code(&fixture.node, FIXED_NONCE),
+        Err(Error::Code(CodeError::Cancelled))
+    ));
+    assert_eq!(fixture.snapshot(), before);
+    assert_eq!(
+        fixture.store.flow("audit").unwrap().status,
+        FlowStatus::Failed
+    );
+}
+
 #[cfg(feature = "test-hooks")]
 #[test]
 fn projection_rechecks_revision_and_attempt_after_the_batch_was_built() {

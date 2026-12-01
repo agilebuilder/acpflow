@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Preserve committed cancellation when a late code dispatch authorization is
+  rejected. Return the existing cancellation classification instead of a generic
+  transition error. Keep ledger reservations until confirmed-exit recovery;
+  other state, identity, storage and corruption errors remain errors.
+- Add deterministic cancellation authorization and negative-control regressions.
+  Execution limits, driver/recovery logic and test qualifications are unchanged.
+
 - Classify CI-Q-WIN-03: the unchanged 900KB schema success positive requires
   continuous grant progress and is ignored on Windows shared runners. Preserve
   its native passing signatures; mandatory schema enforcement, grant bounds,
