@@ -307,7 +307,15 @@ fn standalone(config: &Config, shared: Arc<Shared>, audit: &mut Audit) {
     }
     let (result, journal) = task.join().unwrap();
     shared.stage.store(12, Order::SeqCst);
+    // Preserve the existing numeric evidence even if an original assertion fails.
+    audit.finish_calls = journal.finish;
+    audit.spent = journal.ledger.spent_ms;
+    if let Ok(remaining) = journal.ledger.available() {
+        audit.remaining = remaining;
+    }
+    shared.stage.store(121, Order::SeqCst);
     assert!(shared.all_ended());
+    shared.stage.store(122, Order::SeqCst);
     assert!(!shared.before_reap.load(Order::SeqCst));
     match mode {
         1 => {
@@ -331,8 +339,22 @@ fn standalone(config: &Config, shared: Arc<Shared>, audit: &mut Audit) {
             assert_eq!(journal.finish, 0);
         }
         5 => {
+            // Existing stage field only: identify a failed positive precondition
+            // without publishing payloads, process arguments or environment.
+            let stage = match &result {
+                Ok(Ok(_)) => 1250,
+                Ok(Err(CodeError::Timeout)) if shared.default_live.load(Order::SeqCst) > 0 => 12511,
+                Ok(Err(CodeError::Timeout)) => 1251,
+                Ok(Err(CodeError::Worker)) => 1252,
+                Ok(Err(CodeError::LeaseLost)) => 1253,
+                Err(Error::Storage) => 1254,
+                _ => 1259,
+            };
+            shared.stage.store(stage, Order::SeqCst);
             assert!(matches!(result, Ok(Ok(_))));
+            shared.stage.store(126, Order::SeqCst);
             assert!(shared.default_live.load(Order::SeqCst) > 0);
+            shared.stage.store(127, Order::SeqCst);
         }
         _ => unreachable!(),
     }

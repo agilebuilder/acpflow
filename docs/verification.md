@@ -7,7 +7,7 @@ reads described in the Unreleased changelog. It is prepared locally for review;
 preparation does not mean that it has been pushed, merged, tagged or published.
 
 Production code remains based on `53ee1b7`; the reviewed CI/fixture
-qualification source is `8aebbbb`. The complete Windows native default run
+qualification source is `28467ac`. The complete Windows native default run
 on `53ee1b7` recorded 511 passed, zero failed and 20 ignored across
 77 executed programs. Ignored tests remain unexecuted. The new read-only
 snapshot API retains full authentication before the callback and private-cache
@@ -84,6 +84,23 @@ changes test setup only; production no-symlink/UID/mode checks and the negative
 callback assertions are intact. Actual revised remote execution remains required.
 Default compilation and serial execution have separate bounded CI steps inside
 the existing45-minute job, without changing any node allowance.
+
+## Focused Windows follow-up
+
+The prior full remote candidate passed macOS470/0/15ignored and Linux459/0/10,
+but completed Windows508/2/22 with two failed positives; the overall gate failed.
+Original lifecycle stage12 did not identify which assertion failed. The new
+test-only numeric stages retain every original assertion and report existing
+ledger fields before assertion failure, without payload or environment capture.
+
+A separate focused hosted Windows run executes the original lifecycle and
+large-schema cases once each: both pass1/0/0 with unchanged limits and bodies.
+Lifecycle stage127 observes a live original callback, confirmed exit ordering
+and normal ledger finish. The schema result passes with a remaining balance.
+This qualifies those cases in that actual environment; it neither identifies
+the older failure's unique cause nor certifies a completed full matrix. No new
+ignore, resource setting or production fix is implied. Final default checks on
+this exact candidate remain required before main merge.
 
 ## Historical and platform-specific evidence
 

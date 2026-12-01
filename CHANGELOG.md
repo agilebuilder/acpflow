@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Preserve exact numeric Windows lifecycle failure stages and existing ledger
+  evidence before positive assertions. Original assertions and resource limits
+  remain unchanged. A focused hosted run passes both the original lifecycle
+  and large-schema positives; the earlier full-matrix failures remain retained
+  with an unresolved cause. Final full-matrix qualification is separate.
+
 - CI-Q-WIN-01/02: separately declare the Windows large-input and continuous
   full-budget native progress qualifications. Keep original bodies and local
   passing signatures; shared-runner lease-loss causes remain unresolved.
