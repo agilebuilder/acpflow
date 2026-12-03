@@ -9,8 +9,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - os: ubuntu-latest
+            private_runner: '["self-hosted","acpflow-ci-linux-20261203"]'
+          - os: windows-latest
+            private_runner: '["self-hosted","acpflow-ci-windows-20261203"]'
+          - os: macos-latest
+            private_runner: '["self-hosted","acpflow-ci-macos-20261203"]'
+    # Only the private qualification branch uses owner-managed runners.
+    # Pull requests and every other branch retain the hosted platform matrix.
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/m2-self-hosted-ci' && fromJSON(matrix.private_runner) || matrix.os }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -81,7 +89,8 @@ jobs:
         run: cargo +stable package --locked
 
   public-boundary:
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/m2-self-hosted-ci' && fromJSON('["self-hosted","acpflow-ci-linux-20261203"]') || 'ubuntu-latest' }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -91,7 +100,8 @@ jobs:
   release-gate:
     if: always()
     needs: [check, public-boundary]
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/m2-self-hosted-ci' && fromJSON('["self-hosted","acpflow-ci-macos-20261203"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
     steps:
       - name: Require every platform and boundary check
         env:
