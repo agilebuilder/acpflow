@@ -312,3 +312,15 @@ Timeout is admitted; other errors fail. Other cancel/storage/final-order hard
 cases remain mandatory. This introduces no new OS-retirement observer or
 execution policy; original qualification ignores are not passes.
 
+**CI-Q-LOOP-01:** the strict large-envelope loop case also requires a native Code
+producer to finish its output within3000ms. Linux/Windows default CI treats that compound
+case as an explicit qualification ignore; the original body and allowance remain
+unchanged. A bounded native execution may legally exhaust its allowance before
+producing the successful envelope, so that outcome does not exercise loop
+admission. Existing same-body Linux and macOS native signatures are retained;
+an ignored qualification is not a passed test or proof of the original red's cause.
+Mandatory journal tests on every platform construct valid completed state without a worker:
+an exactly1MiB envelope admits one next round carrying only that envelope;
+one byte over rejects atomically without a new node/event or round mutation.
+Production execution limits, failure sealing and input ceilings are unchanged.
+

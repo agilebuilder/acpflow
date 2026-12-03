@@ -682,3 +682,109 @@ pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod admission_boundary_tests {
+    use super::*;
+    use crate::{definition::LoadedDefinition, envelope::Envelope};
+
+    // Construct a valid durable completed tail through Store's existing API.
+    // No worker, clock, runtime RPC, allowance adjustment or sleep is involved.
+    fn completed_tail(bytes: usize) -> (tempfile::TempDir, Store, NodeInstance, Envelope) {
+        let dir = tempfile::tempdir().unwrap();
+        let definition_path = dir.path().join("flow.yaml");
+        let document = json!({
+            "acpflow_version":"1", "flow":{"id":"boundary","contract_version":"1"},
+            "runtimes":{"r":{"command":"unused-runtime","args":[]}},
+            "nodes":[{"id":"tail","type":"agent","runtime":"r",
+                "input":{"template":"unused"},"output_contract":{"structured":"none"}}],
+            "edges":[{"id":"begin","from":"start","to":"tail"},
+                {"id":"normal","from":"tail","to":"end"},
+                {"id":"spent","from":"tail","to":"end"}],
+            "loop_region":{"id":"repeat","max_iterations":2,"exit_gate":"false == true",
+                "body":["nodes.tail"],"on_exhausted":"spent"}
+        });
+        std::fs::write(&definition_path, serde_yaml::to_string(&document).unwrap()).unwrap();
+        let definition = LoadedDefinition::load(&definition_path).unwrap();
+        let mut store = Store::open(&dir.path().join("state.db")).unwrap();
+        store
+            .create_flow("boundary", &definition, &json!({"n":0}), dir.path())
+            .unwrap();
+        let id = store.flow("boundary").unwrap().current_node_ids[0].clone();
+        store.start_node(&id, "\"unused\"").unwrap();
+        let node = store.node(&id).unwrap();
+        let mut envelope: Envelope = serde_json::from_value(json!({
+            "envelope_version":"1", "node_id":"tail", "attempt":1,
+            "reattempted":false, "text":"", "stop_reason":"end_turn", "error_class":null,
+            "structured":null, "structured_provenance":null, "artifacts":[],
+            "usage":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0},
+            "events_ref":format!("eventlog://boundary/{}/1",node.event_node_key()),
+            "started_at":node.started_at, "finished_at":node.started_at
+        }))
+        .unwrap();
+        let overhead = event::encode(&envelope.as_value().unwrap()).unwrap().len();
+        envelope.text = "x".repeat(bytes.checked_sub(overhead).unwrap());
+        store.complete_node(&id, &envelope).unwrap();
+        let node = store.node(&id).unwrap();
+        assert_eq!(node.status, NodeStatus::Succeeded);
+        let persisted = node.output_envelope.as_ref().unwrap().clone();
+        assert_eq!(
+            event::encode(&persisted.as_value().unwrap()).unwrap().len(),
+            bytes
+        );
+        (dir, store, node, persisted)
+    }
+
+    #[test]
+    fn exact_one_mib_admits_only_the_previous_envelope() {
+        let (_dir, mut store, node, envelope) = completed_tail(1024 * 1024);
+        assert!(matches!(
+            store.advance_loop(&node).unwrap(),
+            Some(LoopAdvance::Continue)
+        ));
+        let nodes = store.nodes("boundary").unwrap();
+        assert_eq!(nodes.len(), 2);
+        let next = nodes.iter().find(|n| n.iteration == Some(2)).unwrap();
+        assert_eq!(next.status, NodeStatus::Pending);
+        assert_eq!(
+            store.loop_round(next).unwrap().unwrap().input,
+            envelope.as_value().unwrap()
+        );
+        assert_eq!(
+            store
+                .events(Some("boundary"))
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "LoopNextIteration")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn one_byte_over_one_mib_cannot_commit_a_next_round() {
+        let (_dir, mut store, node, envelope) = completed_tail(1024 * 1024 + 1);
+        let before = store.events(Some("boundary")).unwrap();
+        let round = store.loop_round(&node).unwrap().unwrap();
+        assert!(matches!(
+            store.advance_loop(&node),
+            Err(Error::Code(crate::code::CodeError::InputLimit))
+        ));
+        let after = store.events(Some("boundary")).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.last().unwrap().hash, before.last().unwrap().hash);
+        assert_eq!(store.nodes("boundary").unwrap().len(), 1);
+        assert_eq!(store.loop_round(&node).unwrap().unwrap(), round);
+        assert_eq!(
+            store
+                .node(&node.id)
+                .unwrap()
+                .output_envelope
+                .unwrap()
+                .as_value()
+                .unwrap(),
+            envelope.as_value().unwrap()
+        );
+        assert!(!after.iter().any(|e| e.kind == "LoopNextIteration"));
+    }
+}
