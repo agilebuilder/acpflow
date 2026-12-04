@@ -122,6 +122,23 @@ pub struct OperationView {
     pub controller_epoch: u64,
     pub controller_phase: ControllerPhase,
 }
+/// Safe final/public projection. No event hashes, artifacts or runtime details.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicOutput {
+    pub text: String,
+    pub structured: Value,
+    pub stop_reason: crate::envelope::StopReason,
+    pub error_class: Option<crate::state::ErrorClass>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationSnapshot {
+    pub v: u8,
+    pub operation: OperationView,
+    pub output: Option<PublicOutput>,
+    pub usage: crate::metering::TokenTotals,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControllerPhase {
@@ -377,6 +394,33 @@ impl Integration {
             let view = read_view(&store.connection, caller, operation)?;
             caller.check(&store.connection, Some((&view.workflow, &view.revision)))?;
             Ok(view)
+        })
+    }
+    /// Read sealed outputs and actual-turn totals in the same authenticated
+    /// snapshot. Never re-evaluate output expressions or count replay as usage.
+    pub fn snapshot(&self, caller: &Caller, operation: &str) -> Result<OperationSnapshot> {
+        self.store.consistent_read(|store| {
+            crate::recovery::scan(store)?;
+            caller.check(&store.connection, None)?;
+            let view = read_view(&store.connection, caller, operation)?;
+            caller.check(&store.connection, Some((&view.workflow, &view.revision)))?;
+            let output = if view.status.terminal() {
+                store.flow_output(&view.flow_id)?.map(|e| PublicOutput {
+                    text: e.text,
+                    structured: e.structured,
+                    stop_reason: e.stop_reason,
+                    error_class: e.error_class,
+                })
+            } else {
+                None
+            };
+            let usage = store.metering_view(&view.flow_id)?.flow_totals;
+            Ok(OperationSnapshot {
+                v: 1,
+                operation: view,
+                output,
+                usage,
+            })
         })
     }
     pub fn start(&mut self, caller: &Caller, request: &Request) -> Result<StartReceipt> {

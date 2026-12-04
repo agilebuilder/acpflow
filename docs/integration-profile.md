@@ -64,6 +64,59 @@ and do not synchronously reenter Store/control methods from an observer.
 
 ## Qualification
 
+### Experimental ACP Runtime
+
+Build `cargo build --locked --features integration --bin acpflow-acp` and launch
+`acpflow-acp serve --profile <protected-profile>`. Provision the owner-only
+profile with `LaunchProfile::provision` before launch; its credential is never a
+command-line/environment argument. Bootstrap errors are fixed classifications,
+not paths, database details or credential values. Stdout contains only ACP
+JSON-lines. The operator profile selects registered immutable workflows,
+workspaces, Runtime commands and the Code worker. A client cannot override them.
+
+Initialize negotiates ACP v1 and returns the allowlisted catalog under
+`_meta["acpflow/integration"]`. Create a session with no MCP servers; client cwd
+is ignored as authority and is never created. There are at most64 outer sessions
+per connection and one active operation per session. The existing eight-active-
+controller principal limit also applies across connections. This initial profile
+supports only noninteractive registered workflows without secrets, fan-out or
+loop regions; those remain separate required integration work. Load, active
+attach/recovery, host permission/form callbacks and non-text prompt blocks are
+not advertised or silently approved.
+
+Send one text block containing the strict invocation descriptor:
+
+```json
+{"v":1,"action":"start","workflow":"demo","revision":"<catalog revision>","input":{"value":10},"idempotencyKey":"one-invocation"}
+```
+
+The same caller/key/input reuses the persisted operation, without dispatching a
+new turn. A different invocation while that session owns active/uncertain work
+is refused. The same session can admit another workflow after proven terminal
+driver closure. A prompt waits at most300s; expiration returns the authenticated
+current snapshot and pending flag while its already-admitted driver continues
+under the still-open connection. It does not cancel, attach or reset allowances.
+
+Progress uses stable node-instance/attempt tool-call IDs and namespaced opaque
+store/flow/event identities plus the durable sequence encoded as a decimal
+string. Only node start/completion/failure/cancellation status is projected;
+raw event payloads, content hashes, process observations and Runtime transcripts
+are excluded. Retained-history replay/load is not yet enabled. A final message
+contains an authenticated v1 operation snapshot with actual flow status,
+separate controller phase, sealed public text/structured output, stop reason,
+error class and actual-turn token totals. Unknown usage remains unknown; Code
+and transport work do not become model turns. The final message is flushed
+before completing its prompt. ACP end_turn alone never means business success.
+
+An oversized final message returns output_too_large and an output-free snapshot;
+the committed Engine result is retained. Standard session/cancel invokes the
+sealed same-Engine durable cancel path. Stdio EOF and owner-task loss first
+serialize admission shutdown with callback revocation, then stop owned work
+best-effort. They do not emit CancelRequested or claim whole-tree cleanup,
+Detached, release of uncertain capacity or recoverable authority. Full native
+detach/recovery remains separately gated. Browser/HTTP observer loss will not
+be substituted for this controller-bearing stdio lifetime.
+
 ### Bounded ACP carrier prerequisite
 
 With the `integration` feature, `integration::wire::Wire::new` provides an SDK

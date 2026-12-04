@@ -48,6 +48,8 @@ jobs:
         run: cargo +stable test --locked --features integration,test-hooks --test m3_admission --test m3_admission_independent -- --test-threads=1
       - name: Required protected bootstrap and lifecycle controls
         run: cargo +stable test --locked --features integration,test-hooks --test m3_bootstrap --test m3_profile_independent --test m3_control_independent -- --test-threads=1
+      - name: Required bounded ACP carrier and actual Engine adapter
+        run: cargo +stable test --locked --features integration,test-hooks --test integration_wire --test m3_wire_independent --test integration_acp --test m3_acp_independent -- --test-threads=1
       - name: Check integration feature
         run: cargo +stable clippy --locked --features integration --all-targets -- -D warnings
       - name: Diagnose code worker limits after a failure

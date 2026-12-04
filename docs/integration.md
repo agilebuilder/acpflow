@@ -78,10 +78,20 @@ pretend cleanup, detach, recovered allowance or reusable capacity.
 
 Normal terminal shutdown is supported; active detach, reattach, crash recovery,
 secret injection and new platform-native guarantees remain disabled pending
-phase3.2 evidence. Missing closure stays busy/quarantined. The ACP adapter,
-sidecar, SDK and MCP transports are subsequent checkpoints, not advertised by
-this database/Rust foundation. Default-feature databases and legacy frozen
+phase3.2 evidence. Missing closure stays busy/quarantined. An experimental ACP
+adapter now serves the limited profile described below; sidecar, SDK and MCP
+transports remain later checkpoints. Default-feature databases and legacy frozen
 history remain unchanged; schema10 setup is explicit.
 
 See [protected bootstrap and lifecycle controls](integration-profile.md) for
 owner-only launch profiles, explicit cancellation and quarantine boundaries.
+
+The optional `acpflow-acp` binary connects protected profiles to actual Engine
+execution, bounded ACP v1 IO, safe node-status progress and sealed final public
+output with actual-turn usage. Standard-only noninteractive clients can use it.
+This does not certify the owned browser demo, complete replay/load, interactions
+or active native recovery. Exact idempotency conflict error classification is
+still pending public error normalization: replay is once-only, but this adapter
+currently returns operation_unavailable instead of the contracted
+idempotency_conflict for changed input under an existing caller key. No old input
+is exposed. The distinction must be completed before claiming the full interface.

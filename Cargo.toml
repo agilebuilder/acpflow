@@ -80,7 +80,7 @@ tokio = { version = "1", features = ["net"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_Security", "Win32_UI_Shell", "Win32_System_Console", "Win32_System_IO"] }
 
 [features]
-integration = ["rusqlite/functions", "dep:subtle", "dep:futures-util"]
+integration = ["rusqlite/functions", "dep:subtle", "dep:futures-util", "tokio/io-std"]
 test-hooks = ["agent-client-protocol/stdio"]
 
 [dev-dependencies]
@@ -91,6 +91,11 @@ agent-client-protocol = { version = "=5.2.0", features = ["stdio", "unstable_end
 [[bin]]
 name = "acpflow-code-worker"
 path = "src/bin/code_worker.rs"
+
+[[bin]]
+name = "acpflow-acp"
+path = "src/bin/acp.rs"
+required-features = ["integration"]
 
 [[bin]]
 name = "acp-test-agent"
