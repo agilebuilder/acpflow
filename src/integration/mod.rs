@@ -19,5 +19,6 @@ pub use question_storage::StoredQuestion;
 pub use question_storage::{QuestionReceipt, QuestionView};
 pub mod replay;
 pub mod request;
+pub mod sidecar;
 pub(crate) mod storage;
 pub mod wire;
