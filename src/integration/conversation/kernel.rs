@@ -136,6 +136,9 @@ pub(super) fn marker_for(db: &Connection, flow: &str) -> Result<Option<Marker>> 
     }
     Ok(rows.into_iter().next().map(|(_, m)| m))
 }
+pub(super) fn conversation_id(db: &Connection, flow: &str) -> Result<Option<String>> {
+    Ok(marker_for(db, flow)?.map(|marker| marker.conversation_id))
+}
 pub(super) fn policy(db: &Connection, id: &str) -> Result<Option<RetentionPolicy>> {
     let mut policy = None;
     for (_, m) in markers(db)?

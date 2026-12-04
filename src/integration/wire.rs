@@ -85,6 +85,18 @@ impl EventSink {
     /// The receipt completes only after its full line is written and flushed.
     /// Exhaustion revokes this connection; it never silently drops progress.
     pub fn send(&self, event: SessionNotification) -> Result<oneshot::Receiver<()>, Disconnect> {
+        self.enqueue(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":event}))
+    }
+    /// Trusted replacement view, separate from the canonical conversation.
+    /// Receipts retain the same bounded queue and flush-before-response promise.
+    pub(crate) fn view(
+        &self,
+        session: &agent_client_protocol::v1::schema::SessionId,
+        view: serde_json::Value,
+    ) -> Result<oneshot::Receiver<()>, Disconnect> {
+        self.enqueue(serde_json::json!({"jsonrpc":"2.0","method":"_acpflow/view","params":{"sessionId":session,"_meta":{"acpflow/integration":view}}}))
+    }
+    fn enqueue(&self, value: serde_json::Value) -> Result<oneshot::Receiver<()>, Disconnect> {
         let fail = |reason| {
             self.closed.cancel();
             reason
@@ -92,7 +104,6 @@ impl EventSink {
         if self.closed.is_cancelled() {
             return Err(Disconnect::SlowConsumer);
         }
-        let value = serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":event});
         let mut bytes = serde_json::to_vec(&value).map_err(|_| fail(Disconnect::InvalidFrame))?;
         bytes.push(b'\n');
         if bytes.len() > MAX_BYTES {
@@ -359,7 +370,7 @@ impl Wire {
                         let mut value = match serde_json::to_value(RawJsonRpcMessage::Response(response)) { Ok(v)=>v, Err(_)=>return Disconnect::InvalidSdkOutput };
                         if let Some(error) = value.get_mut("error") {
                             let code = error.get("code").and_then(|v|v.as_i64()).unwrap_or(-32603);
-                            let label = match code { -32700=>"parse_error", -32600=>"invalid_request", -32601=>"method_not_found", -32602=>"invalid_params", -32010=>"operation_busy", -32011=>"not_initialized", -32012=>"unsupported_capability", -32013=>"output_too_large", -32014=>"permission_denied", -32015=>"operation_unavailable", -32016=>"idempotency_conflict", -32017=>"operation_pending", -32018=>"history_unavailable", -32019=>"cursor_ahead", _=>"request_failed" };
+                            let label = match code { -32700=>"parse_error", -32600=>"invalid_request", -32601=>"method_not_found", -32602=>"invalid_params", -32010=>"operation_busy", -32011=>"not_initialized", -32012=>"unsupported_capability", -32013=>"output_too_large", -32014=>"permission_denied", -32015=>"operation_unavailable", -32016=>"idempotency_conflict", -32017=>"operation_pending", -32018=>"history_unavailable", -32019=>"cursor_ahead", -32020=>"cursor_expired", _=>"request_failed" };
                             *error = serde_json::json!({"code":code,"message":label,"data":{"v":1,"code":label,"correlationId":uuid::Uuid::new_v4().simple().to_string(),"retryable":false}});
                         }
                         let mut bytes = match serde_json::to_vec(&value) { Ok(v)=>v, Err(_)=>return Disconnect::InvalidSdkOutput };

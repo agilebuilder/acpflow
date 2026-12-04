@@ -15,6 +15,8 @@ pub enum ReplayError {
     InvalidCursor,
     #[error("cursor is ahead of its source")]
     CursorAhead,
+    #[error("cursor precedes the retained projection window")]
+    CursorExpired(Box<ExpiredPage>),
     #[error("retained projection history is unavailable")]
     HistoryUnavailable,
     #[error("replay page exceeds its byte limit")]
@@ -44,6 +46,23 @@ pub struct ReplayPage {
     pub cursor: String,
     pub caught_up: bool,
     pub snapshot: OperationSnapshot,
+}
+/// Current replacement authority plus an explicit, owned restart position.
+/// This is a read result, never a new operation or an outbox acknowledgement.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpiredPage {
+    pub v: u8,
+    pub operation_id: String,
+    pub after: Option<String>,
+    pub retained_floor: String,
+    pub restart: String,
+    pub snapshot: OperationSnapshot,
+}
+impl std::fmt::Debug for ExpiredPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExpiredPage([authorized view omitted])")
+    }
 }
 
 /// Shared with the live ACP projection: no raw payload, fingerprint or audit row.
@@ -127,12 +146,24 @@ impl Integration {
             flows.extend(store.descendant_flows(root)?);
             let source=store.events(None)?.into_iter().filter(|e|flows.contains(&e.flow_instance_id)).collect::<Vec<_>>();
             let highest=source.last().ok_or(Error::Corrupt)?.seq;
+            let supplied=after;
             let after=match after {
                 None=>0,
                 Some(value)=>match position(caller,operation,value) {Some(v)=>v,None=>return Ok(Err(ReplayError::InvalidCursor))},
             };
             if after>highest {return Ok(Err(ReplayError::CursorAhead));}
             if after!=0 && !source.iter().any(|e|e.seq==after) {return Ok(Err(ReplayError::InvalidCursor));}
+            let floor=match self.retained_floor(caller,operation,root) {
+                Ok(value)=>value,
+                Err(super::conversation::ConversationError::HistoryUnavailable)=>return Ok(Err(ReplayError::HistoryUnavailable)),
+                Err(super::conversation::ConversationError::OutputTooLarge)=>return Ok(Err(ReplayError::OutputTooLarge)),
+                Err(super::conversation::ConversationError::Source(cause))=>return Err(cause),
+            };
+            if after<floor {
+                let expired=ExpiredPage{v:1,operation_id:operation.into(),after:supplied.map(str::to_owned),retained_floor:floor.to_string(),restart:cursor(caller,operation,floor)?,snapshot};
+                if serde_json::to_vec(&expired).map_err(|_|Error::Corrupt)?.len()+1>super::wire::MAX_BYTES {return Ok(Err(ReplayError::OutputTooLarge));}
+                return Ok(Err(ReplayError::CursorExpired(Box::new(expired))));
+            }
             let mut scanned=after;let mut items=Vec::new();
             for event in source.iter().filter(|e|e.seq>after) {
                 scanned=event.seq;

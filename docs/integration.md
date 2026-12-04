@@ -137,5 +137,5 @@ The trusted Rust foundation also supports `start_in_conversation`, ordered
 single-active admission, metadata-only association and deterministic retention.
 See the [canonical history API and limits](integration-replay.md#trusted-rust-conversation-foundation).
 The opaque display ID is not a credential or a native responder. Native
-session/load delivery, cursor expiration and controller recovery still require
+session/load delivery and controller recovery still require
 their separate implementation/platform-evidence gates.

@@ -136,6 +136,25 @@ impl Integration {
 }
 
 impl Integration {
+    pub(crate) fn retained_floor(
+        &self,
+        caller: &Caller,
+        operation: &str,
+        flow: &str,
+    ) -> std::result::Result<i64, ConversationError> {
+        let Some(id) = kernel::conversation_id(&self.store.connection, flow)? else {
+            return Ok(0);
+        };
+        let context = self.load_conversation(caller, &id)?;
+        let history = self.conversation_history(caller, &context)?;
+        history
+            .excluded_through
+            .get(operation)
+            .map_or(Ok(0), |seq| {
+                seq.parse()
+                    .map_err(|_| ConversationError::Source(Error::Corrupt))
+            })
+    }
     /// Trusted local operator choice for a new origin. Wire requests cannot
     /// supply or alter retention. Existing frozen policy is never replaced.
     pub fn new_conversation_with_retention(

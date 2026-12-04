@@ -236,6 +236,8 @@
     "tests/m3_conversation_history_independent.rs",
     "tests/m3_conversation_origin.rs",
     "tests/m3_conversation_origin_independent.rs",
+    "tests/m3_cursor_expiration.rs",
+    "tests/m3_cursor_expiration_independent.rs",
     "tests/m3_error_contract_independent.rs",
     "tests/m3_inner_question.rs",
     "tests/m3_inner_question_independent.rs",

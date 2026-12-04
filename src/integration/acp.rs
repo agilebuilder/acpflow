@@ -248,7 +248,9 @@ where
         },agent_client_protocol::on_receive_request!())
         .on_receive_request(async move |request:ClientRequest,responder,_cx| {
             let ClientRequest::ExtMethodRequest(request)=request else {return Err(error(-32601));};
-            let value=extension_request(&extension,request)?;
+            let value=if request.method.as_ref()=="_acpflow/events" {
+                read_events(&extension,request).await?
+            } else {extension_request(&extension,request)?};
             responder.respond(value)
         },agent_client_protocol::on_receive_request!())
         .connect_to(channel).await
@@ -467,44 +469,64 @@ struct ReadEvents {
     after: Option<String>,
     limit: usize,
 }
+async fn read_events(adapter: &Adapter, request: ExtRequest) -> Result<Value, Error> {
+    let query: ReadEvents =
+        serde_json::from_str(request.params.get()).map_err(|_| error(-32602))?;
+    if query.v != 1
+        || query.operation_id.len() != 35
+        || !query.operation_id.starts_with("op_")
+        || !query.operation_id[3..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(error(-32602));
+    }
+    // Do not hold std locks while waiting for the real transport flush.
+    let result = {
+        let open = adapter.open.lock().map_err(unavailable)?;
+        if !*open {
+            return Err(error(-32015));
+        }
+        let session = adapter.session(&query.session_id)?;
+        let api = session.api.lock().map_err(unavailable)?;
+        api.events(
+            &session.caller,
+            &query.operation_id,
+            query.after.as_deref(),
+            query.limit,
+        )
+    };
+    match result {
+        Ok(page) => serde_json::to_value(page).map_err(unavailable),
+        Err(super::replay::ReplayError::CursorExpired(expired)) => {
+            let mut view = serde_json::to_value(expired).map_err(unavailable)?;
+            view["kind"] = json!("cursor_expired");
+            adapter
+                .sink
+                .view(&query.session_id, view)
+                .map_err(unavailable)?
+                .await
+                .map_err(unavailable)?;
+            Err(error(-32020))
+        }
+        Err(cause) => Err(match cause {
+            super::replay::ReplayError::InvalidCursor => error(-32602),
+            super::replay::ReplayError::CursorAhead => error(-32019),
+            super::replay::ReplayError::HistoryUnavailable => error(-32018),
+            super::replay::ReplayError::OutputTooLarge => error(-32013),
+            super::replay::ReplayError::Source(cause) => start_error(cause),
+            super::replay::ReplayError::CursorExpired(_) => {
+                unreachable!("handled typed expiration")
+            }
+        }),
+    }
+}
 fn extension_request(adapter: &Adapter, request: ExtRequest) -> Result<Value, Error> {
     let open = adapter.open.lock().map_err(unavailable)?;
     if !*open {
         return Err(error(-32015));
     }
     match request.method.as_ref() {
-        "_acpflow/events" => {
-            let query: ReadEvents =
-                serde_json::from_str(request.params.get()).map_err(|_| error(-32602))?;
-            if query.v != 1
-                || query.operation_id.len() != 35
-                || !query.operation_id.starts_with("op_")
-                || !query.operation_id[3..]
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit())
-            {
-                return Err(error(-32602));
-            }
-            let session = adapter.session(&query.session_id)?;
-            let page = session
-                .api
-                .lock()
-                .map_err(unavailable)?
-                .events(
-                    &session.caller,
-                    &query.operation_id,
-                    query.after.as_deref(),
-                    query.limit,
-                )
-                .map_err(|e| match e {
-                    super::replay::ReplayError::InvalidCursor => error(-32602),
-                    super::replay::ReplayError::CursorAhead => error(-32019),
-                    super::replay::ReplayError::HistoryUnavailable => error(-32018),
-                    super::replay::ReplayError::OutputTooLarge => error(-32013),
-                    super::replay::ReplayError::Source(cause) => start_error(cause),
-                })?;
-            serde_json::to_value(page).map_err(unavailable)
-        }
         "_acpflow/operation" => {
             let query: ReadOperation =
                 serde_json::from_str(request.params.get()).map_err(|_| error(-32602))?;

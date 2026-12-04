@@ -63,13 +63,13 @@ text. This read extension does not advertise loadSession or restore control.
 
 ## Remaining boundaries
 
-This is event pagination, not complete ACP conversation/load or a history UI.
-The Engine log remains append-only: no pruning/retention anchor was introduced.
-A damaged/deleted source is not called a valid pruned history or replaced with
-an unproven snapshot. Legitimate retention/cursor_expired behavior, full native
-load replay, questions and active detach/recovery remain separate required
-integration gates; none is claimed from these pages. Old authentic operations
-can still be inspected without retroactively acquiring a projection version.
+Progress pages alone are not complete ACP conversation/load or a history UI.
+The source log remains append-only; no Engine evidence is physically pruned.
+Unmarked ordinary operations keep the original unpruned progress behavior.
+Newly conversation-bound operations use the logical window described below.
+Damaged/deleted source is not called valid retention or replaced with an
+unproven snapshot. Complete native load, its live/load equivalence, browser
+restoration and active detach/recovery remain separate required gates.
 
 ## Trusted Rust conversation foundation
 
@@ -107,7 +107,35 @@ splits frames. `complete:false` and per-operation `excludedThrough` identify a
 real truncated prefix; `require_complete()` returns `HistoryUnavailable`.
 Unmarked old histories cannot be presented as complete new-version histories.
 
-This foundation does not enable native `session/load`, native expired-cursor
-handling or active detach/recovery. Those remain separate implementation and
-platform-evidence gates. Reading history does not drive, decide, acknowledge
-outbox or accumulate the replacement usage totals.
+This foundation does not enable native `session/load` or active detach/recovery.
+Those remain separate implementation and platform-evidence gates. Reading history
+does not drive, decide, acknowledge outbox or accumulate replacement usage totals.
+
+## Legitimate cursor expiration
+
+For conversation-bound operations, the event-page floor is the greatest excluded
+canonical source sequence belonging to that operation/root-child source set.
+An absent cursor starts at0. A valid owned cursor below the floor returns typed
+`ReplayError::CursorExpired(Box<ExpiredPage>)`: version, operationId, requested
+after, retainedFloor, restart and a current replacement OperationSnapshot.
+Restart is the existing principal/operation-scoped rp1 cursor at the floor;
+requesting exactly that cursor explicitly resumes after the retained boundary.
+A floor is never manufactured by deleting events. Ordinary unmarked operations
+keep floor0 and are not reinterpreted as canonical conversations.
+
+Malformed/foreign/non-source positions refuse and an owned position ahead of
+its actual source remains cursor_ahead. Repeated reads/restarts create no event,
+controller, turn or acknowledgement. The same consistent DB snapshot supplies
+the floor, source high-water and current output/usage; totals are replacements.
+
+The native `_acpflow/events` extension first writes and fully flushes a bounded
+notification named `_acpflow/view`. Its params contain sessionId and the
+replacement expiration view under `_meta["acpflow/integration"]`, including v1,
+kind cursor_expired, operationId, after, retainedFloor, restart and snapshot.
+Only after that flush does the RPC return fixed error -32020/cursor_expired.
+The error data retains the existing v/code/correlationId/retryable schema;
+no snapshot or arbitrary source text is inserted into it. Queue exhaustion,
+write/flush failure or disconnect closes/quarantines the connection rather
+than claiming the view/error pair was delivered. Views share the existing
+1MiB/256-frame queue and per-write deadline. A client must not treat this
+replacement view as a canonical conversation message or add its usage again.
