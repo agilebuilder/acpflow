@@ -36,7 +36,7 @@ include = [
     "/Cargo.toml", "/Cargo.lock", "/README.md", "/README.zh-CN.md", "/LICENSE",
     "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md",
     "/docs/verification.md",
-    "/docs/integration-request.schema.json", "/docs/integration.md", "/docs/integration-profile.md", "/docs/integration-approval.md", "/docs/integration-permissions.md", "/docs/integration-replay.md",
+    "/docs/integration-request.schema.json", "/docs/integration.md", "/docs/integration-profile.md", "/docs/integration-approval.md", "/docs/integration-permissions.md", "/docs/integration-replay.md", "/docs/integration-question-validation.md",
     "/docs/secrets.md",
     "/docs/metering.md",
     "/docs/m2-1.1.md",

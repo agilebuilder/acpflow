@@ -108,3 +108,6 @@ are preserved.
 The [safe event-page guide](integration-replay.md) documents the authenticated
 read-only events API, frozen projection1 marker and bounded native ACP extension.
 It does not enable complete session/load conversation replay or native recovery.
+
+[Declared question validation](integration-question-validation.md) is a pure
+library prerequisite, not an enabled form or interactive storage capability.

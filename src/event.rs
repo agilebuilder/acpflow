@@ -217,7 +217,7 @@ fn redact_text(text: &str, secrets: &[String]) -> String {
     }
     result
 }
-fn is_secret_key(key: &str) -> bool {
+pub(crate) fn is_secret_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase().replace('-', "_");
     [
         "secret",
