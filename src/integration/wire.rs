@@ -217,6 +217,12 @@ impl Wire {
                         Ok(v) => v,
                         Err(_) => return Disconnect::InvalidFrame,
                     };
+                    if questions
+                        && matches!(&frame,RawJsonRpcMessage::Request(request) if request.method.as_ref()=="_acpflow/answer")
+                        && super::question::raw_value(&line, MAX_BYTES).is_err()
+                    {
+                        return Disconnect::InvalidFrame;
+                    }
                     // Keep raw form replies until duplicate-key validation, before
                     // the pinned SDK can normalize content or unknown annotations.
                     let raw_question = if let RawJsonRpcMessage::Response(ref reply) = frame {

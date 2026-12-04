@@ -8,7 +8,7 @@ use super::{
     request::{Command, Request},
     wire::{Disconnect, EventSink, MAX_BYTES, Wire},
 };
-use agent_client_protocol::{Agent, Error, schema::ProtocolVersion, v1::schema::*};
+use agent_client_protocol::{Agent, Error, UntypedMessage, schema::ProtocolVersion, v1::schema::*};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -76,6 +76,7 @@ struct Adapter {
     ready: AtomicBool,
     approval: AtomicBool,
     permission: AtomicBool,
+    question: AtomicBool,
     host_slots: Arc<tokio::sync::Semaphore>,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     sink: EventSink,
@@ -185,12 +186,13 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (channel, sink, wire) = Wire::with_permissions();
+    let (channel, sink, wire) = Wire::with_questions();
     let adapter = Arc::new(Adapter {
         profile: Arc::new(profile),
         ready: AtomicBool::new(false),
         approval: AtomicBool::new(false),
         permission: AtomicBool::new(false),
+        question: AtomicBool::new(false),
         host_slots: Arc::new(tokio::sync::Semaphore::new(32)),
         sessions: Mutex::new(BTreeMap::new()),
         sink,
@@ -212,8 +214,12 @@ where
             initialize.approval.store(supports,Ordering::Release);
             let permissions = supports && request.meta.as_ref().and_then(|m|m.get(META)).is_some_and(|m|m["toolPermissions"]==true);
             initialize.permission.store(permissions,Ordering::Release);
+            let forms = serde_json::to_value(&request.client_capabilities).map_err(unavailable)?;
+            let questions = permissions && forms.pointer("/elicitation/form").is_some_and(Value::is_object)
+                && request.meta.as_ref().and_then(|m|m.get(META)).is_some_and(|m|m["interactions"]==true);
+            initialize.question.store(questions,Ordering::Release);
             let mut response = InitializeResponse::new(ProtocolVersion::V1);
-            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":false,"interactions":false,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"eventReplay":true,"projectionVersion":1}})).map_err(unavailable)?);
+            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":false,"interactions":questions,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"eventReplay":true,"projectionVersion":1}})).map_err(unavailable)?);
             responder.respond(response)
         },agent_client_protocol::on_receive_request!())
         .on_receive_request(async move |request:NewSessionRequest,responder,_cx| {
@@ -319,9 +325,12 @@ async fn turn(
         if profile == "permission_v1" && !adapter.permission.load(Ordering::Acquire) {
             return Err(error(-32012));
         }
+        if profile == "interactive_v1" && !adapter.question.load(Ordering::Acquire) {
+            return Err(error(-32012));
+        }
         if !matches!(
             profile.as_str(),
-            "read_only_v1" | "approval_v1" | "permission_v1"
+            "read_only_v1" | "approval_v1" | "permission_v1" | "interactive_v1"
         ) {
             return Err(error(-32012));
         }
@@ -358,7 +367,10 @@ async fn turn(
                 Ok(())
             });
             let sid = request.session_id.clone();
-            if matches!(profile.as_str(), "approval_v1" | "permission_v1") {
+            if matches!(
+                profile.as_str(),
+                "approval_v1" | "permission_v1" | "interactive_v1"
+            ) {
                 let live = controller
                     .into_live(&session.caller, observer, adapter.profile.worker())
                     .map_err(start_error)?;
@@ -506,6 +518,25 @@ fn extension_request(adapter: &Adapter, request: ExtRequest) -> Result<Value, Er
             }
             let session = adapter.session(&query.session_id)?;
             snapshot(&session, &query.operation_id)
+        }
+        "_acpflow/answer" => {
+            if !adapter.question.load(Ordering::Acquire) {
+                return Err(error(-32012));
+            }
+            let command: DecisionEnvelope =
+                serde_json::from_str(request.params.get()).map_err(|_| error(-32602))?;
+            if !matches!(command.request.command(), Command::AnswerQuestion { .. }) {
+                return Err(error(-32012));
+            }
+            let session = adapter.session(&command.session_id)?;
+            let slot = session.slot.lock().map_err(unavailable)?;
+            let control = slot.control.as_ref().ok_or(error(-32014))?;
+            serde_json::to_value(
+                control
+                    .answer_question(&session.caller, &command.request)
+                    .map_err(start_error)?,
+            )
+            .map_err(unavailable)
         }
         "_acpflow/decision" => {
             let command: DecisionEnvelope =
@@ -658,6 +689,8 @@ async fn live_actor(actor: LiveActor) {
     let _ = initial.send(Some(completion));
     let mut native = None;
     let mut offered = None;
+    let mut question = None;
+    let mut question_offered = None;
     while live.paused() {
         if native.is_none() {
             match offer_permission(&adapter, &session, &sid, &operation, &connection, &offered) {
@@ -672,7 +705,36 @@ async fn live_actor(actor: LiveActor) {
                 }
             }
         }
+        if question.is_none() {
+            match offer_question(
+                &adapter,
+                &session,
+                &sid,
+                &operation,
+                &connection,
+                &question_offered,
+            ) {
+                Ok(Some(pending)) => {
+                    question_offered = Some(pending.view.request_id.clone());
+                    question = Some(pending);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = live.control().quarantine();
+                    return;
+                }
+            }
+        }
         tokio::select! {
+            (pending,answer)=question_result(&mut question)=>{
+                if let Some(answer)=answer {
+                    let mut command=json!({"v":1,"action":"answer_question","operationId":pending.operation_id,"controllerEpoch":pending.controller_epoch,"requestId":pending.request_id,"generation":pending.generation,"outcome":answer["action"]});
+                    if answer["action"]=="accept" {command["data"]=answer["content"].clone();}
+                    if let Ok(bytes)=serde_json::to_vec(&command)
+                        && let Ok(request)=Request::parse(&bytes) {let _=live.control().answer_question(&session.caller,&request);}
+                }
+                let _=complete(&adapter,&session,&sid,&operation,None).await;
+            }
             (pending,decision)=native_result(&mut native)=>{
                 if let Some(decision)=decision {
                     let command=serde_json::to_vec(&json!({"v":1,"action":"decide","operationId":pending.operation_id,"controllerEpoch":pending.controller_epoch,"requestId":pending.request_id,"generation":pending.generation,"decision":decision})).ok().and_then(|bytes|Request::parse(&bytes).ok());
@@ -688,6 +750,7 @@ async fn live_actor(actor: LiveActor) {
             job=commands.recv()=>{
                 let Some(job)=job else {return;};
                 native=None;
+                question=None;
                 let outcome=live.continue_operation(&session.caller,&job.request).await;
                 let completion=complete(&adapter,&session,&sid,&operation,outcome.err().map(|e|start_error(e).code.into())).await;
                 let _=job.reply.send(completion);
@@ -701,16 +764,12 @@ fn snapshot(session: &Session, operation: &str) -> Result<Value, Error> {
     let view = api
         .inspect(&session.caller, operation)
         .map_err(start_error)?;
-    if api
-        .catalog_profile(&session.caller, &view.workflow, &view.revision)
-        .map_err(start_error)?
-        .as_str()
-        == "approval_v1"
-        || api
-            .catalog_profile(&session.caller, &view.workflow, &view.revision)
+    if matches!(
+        api.catalog_profile(&session.caller, &view.workflow, &view.revision)
             .map_err(start_error)?
-            == "permission_v1"
-    {
+            .as_str(),
+        "approval_v1" | "permission_v1" | "interactive_v1"
+    ) {
         api.approval_snapshot(&session.caller, operation)
             .map_err(start_error)
     } else {
@@ -874,4 +933,86 @@ async fn native_result(
         _ => None,
     };
     (p.view, decision)
+}
+
+struct NativeQuestion {
+    view: super::QuestionView,
+    reply: oneshot::Receiver<Result<Value, Error>>,
+    deadline: tokio::time::Instant,
+}
+fn offer_question(
+    adapter: &Adapter,
+    session: &Session,
+    sid: &SessionId,
+    operation: &str,
+    connection: &ClientConnection,
+    previous: &Option<String>,
+) -> Result<Option<NativeQuestion>, Error> {
+    if !adapter.question.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let api = session.api.lock().map_err(unavailable)?;
+    let op = api
+        .inspect(&session.caller, operation)
+        .map_err(start_error)?;
+    if api
+        .catalog_profile(&session.caller, &op.workflow, &op.revision)
+        .map_err(start_error)?
+        != "interactive_v1"
+    {
+        return Ok(None);
+    }
+    let pending = api
+        .questions(&session.caller, operation)
+        .map_err(start_error)?;
+    let Some(view) = pending.into_iter().find(|q| q.status == "pending") else {
+        return Ok(None);
+    };
+    if previous.as_deref() == Some(&view.request_id) {
+        return Ok(None);
+    }
+    let permit = adapter
+        .host_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| error(-32010))?;
+    // Preserve the exact validated primitive JSON (including integer precision)
+    // instead of normalizing through the SDK's i64/f64 content enum.
+    let request = UntypedMessage::new(
+        "elicitation/create",
+        json!({"mode":"form","sessionId":sid,
+        "message":view.message,"requestedSchema":view.schema,
+        "_meta":{META:{"v":1,"kind":"question","operationId":view.operation_id,
+            "controllerEpoch":view.controller_epoch,"nodeId":view.node_id,"attempt":view.attempt,
+            "requestId":view.request_id,"generation":view.generation,
+            "contentNotice":view.content_notice,"authorizationScope":view.authorization_scope}}}),
+    )?;
+    let (send, reply) = oneshot::channel();
+    connection
+        .send_request(request)
+        .on_receiving_result(move |result| async move {
+            let _permit = permit;
+            let _ = send.send(result);
+            Ok(())
+        })?;
+    Ok(Some(NativeQuestion {
+        view,
+        reply,
+        deadline: tokio::time::Instant::now() + TURN_WAIT,
+    }))
+}
+async fn question_result(
+    pending: &mut Option<NativeQuestion>,
+) -> (super::QuestionView, Option<Value>) {
+    let result = if let Some(p) = pending.as_mut() {
+        tokio::time::timeout_at(p.deadline, &mut p.reply).await
+    } else {
+        std::future::pending().await
+    };
+    let p = pending.take().expect("a native question was selected");
+    let answer = match result {
+        Ok(Ok(Ok(value))) => Some(value),
+        _ => None,
+    };
+    (p.view, answer)
 }

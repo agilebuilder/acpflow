@@ -109,17 +109,12 @@ The [safe event-page guide](integration-replay.md) documents the authenticated
 read-only events API, frozen projection1 marker and bounded native ACP extension.
 It does not enable complete session/load conversation replay or native recovery.
 
-[Declared question validation](integration-question-validation.md) is a pure
-library prerequisite, not an enabled form or interactive storage capability.
+[Declared question validation](integration-question-validation.md) is the pure
+library prerequisite. [Private commitments](integration-question-records.md) and
+[guarded persistence/slots](integration-question-storage.md) add explicit schema11
+operator setup without reinterpreting old history.
 
-Private record primitives: [question commitments](integration-question-records.md).
-This foundation does not activate database persistence or native questions.
-
-Explicit trusted Rust storage: [question persistence and slots](integration-question-storage.md).
-Native question negotiation/forms and controller recovery remain disabled.
-
-Explicit trusted Rust storage: [question persistence and slots](integration-question-storage.md).
-Native question negotiation/forms and controller recovery remain disabled.
-
-Trusted live controllers support [inner Runtime questions](integration-runtime-questions.md).
-Outer host/browser forms and active Root recovery remain separate gates.
+[Runtime questions](integration-runtime-questions.md) documents actual inner
+suspension/re-presentation, trusted shared answers and the explicitly negotiated
+outer native form/answer route. The owned browser form UI, full conversation/load
+replay, full profiles and active Root recovery remain separate required gates.

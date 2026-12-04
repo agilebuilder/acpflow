@@ -1077,6 +1077,21 @@ impl Engine {
                     if request.status != "decided" {
                         return Err(Error::Corrupt);
                     }
+                    // Schema11's answered approval slot must be released by the
+                    // existing durable resume event before NodeComplete. Old
+                    // standalone/integration histories retain their event path.
+                    #[cfg(feature = "integration")]
+                    self.state.write(|store| {
+                        if store.schema_version == 11
+                            && crate::integration::question_storage::owned(
+                                &store.connection,
+                                &instance.id,
+                            )?
+                        {
+                            store.resume_human(&request)?;
+                        }
+                        Ok(())
+                    })?;
                     let approved = request.approved.ok_or(Error::Corrupt)?;
                     let mut metadata = meta(&instance);
                     metadata.finished_at = request.decided_at.ok_or(Error::Corrupt)?;

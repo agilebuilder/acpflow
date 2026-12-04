@@ -1,9 +1,10 @@
-# Inner Runtime questions and explicit continuation
+# Declared Runtime questions and explicit continuation
 
 The interactive Rust controller can run a declared question through the actual
-Engine and inner ACP Runtime. Outer native host/browser forms remain a separate
-checkpoint: current `acpflow-acp serve` clients still refuse interactive workflow
-admission. This is not active detach/attach or Root-process recovery.
+Engine and inner ACP Runtime. The outer ACP adapter also supports explicitly
+negotiated native forms and a shared guarded answer route. The owned browser
+form UI remains a separate checkpoint. This is not active detach/attach or
+Root-process recovery.
 
 ## Compatible Runtime
 
@@ -94,4 +95,49 @@ outstanding native-request byte budget, charged through a matching reply.
 Unknown/duplicate replies have no decision effect. Explicit session cancellation
 still bypasses a full SDK ledger. The carrier closing, timing out or losing a
 responder does not manufacture a durable question outcome, tool grant or closure
-certificate. Actual outer serving/owned-browser mapping remains a separate gate.
+certificate. Actual serving separately requires the capability negotiation below; the owned
+browser form mapping remains a separate gate.
+
+## Actual outer ACP adapter
+
+An interactive client must initialize with native client capability
+`elicitation.form={}` and all v1 integration namespace flags:
+`workflowApproval:true`, `explicitContinue:true`, `toolPermissions:true`, and
+`interactions:true`. The response's interactions flag reflects that negotiated
+combination. Missing native/namespace support refuses interactive_v1 admission
+before a new flow is created; earlier profiles retain their behavior.
+
+After an interactive `session/prompt` start reaches its durable waiting state,
+the actual adapter offers a new native session-scoped `elicitation/create`.
+Its namespace contains operationId/controllerEpoch/nodeId/attempt/requestId/
+generation, kind question, contentNotice untrusted_business_content and scope
+non_secret_question with grants false. Message/schema come from the authenticated
+frozen descriptor. No answer value, private fingerprint/key/tag, inner session ID
+or old inner responder is included. Native message/RPC and prompt responses can
+arrive in either order; clients must keep receiving both directions.
+
+Only a valid explicit accept/decline/cancel response invokes the existing shared
+Control::answer_question transaction. It never automatically continues execution.
+The current view is published after that transaction; current questions expose
+pending/answered identity and source semantics, never the submitted data.
+Native timeout/error/drop leaves pending. A malformed raw frame may close the
+connection without an answer. A question outcome is neither tool authorization
+nor flow cancellation. Explicit session/cancel still wins under the guarded
+transaction ordering; a late response cannot revive cancelled work.
+
+The versioned `_acpflow/answer` extension takes exactly
+`{"sessionId":"current-outer-session","request":<validated answer_question command>}`.
+The original JSON frame is checked for duplicate keys before SDK conversion.
+The shared Control checks the original caller session, live paused driver,
+operation/epoch/request/generation/kind, known values and frozen schema. Matching
+receipts are read-only, conflicting data/outcomes refuse, and a corrected explicit
+submission is possible after a failed native answer while the controller remains
+active. `_acpflow/operation` returns the current snapshot/continuationRequired;
+`session/prompt` with a separate continue command alone dispatches the next turn.
+No data is exposed by the immutable receipt.
+
+The adapter uses the pinned SDK's untyped message/Value request after strict
+validation to preserve original primitive JSON values, including integers above
+i64::MAX, instead of rounding through its typed i64/f64 response union. This does
+not bypass the raw/schema/known-value checks or create a new protocol method.
+Readonly load/attach and full profile/native recovery remain separately required.

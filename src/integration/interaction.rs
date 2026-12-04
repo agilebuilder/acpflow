@@ -69,9 +69,9 @@ impl Integration {
             )
             .map_err(|_| Error::Corrupt)?;
             let view = authorized(&self.store, caller, operation)?;
-            if Bundle::read(&self.store.connection, &view.workflow, &view.revision)?.profile
-                == "permission_v1"
-            {
+            let profile =
+                Bundle::read(&self.store.connection, &view.workflow, &view.revision)?.profile;
+            if matches!(profile.as_str(), "permission_v1" | "interactive_v1") {
                 value["permissions"] = serde_json::to_value(
                     pending
                         .iter()
@@ -87,8 +87,15 @@ impl Integration {
                     .transpose()?
                     .flatten()
                     .is_some_and(|p| p.status == "decided");
+                let mut answered = decided;
+                if profile == "interactive_v1" {
+                    let questions = self.questions(caller, operation)?;
+                    answered |= questions.iter().any(|q| q.status == "answered");
+                    value["questions"] =
+                        serde_json::to_value(questions).map_err(|_| Error::Corrupt)?;
+                }
                 value["continuationRequired"] =
-                    Value::Bool(view.status == FlowStatus::Running && decided);
+                    Value::Bool(view.status == FlowStatus::Running && answered);
             }
             Ok(value)
         })
@@ -159,8 +166,12 @@ fn validate_request(
     if node.flow_instance_id != view.flow_id
         || !matches!(request.kind.as_str(), "approval" | "permission")
         || (request.kind == "permission"
-            && Bundle::read(&store.connection, &view.workflow, &view.revision)?.profile
-                != "permission_v1")
+            && !matches!(
+                Bundle::read(&store.connection, &view.workflow, &view.revision)?
+                    .profile
+                    .as_str(),
+                "permission_v1" | "interactive_v1"
+            ))
     {
         return Err(Error::PermissionDenied);
     }

@@ -40,10 +40,10 @@ creation. CLI output remains only workflow/revision catalog entries, not policy
 or credential data. Editing the original file does not change a frozen revision.
 
 Setup does not run a prompt. The trusted Rust live controller now connects
-[inner Runtime questions](integration-runtime-questions.md); outer ACP clients
-still receive an explicit unsupported-capability
-refusal before admitting an interactive flow. This is not outer host/browser form
-support or active detach/Root-process recovery.
+[inner Runtime questions](integration-runtime-questions.md). Outer ACP admission
+requires explicit native-form and namespace negotiation documented there;
+non-negotiating clients still refuse before flow creation. The owned browser form
+UI and active detach/Root-process recovery remain separate gates.
 See [question storage](integration-question-storage.md) for the available trusted
 Rust core and its separate authority requirements.
 
@@ -122,11 +122,11 @@ Initialize negotiates ACP v1 and returns the allowlisted catalog under
 is ignored as authority and is never created. There are at most64 outer sessions
 per connection and one active operation per session. The existing eight-active-
 controller principal limit also applies across connections. This initial profile
-supports noninteractive registered workflows and explicitly negotiated business
-approval workflows, without secrets, fan-out or loop regions; full-profile
-integration remains separate required work. Load, active
-attach/recovery and native-form callbacks and non-text prompt blocks are
-not advertised or silently approved.
+supports registered workflows, explicitly negotiated approvals/once-only tool
+permissions and declared native questions, without secrets, fan-out or loop
+regions. Full-profile integration remains separate required work. Native form
+support requires the explicit interactive negotiation above; load, active
+attach/recovery and non-text prompt blocks remain unsupported.
 
 Send one text block containing the strict invocation descriptor:
 
@@ -226,4 +226,5 @@ implicit user cancellation or native cleanup proof.
 
 The separate permission_v1 profile supplies the actual Engine mapping and
 owned host UI; old read_only_v1/approval_v1 revisions still deny tool permissions.
-This is not native form/question support, replay or active detach/recovery.
+The permissions-only path does not itself supply native questions or active
+detach/recovery. See the separate question and replay guides for those APIs.

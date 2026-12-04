@@ -52,6 +52,8 @@ jobs:
         run: cargo +stable test --locked --features integration,test-hooks --test integration_wire --test m3_wire_independent --test integration_acp --test m3_acp_independent -- --test-threads=1
       - name: Required opt-in native permission carrier
         run: cargo +stable test --locked --features integration,test-hooks --test m3_permission_wire --test m3_permission_wire_independent -- --test-threads=1
+      - name: Required actual outer question protocol and mixed interactions
+        run: cargo +stable test --locked --features integration,test-hooks --test m3_question_acp --test m3_question_acp_independent -- --test-threads=1
       - name: Required opt-in bounded native form carrier
         run: cargo +stable test --locked --features integration,test-hooks --test m3_question_wire --test m3_question_wire_independent -- --test-threads=1
       - name: Required actual inner Runtime questions
