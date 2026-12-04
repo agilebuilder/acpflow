@@ -102,12 +102,15 @@ negotiated ACP channel and the owned host support retained live waits and a
 separate continue command. Standard-only clients are refused before admission.
 The separately provisioned [once-only permission profile](integration-permissions.md)
 adds guarded native tool permissions; generic questions, active detach/recovery
-and durable load remain unavailable. Existing read_only_v1 revisions and default Engine behavior
+require their separate profiles/gates. Declared questions use the explicit
+schema11 interactive profile; read-only native load is available as described
+below and does not acquire a controller. Existing read_only_v1 revisions and default Engine behavior
 are preserved.
 
 The [safe event-page guide](integration-replay.md) documents the authenticated
 read-only events API, frozen projection1 marker and bounded native ACP extension.
-It does not enable complete session/load conversation replay or native recovery.
+Native session/load now streams the complete retained canonical history; this
+does not enable active controller recovery.
 
 [Declared question validation](integration-question-validation.md) is the pure
 library prerequisite. [Private commitments](integration-question-records.md) and
@@ -139,3 +142,57 @@ See the [canonical history API and limits](integration-replay.md#trusted-rust-co
 The opaque display ID is not a credential or a native responder. Native
 session/load now streams complete retained safe history to a fresh read-only
 observer; controller recovery still needs its separate platform-evidence gate.
+
+## Trusted Rust embedding example
+
+[`examples/integration_embed.rs`](../examples/integration_embed.rs) is an actual
+local Rust consumer of the public facade. It creates a fresh example directory,
+registers an approval→Code workflow, provisions a scoped caller in memory, waits
+at a real Engine approval node, records the supplied decision, explicitly
+continues, and reads the committed public output and actual-turn usage. A repeated
+start with the same key returns the original operation without another driver.
+It does not invoke a model, so Agent turns are0; Code/host work is not model usage.
+
+Build from this crate directory:
+
+```sh
+cargo build --locked --features integration --bin acpflow-code-worker --example integration_embed
+```
+
+On Unix, use a new child inside a private parent directory:
+
+```sh
+parent=$(mktemp -d)
+cargo run --locked --features integration --example integration_embed -- "$parent/approved" "$PWD/target/debug/acpflow-code-worker" approve
+cargo run --locked --features integration --example integration_embed -- "$parent/rejected" "$PWD/target/debug/acpflow-code-worker" reject
+```
+
+On Windows PowerShell, select a new directory beneath your private user temp:
+
+```powershell
+$worker = (Resolve-Path .\target\debug\acpflow-code-worker.exe).Path
+$approved = Join-Path $env:TEMP ("acpflow-embed-" + [guid]::NewGuid().ToString('N'))
+cargo run --locked --features integration --example integration_embed -- $approved $worker approve
+```
+
+Use your configured target directory instead of `target` if you set
+`CARGO_TARGET_DIR`. The executable accepts exactly three arguments:
+`NEW_DIRECTORY CODE_WORKER approve|reject`. It refuses an existing directory;
+it never replaces a database or deletes the example directory. Each success
+prints one JSON object containing a public snapshot and observed lifecycle flags.
+Approval yields `{approved:true,value:42}`; rejection yields
+`{approved:false,value:0}`. Both are legitimate successful workflow terminals:
+the business rejection takes its defined rejection edge, not Engine failure.
+
+The decision commits `HumanInput` and logical status `running`; the retained
+driver still needs explicit continuation. Do not interpret `running` alone as
+proof that Code has executed. Credentials remain in process memory and are never
+printed, placed in arguments/environment, or saved for automatic restart. The
+directory retains the example definition/database for inspection. After exit
+this sample offers no credential recovery or active reattachment.
+
+This is trusted local operator setup, not an unauthenticated service API. Full
+profiles, platform-native detach/recovery, the TS client, paired sidecar and MCP
+remain separate requirements. The crate's default-feature executable refuses
+this explicit integration database; use a compatible integration build to inspect
+it. No registry publication or network service is created by running the example.

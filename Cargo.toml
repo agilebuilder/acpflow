@@ -17,7 +17,7 @@ include = [
     "/tests/support/verify_m2_fan_out_peer.py",
     "/tests/support/verify_m2_loop_region_peer.py",
     "/tests/support/fixtures/*.json", "/tests/support/fixtures/README.md",
-    "/examples/acp_probe.rs", "/examples/scenario-a/flow.yaml",
+    "/examples/acp_probe.rs", "/examples/integration_embed.rs", "/examples/scenario-a/flow.yaml",
     "/examples/scenario-a/runtimes.yaml", "/examples/scenario-a/input.json",
     "/examples/scenario-a/input-ready.json", "/examples/scenario-a/input-reject.json",
     "/examples/scenario-a/schemas/*.json", "/examples/scenario-a/workspace/README.md",
@@ -96,6 +96,11 @@ path = "src/bin/code_worker.rs"
 [[bin]]
 name = "acpflow-acp"
 path = "src/bin/acp.rs"
+required-features = ["integration"]
+
+[[example]]
+name = "integration_embed"
+path = "examples/integration_embed.rs"
 required-features = ["integration"]
 
 [[bin]]
