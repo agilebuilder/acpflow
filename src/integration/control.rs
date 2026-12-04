@@ -129,22 +129,27 @@ impl Control {
         self.authority.live.store(false, Ordering::Release);
         result
     }
-    /// Best-effort owned Runtime-pool shutdown after authority is revoked.
-    /// The driver task must also be stopped by its owner. Code/native closure
-    /// and restored authority require the separately gated recovery path.
-    pub async fn stop_runtime_after_quarantine(&self) -> Result<()> {
+    /// Retain the Engine before aborting a driver that may own its last strong
+    /// reference. This handle confers no business or cleanup-write authority.
+    pub(crate) fn quarantined_engine(&self) -> Result<Option<Arc<Engine>>> {
         if self.authority.live.load(Ordering::Acquire) {
             return Err(Error::Transition);
         }
-        let engine = self
-            .engine
-            .lock()
-            .map_err(|_| Error::Storage)?
-            .engine
-            .as_ref()
-            .and_then(Weak::upgrade);
+        let binding = self.engine.lock().map_err(|_| Error::Storage)?;
+        match binding.engine.as_ref() {
+            None => Ok(None),
+            Some(engine) => engine.upgrade().map(Some).ok_or(Error::Busy),
+        }
+    }
+    /// Local task interruption/join and Runtime shutdown after revocation.
+    /// The owner must stop its async driver first. Success is not native close,
+    /// ledger settlement, Detached, lock release or restored authority.
+    /// A previously bound Engine that has already been lost returns Busy;
+    /// absence of its live handle cannot prove its blocking work was joined.
+    pub async fn stop_runtime_after_quarantine(&self) -> Result<()> {
+        let engine = self.quarantined_engine()?;
         if let Some(engine) = engine {
-            engine.shutdown().await;
+            engine.stop_quarantined_driver().await?;
         }
         Ok(())
     }

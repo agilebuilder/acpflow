@@ -82,8 +82,16 @@ Uncertain/quarantined work never gains recovery or a reset allowance this way.
 It commits quiescing where possible and revokes callback authority even if the
 DB is unavailable. It does not publish user cancellation, success, Detached,
 cleanup proof, lock release or resumed authority. `stop_runtime_after_quarantine`
-can request owned Runtime-pool shutdown; the owner must also stop its driver.
-An OK return is not a native whole-tree/Code closure certificate. Unknown work
+waits for already admitted blocking Code joins and requests owned Runtime-pool
+shutdown concurrently; the owner must first stop its async driver. Code joins
+remain owned if that wait is dropped or times out, and new blocking admission
+is refused after the stop gate closes. ACP retains a strong Engine reference
+before aborting its drivers, then bounds the combined stop wait to30 seconds.
+If a previously bound Engine has already been lost, the stop call returns Busy;
+an unavailable handle cannot certify that its blocking work finished. A
+controller that never bound an Engine has no Engine tasks to join.
+An OK return is not a native whole-tree/Code closure certificate or a successful
+cleanup journal commit. Unknown work
 and its capacity remain reserved. Active detach/attach/recovery require the
 separate platform-native gates before enabling those transport capabilities.
 

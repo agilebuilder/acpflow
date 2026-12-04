@@ -298,16 +298,26 @@ where
         .run(input, output, move |notice| cancel.cancel(notice))
         .await;
     let controls = adapter.quarantine();
-    // Best effort stop only; retained quiescing state is not native proof.
-    let _ = tokio::time::timeout(Duration::from_secs(30), async {
-        for control in &controls {
-            let _ = control.stop_runtime_after_quarantine().await;
-        }
-    })
-    .await;
+    // Capture strong ownership before aborting LiveController/Engine callers.
+    let engines: Vec<_> = controls
+        .iter()
+        .filter_map(|control| control.quarantined_engine().ok().flatten())
+        .collect();
     for driver in adapter.abort_drivers() {
         let _ = driver.await;
     }
+    // Bounded local join only; retained quiescing state is not native proof.
+    // Poll every retained Engine so one blocked join cannot prevent another
+    // session's stop gate or Runtime shutdown from being initiated.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(30),
+        futures_util::future::join_all(
+            engines
+                .iter()
+                .map(|engine| engine.stop_quarantined_driver()),
+        ),
+    )
+    .await;
     sdk.abort();
     let _ = sdk.await;
     reason

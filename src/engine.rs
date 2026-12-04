@@ -1,7 +1,11 @@
 mod fan_out;
+#[cfg(all(test, feature = "integration"))]
+#[path = "../tests/support/independent_owned_code.rs"]
+mod independent_owned_code;
 #[cfg(test)]
 #[path = "../tests/support/independent_renew_parent.rs"]
 mod independent_renew_parent;
+mod owned_code;
 
 #[cfg(test)]
 #[path = "../tests/support/independent_startup_admission.rs"]
@@ -532,6 +536,7 @@ pub struct Engine {
     agent_cgroup_root: Option<std::path::PathBuf>,
     code_slots: Arc<tokio::sync::Semaphore>,
     code_startup: Arc<tokio::sync::Semaphore>,
+    owned_code: Arc<owned_code::OwnedCode>,
 }
 pub struct Outcome {
     pub id: String,
@@ -587,6 +592,7 @@ impl Engine {
             agent_vm_profiles: None,
             code_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             code_startup: Arc::new(tokio::sync::Semaphore::new(1)),
+            owned_code: Arc::default(),
         }
     }
     #[cfg(feature = "integration")]
@@ -787,6 +793,16 @@ impl Engine {
             let _ = task.await;
         }
         self.pool.shutdown().await;
+    }
+    /// Integration-only local stop after business authority has been fenced.
+    /// The transport must first stop its async driver. No durable cancellation,
+    /// native closure, ledger settlement or controller release is inferred.
+    #[cfg(feature = "integration")]
+    pub(crate) async fn stop_quarantined_driver(&self) -> Result<()> {
+        // Poll both branches: a blocked Code join must not prevent Runtime
+        // shutdown from starting within the transport's bounded wait.
+        let (joined, ()) = tokio::join!(self.owned_code.interrupt_and_join(), self.shutdown());
+        joined
     }
     pub fn drive<'a>(
         &'a self,
@@ -1806,14 +1822,14 @@ impl Engine {
             {
                 let state = self.state.clone();
                 let drive_lock = drive_lock.clone();
-                tokio::task::spawn_blocking(move || -> Result<()> {
-                    let _drive_lock = drive_lock;
-                    let _lifetime = state.confirm_code_exit(&ledger)?;
-                    let _ = state.write(|store| store.recover_code_episode(&id))?;
-                    Ok(())
-                })
-                .await
-                .map_err(|_| Error::Code(crate::code::CodeError::Worker))??;
+                self.owned_code
+                    .run(move || -> Result<()> {
+                        let _drive_lock = drive_lock;
+                        let _lifetime = state.confirm_code_exit(&ledger)?;
+                        let _ = state.write(|store| store.recover_code_episode(&id))?;
+                        Ok(())
+                    })
+                    .await?;
             }
         }
         Ok(())
@@ -1863,11 +1879,14 @@ impl Engine {
             let frozen = frozen.clone();
             let episode_cancel = cancel.clone();
             let dispatch_lock = drive_lock.clone();
-            let result =
-                tokio::task::spawn_blocking(move || -> Result<crate::code::CodeResult<Value>> {
+            let owned_code = self.owned_code.clone();
+            let result = self
+                .owned_code
+                .run(move || -> Result<crate::code::CodeResult<Value>> {
                     let _dispatch_lock = dispatch_lock;
                     let _permit = permit;
                     if episode_cancel.is_cancelled()
+                        || owned_code.stopped()
                         || state.read_code(CodeOperation::CancelStatus, |store| {
                             store.flow_status(&flow_id)
                         })? != FlowStatus::Running
@@ -1927,10 +1946,14 @@ impl Engine {
                     let active_state = state.clone();
                     let active_flow = flow_id.clone();
                     let active_cancel = episode_cancel.clone();
+                    let active_owned_code = owned_code.clone();
                     let supervisor = supervisor.with_active_cancel_poll(move || {
                         // Busy is an unobserved sample, not proof of Running.
                         // Durable authorization and final cancellation remain
                         // guarded by the existing journal transactions.
+                        if active_owned_code.stopped() {
+                            return Ok(true);
+                        }
                         active_state.poll_active_code_cancelled(&active_flow, &active_cancel)
                     });
                     let result = supervisor.execute_episode_with_schema(
@@ -1939,6 +1962,7 @@ impl Engine {
                         &mut journal,
                         || {
                             Ok(episode_cancel.is_cancelled()
+                                || owned_code.stopped()
                                 || state.read_code(CodeOperation::CancelStatus, |store| {
                                     store.flow_status(&flow_id)
                                 })? != FlowStatus::Running)
@@ -1947,8 +1971,7 @@ impl Engine {
                     fault_hook("code-after-settlement", &id);
                     Ok(result)
                 })
-                .await
-                .map_err(|_| Error::Code(crate::code::CodeError::Worker))??;
+                .await?;
             match result {
                 Err(crate::code::CodeError::LeaseLost) => continue,
                 Err(error) => return Err(error.into()),
