@@ -566,6 +566,25 @@ impl Integration {
         })
     }
     pub fn start(&mut self, caller: &Caller, request: &Request) -> Result<StartReceipt> {
+        self.start_common(caller, request, None)
+    }
+    /// Explicit conversation admission. Idempotency remains principal/key based;
+    /// an existing operation is read, never rebound to this conversation.
+    pub fn start_in_conversation(
+        &mut self,
+        caller: &Caller,
+        conversation: &super::conversation::Conversation,
+        request: &Request,
+    ) -> Result<StartReceipt> {
+        conversation.check(caller)?;
+        self.start_common(caller, request, Some(conversation))
+    }
+    fn start_common(
+        &mut self,
+        caller: &Caller,
+        request: &Request,
+        conversation: Option<&super::conversation::Conversation>,
+    ) -> Result<StartReceipt> {
         let Command::Start {
             workflow,
             revision,
@@ -610,6 +629,7 @@ impl Integration {
             key: idempotency_key,
             fingerprint: &fingerprint,
             authority: &authority,
+            conversation,
         };
         *self
             .store

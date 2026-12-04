@@ -70,3 +70,44 @@ an unproven snapshot. Legitimate retention/cursor_expired behavior, full native
 load replay, questions and active detach/recovery remain separate required
 integration gates; none is claimed from these pages. Old authentic operations
 can still be inspected without retroactively acquiring a projection version.
+
+## Trusted Rust conversation foundation
+
+`new_conversation` mints a non-serializable, current-caller-bound view handle.
+`load_conversation` authorizes a fresh caller against the original principal
+and every member's frozen scope. Neither restores the old Caller, controller,
+permission callbacks or drive capability. `origin_operations` retains its
+original-session-only meaning; `conversation_operations` includes later members.
+
+Use `start_in_conversation` for new operations with full canonical history.
+Admission atomically freezes identity-only membership and enforces a single
+active/fenced/quiescing operation per conversation. Matching principal/key
+retries return the original read-only receipt before occupancy checks, even
+across caller sessions or conversations; they do not create membership or turns.
+Ordinary `start` and existing histories are unchanged.
+
+`conversation_history` derives source-ordered version1 frames: a redacted start,
+node/attempt progress, fixed typed interaction notices, accepted explicit
+continues and one authoritative root result. Notices contain no submitted
+answer, comments, private commitments or hashes. The permanently pinned v1
+sanitizer derives start input from the original frozen input; it never copies
+business data into a binding event or reads a live Vault. A protected-context
+input uses the fixed `[INPUT OMITTED: protected context]` placeholder. This
+omission affects presentation only, not the Engine's invocation. Current status
+and actual-turn usage remain a separate replacement snapshot.
+
+Retention is a deterministic logical suffix, not deletion of Engine evidence.
+Default bounds are1024 items and8MiB of complete canonical JSON-RPC notification
+bytes including LF. Trusted operator code may choose smaller positive bounds
+using `new_conversation_with_retention`; the first marker freezes them and later
+members inherit them. Wire requests cannot supply a policy. Required start
+frames exceeding1MiB are rejected in the admission transaction before any run
+is committed. Later oversized required frames fail explicitly. Retention never
+splits frames. `complete:false` and per-operation `excludedThrough` identify a
+real truncated prefix; `require_complete()` returns `HistoryUnavailable`.
+Unmarked old histories cannot be presented as complete new-version histories.
+
+This foundation does not enable native `session/load`, native expired-cursor
+handling or active detach/recovery. Those remain separate implementation and
+platform-evidence gates. Reading history does not drive, decide, acknowledge
+outbox or accumulate the replacement usage totals.

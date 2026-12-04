@@ -18,6 +18,7 @@ pub(crate) struct Admission<'a> {
     pub key: &'a str,
     pub fingerprint: &'a str,
     pub authority: &'a guard::Authority,
+    pub conversation: Option<&'a super::conversation::Conversation>,
 }
 pub(crate) fn fingerprint(
     workflow: &str,
@@ -39,6 +40,9 @@ impl Admission<'_> {
         if existing {
             return Err(Error::Conflict);
         }
+        if let Some(context) = self.conversation {
+            super::conversation::prepare(connection, self.caller, context)?;
+        }
         let active:i64=sql(connection.query_row("SELECT count(*) FROM integration_operations o JOIN integration_controllers c ON c.operation_id=o.operation_id WHERE o.principal_id=?1 AND c.phase IN ('active','fenced','quiescing')",[&self.caller.principal],|r|r.get(0)))?;
         if active >= 8 {
             return Err(Error::Busy);
@@ -47,6 +51,11 @@ impl Admission<'_> {
         sql(connection.execute("INSERT INTO integration_controllers(operation_id,principal_id,session_id,epoch,phase) VALUES(?1,?2,?3,1,'active')",params![self.authority.operation,self.caller.principal,self.caller.session]))?;
         Ok(())
     }
+    pub fn conversation_event(&self) -> Option<NewEvent> {
+        self.conversation
+            .map(|context| super::conversation::binding(context, self.authority, self.revision))
+    }
+
     pub fn event(&self) -> NewEvent {
         NewEvent {
             event_id: format!("{}:integration-bound", self.authority.flow),
@@ -104,9 +113,11 @@ pub(crate) fn verify(connection: &Connection) -> Result<()> {
         return Err(Error::Corrupt);
     }
     if bindings.is_empty() {
+        super::conversation::verify(connection)?;
         return Ok(());
     }
     guard::verify(connection)?;
+    super::conversation::verify(connection)?;
     for (operation, flow, workflow, revision, protected, principal, key, session) in bindings {
         let frozen = crate::store::get_flow(connection, &flow)?;
         let bundle = Bundle::read(connection, &workflow, &revision)?;

@@ -1,11 +1,14 @@
-//! Sealed, caller-bound conversation origins. No load/driver authority here.
+//! Sealed caller-bound conversation views, admission and canonical history.
 //!
-//! Native load, full canonical replay and post-load operation membership remain
-//! separate gates. These APIs inspect the original authenticated session only.
+//! Read-only loading never recreates an old Caller or controller. Native wire
+//! load and active recovery remain separate gates.
 use super::facade::{Caller, Integration, OperationView};
 use crate::{Error, Result, store::sql};
 use rusqlite::{OptionalExtension, params};
 use std::fmt;
+mod kernel;
+mod privacy_v1;
+pub use kernel::{ConversationError, ConversationHistory, ConversationItem, RetentionPolicy};
 
 /// Server-minted view identity. A public ID is not an old Caller or controller.
 /// Deliberately neither serializable, deserializable nor constructible from fields.
@@ -15,6 +18,7 @@ pub struct Conversation {
     caller_session: String,
     origin_session: String,
     id: String,
+    policy: RetentionPolicy,
 }
 impl fmt::Debug for Conversation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -26,7 +30,7 @@ impl Conversation {
     pub fn id(&self) -> &str {
         &self.id
     }
-    fn check(&self, caller: &Caller) -> Result<()> {
+    pub(crate) fn check(&self, caller: &Caller) -> Result<()> {
         if self.installation != caller.installation
             || self.principal != caller.principal
             || self.caller_session != caller.session
@@ -59,6 +63,7 @@ fn mint(caller: &Caller, origin_session: String) -> Result<Conversation> {
         caller_session: caller.session.clone(),
         origin_session,
         id,
+        policy: RetentionPolicy::default(),
     })
 }
 impl Integration {
@@ -67,7 +72,11 @@ impl Integration {
     pub fn new_conversation(&self, caller: &Caller) -> Result<Conversation> {
         self.store.consistent_read(|store| {
             caller.check(&store.connection, None)?;
-            mint(caller, caller.session.clone())
+            let mut context = mint(caller, caller.session.clone())?;
+            if let Some(policy) = kernel::policy(&store.connection, context.id())? {
+                context.policy = policy;
+            }
+            Ok(context)
         })
     }
     /// Authenticate an original session's ownership using a newly authenticated
@@ -90,9 +99,12 @@ impl Integration {
             if owner.as_deref() != Some(&caller.principal) {
                 return Err(Error::PermissionDenied);
             }
-            let handle = mint(caller, session)?;
+            let mut handle = mint(caller, session)?;
+            if let Some(policy) = kernel::policy(&store.connection, id)? {
+                handle.policy = policy;
+            }
             // Do not disclose even a member ID when its frozen scope was revoked.
-            self.origin_operations(caller, &handle)?;
+            self.conversation_operations(caller, &handle)?;
             Ok(handle)
         })
     }
@@ -121,4 +133,89 @@ impl Integration {
             operations.iter().map(|id|self.inspect(caller,id)).collect()
         })
     }
+}
+
+impl Integration {
+    /// Trusted local operator choice for a new origin. Wire requests cannot
+    /// supply or alter retention. Existing frozen policy is never replaced.
+    pub fn new_conversation_with_retention(
+        &self,
+        caller: &Caller,
+        policy: RetentionPolicy,
+    ) -> Result<Conversation> {
+        let mut context = self.new_conversation(caller)?;
+        if kernel::policy(&self.store.connection, context.id())?.is_some_and(|old| old != policy) {
+            return Err(Error::Conflict);
+        }
+        context.policy = policy;
+        Ok(context)
+    }
+    /// Authorized complete membership, including new operations admitted from
+    /// fresh callers after a read-only origin load. This acquires no controller.
+    pub fn conversation_operations(
+        &self,
+        caller: &Caller,
+        context: &Conversation,
+    ) -> Result<Vec<OperationView>> {
+        self.store.consistent_read(|store| {
+            caller.check(&store.connection, None)?;
+            context.check(caller)?;
+            crate::recovery::scan(store)?;
+            super::storage::preflight(&store.connection)?;
+            kernel::check_owner(&store.connection, caller, context)?;
+            kernel::members(&store.connection, context)?
+                .iter()
+                .map(|id| self.inspect(caller, id))
+                .collect()
+        })
+    }
+}
+pub(crate) fn prepare(
+    db: &rusqlite::Connection,
+    caller: &Caller,
+    context: &Conversation,
+) -> Result<()> {
+    caller.check(db, None)?;
+    context.check(caller)?;
+    kernel::check_owner(db, caller, context)?;
+    kernel::verify(db)?;
+    if kernel::policy(db, context.id())?.is_some_and(|old| old != context.policy) {
+        return Err(Error::Conflict);
+    }
+    for id in kernel::members(db, context)? {
+        let view = super::facade::read_view(db, caller, &id)?;
+        caller.check(db, Some((&view.workflow, &view.revision)))?;
+        if kernel::marker_for(db, &view.flow_id)?.is_none() {
+            return Err(Error::Conflict);
+        }
+        if view.controller_phase != super::facade::ControllerPhase::Detached {
+            return Err(Error::Busy);
+        }
+    }
+    Ok(())
+}
+pub(crate) fn binding(
+    context: &Conversation,
+    a: &super::guard::Authority,
+    revision: &str,
+) -> crate::event::NewEvent {
+    kernel::binding(context, a, revision)
+}
+pub(crate) fn verify(db: &rusqlite::Connection) -> Result<()> {
+    kernel::verify(db)
+}
+pub(crate) fn preflight_start(
+    admission: &super::admission::Admission<'_>,
+    input: &serde_json::Value,
+    protected: bool,
+    db: &rusqlite::Connection,
+    events: &[crate::event::NewEvent],
+) -> Result<()> {
+    kernel::preflight_start(admission, input, protected, db, events)
+}
+pub(crate) fn accept_continue(
+    store: &mut crate::store::Store,
+    a: &super::guard::Authority,
+) -> Result<()> {
+    kernel::accept_continue(store, a)
 }

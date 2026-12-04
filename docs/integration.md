@@ -132,7 +132,10 @@ views in immutable admission order. Cross-principal/installation/handle reuse
 and revoked caller/scope refuse. These calls write no session, flow, event or
 usage and expose no submitted answer, key or private binding fingerprint.
 
-This foundation does not enable native session/load, complete canonical history,
-post-load alias membership/new admission, pruning/retention or active recovery.
-The opaque display ID is not a credential or a native responder. Full replay and
-controller acquisition remain separate mandatory implementation/evidence gates.
+The trusted Rust foundation also supports `start_in_conversation`, ordered
+`conversation_operations` and versioned `conversation_history`, with atomic
+single-active admission, metadata-only association and deterministic retention.
+See the [canonical history API and limits](integration-replay.md#trusted-rust-conversation-foundation).
+The opaque display ID is not a credential or a native responder. Native
+session/load delivery, cursor expiration and controller recovery still require
+their separate implementation/platform-evidence gates.

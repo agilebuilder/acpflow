@@ -169,6 +169,7 @@ impl LiveController {
                 store
                     .resume_question(&id, &self.engine.question_known_for_flow(self.flow_id())?)?;
             }
+            super::conversation::accept_continue(&mut store, &self.controller.authority)?;
             binding.phase = DrivePhase::Driving;
         }
         self.run().await

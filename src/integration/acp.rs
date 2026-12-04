@@ -40,6 +40,7 @@ fn start_error(cause: crate::Error) -> Error {
         crate::Error::Busy => -32010,
         crate::Error::PermissionDenied => -32014,
         crate::Error::InputSchema => -32602,
+        crate::Error::IntegrationOutputTooLarge => -32013,
         crate::Error::AwaitingHuman => -32017,
         _ => -32015,
     })

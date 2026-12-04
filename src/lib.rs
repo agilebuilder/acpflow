@@ -56,6 +56,9 @@ pub enum Error {
     Workspace,
     #[error("configuration file cannot be read")]
     Configuration,
+    #[cfg(feature = "integration")]
+    #[error("canonical integration output exceeds its byte limit")]
+    IntegrationOutputTooLarge,
     #[error("persistent storage is unavailable")]
     Storage,
     #[error("persistent state or event chain is corrupt")]

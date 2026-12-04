@@ -152,7 +152,7 @@ pub fn node_instance_id(flow: &str, node: &str) -> String {
 
 const EVENT_COLUMNS: &str =
     "seq,event_id,prev_hash,hash,content_hash,ts,flow_instance_id,node_instance_id,kind,payload";
-fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
+pub(crate) fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
     let payload: String = row.get(9)?;
     Ok(Event {
         seq: row.get(0)?,
@@ -517,6 +517,28 @@ pub(crate) fn append_uncommitted(
         "node_progress" | "session_update" => &["progress_hash", "attempt", "turn_id"],
         "usage_update" => &["attempt", "turn_id", "source"],
         "prompt_dispatch" => &["attempt", "turn_id"],
+        #[cfg(feature = "integration")]
+        "IntegrationConversationBound" => &[
+            "version",
+            "operation_id",
+            "revision",
+            "principal_id",
+            "caller_session",
+            "origin_session",
+            "conversation_id",
+            "conversation_version",
+            "sanitizer_version",
+            "history_items",
+            "history_bytes",
+        ],
+        #[cfg(feature = "integration")]
+        "IntegrationContinueAccepted" => &[
+            "version",
+            "operation_id",
+            "conversation_id",
+            "controller_epoch",
+            "continuation",
+        ],
         #[cfg(feature = "integration")]
         "IntegrationOperationBound" => &[
             "version",
@@ -1296,7 +1318,9 @@ impl Store {
             }];
             if let Some(event) = crate::vault::bindings::frozen_event(id,&snapshot)? { events.push(event); }
             #[cfg(feature="integration")]
-            if let Some(admission)=admission { events.push(admission.event()); events.push(admission.projection_event()); }
+            if let Some(admission)=admission { events.push(admission.event()); events.push(admission.projection_event()); if let Some(event)=admission.conversation_event() {events.push(event);} }
+            #[cfg(feature="integration")]
+            if let Some(admission)=admission { crate::integration::conversation::preflight_start(admission,input,snapshot.secret_bindings.is_some(),tx,&events)?; }
             *planned.borrow_mut() = Some((frozen,snapshot.clone()));
             Ok(events)
         },Some(event::secret_values(input)),|tx,events|{
