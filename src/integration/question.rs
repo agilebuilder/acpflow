@@ -320,7 +320,7 @@ pub fn identifier(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
-fn sensitive(value: &Value, known: &[String]) -> bool {
+pub(crate) fn sensitive(value: &Value, known: &[String]) -> bool {
     let keys = known
         .iter()
         .filter(|s| !s.is_empty())

@@ -11,6 +11,7 @@ pub mod interaction;
 pub mod live;
 pub mod profile;
 pub mod question;
+pub mod question_record;
 pub mod replay;
 pub mod request;
 pub(crate) mod storage;

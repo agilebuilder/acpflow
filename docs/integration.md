@@ -111,3 +111,6 @@ It does not enable complete session/load conversation replay or native recovery.
 
 [Declared question validation](integration-question-validation.md) is a pure
 library prerequisite, not an enabled form or interactive storage capability.
+
+Private record primitives: [question commitments](integration-question-records.md).
+This foundation does not activate database persistence or native questions.

@@ -36,7 +36,7 @@ include = [
     "/Cargo.toml", "/Cargo.lock", "/README.md", "/README.zh-CN.md", "/LICENSE",
     "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md",
     "/docs/verification.md",
-    "/docs/integration-request.schema.json", "/docs/integration.md", "/docs/integration-profile.md", "/docs/integration-approval.md", "/docs/integration-permissions.md", "/docs/integration-replay.md", "/docs/integration-question-validation.md",
+    "/docs/integration-request.schema.json", "/docs/integration.md", "/docs/integration-profile.md", "/docs/integration-approval.md", "/docs/integration-permissions.md", "/docs/integration-replay.md", "/docs/integration-question-validation.md", "/docs/integration-question-records.md",
     "/docs/secrets.md",
     "/docs/metering.md",
     "/docs/m2-1.1.md",
@@ -54,6 +54,7 @@ jsonschema = { version = "0.61", default-features = false }
 url = "2.5.9"
 sha2 = "0.10"
 subtle = { version = "=2.6.1", optional = true }
+hmac = { version = "=0.12.1", default-features = false, optional = true }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"], optional = true }
 argon2 = { version = "=0.5.3", default-features = false, features = ["zeroize"] }
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
@@ -80,7 +81,7 @@ tokio = { version = "1", features = ["net"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_Security", "Win32_UI_Shell", "Win32_System_Console", "Win32_System_IO"] }
 
 [features]
-integration = ["rusqlite/functions", "dep:subtle", "dep:futures-util", "tokio/io-std"]
+integration = ["rusqlite/functions", "dep:subtle", "dep:futures-util", "dep:hmac", "tokio/io-std"]
 test-hooks = ["agent-client-protocol/stdio"]
 
 [dev-dependencies]
