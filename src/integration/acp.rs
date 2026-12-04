@@ -2,6 +2,7 @@
 //! Transport messages select data, never credentials, commands or workspaces.
 use super::{
     control::Control,
+    conversation::{Conversation, ConversationError, ConversationLoad},
     facade::{Caller, Integration},
     live::LiveController,
     profile::LaunchProfile,
@@ -57,7 +58,6 @@ struct ContinueJob {
 }
 #[derive(Default)]
 struct Slot {
-    fingerprint: Option<String>,
     operation: Option<String>,
     active: bool,
     control: Option<Control>,
@@ -68,9 +68,27 @@ struct Slot {
 }
 struct Session {
     caller: Caller,
+    conversation: Conversation,
     api: Mutex<Integration>,
     slot: Mutex<Slot>,
     prompt: AtomicBool,
+    delivery: tokio::sync::Mutex<i64>,
+    changed: Arc<Notify>,
+    publisher: Mutex<Option<JoinHandle<()>>>,
+}
+impl Session {
+    fn new(api: Integration, caller: Caller, conversation: Conversation) -> Arc<Self> {
+        Arc::new(Self {
+            api: Mutex::new(api),
+            caller,
+            conversation,
+            slot: Mutex::default(),
+            prompt: AtomicBool::new(false),
+            delivery: tokio::sync::Mutex::new(0),
+            changed: Arc::new(Notify::new()),
+            publisher: Mutex::default(),
+        })
+    }
 }
 struct Adapter {
     profile: Arc<LaunchProfile>,
@@ -144,7 +162,7 @@ impl Adapter {
     }
     fn abort_drivers(&self) -> Vec<JoinHandle<()>> {
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        let drivers: Vec<_> = sessions
+        let mut drivers: Vec<_> = sessions
             .values()
             .filter_map(|s| {
                 s.slot
@@ -154,6 +172,16 @@ impl Adapter {
                     .take()
             })
             .collect();
+        for session in sessions.values() {
+            if let Some(publisher) = session
+                .publisher
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                drivers.push(publisher);
+            }
+        }
         for driver in &drivers {
             driver.abort();
         }
@@ -202,6 +230,7 @@ where
     let _owner = Owner(adapter.clone());
     let initialize = adapter.clone();
     let new_session = adapter.clone();
+    let load_session = adapter.clone();
     let prompt = adapter.clone();
     let cancel = adapter.clone();
     let extension = adapter.clone();
@@ -220,7 +249,8 @@ where
                 && request.meta.as_ref().and_then(|m|m.get(META)).is_some_and(|m|m["interactions"]==true);
             initialize.question.store(questions,Ordering::Release);
             let mut response = InitializeResponse::new(ProtocolVersion::V1);
-            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":false,"interactions":questions,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"eventReplay":true,"projectionVersion":1}})).map_err(unavailable)?);
+            response.agent_capabilities.load_session=true;
+            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":true,"conversationVersion":1,"interactions":questions,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"eventReplay":true,"projectionVersion":1}})).map_err(unavailable)?);
             responder.respond(response)
         },agent_client_protocol::on_receive_request!())
         .on_receive_request(async move |request:NewSessionRequest,responder,_cx| {
@@ -231,10 +261,18 @@ where
             let mut sessions = new_session.sessions.lock().map_err(unavailable)?;
             if sessions.len() >= MAX_SESSIONS {return Err(error(-32010));}
             let (api,caller) = new_session.profile.connect().map_err(|_|error(-32014))?;
-            let id = format!("acp_{}",uuid::Uuid::new_v4().simple());
-            sessions.insert(id.clone(),Arc::new(Session { caller,api:Mutex::new(api),slot:Mutex::new(Slot::default()),prompt:AtomicBool::new(false) }));
+            let conversation=api.new_conversation(&caller).map_err(start_error)?;
+            let id=conversation.id().to_owned();
+            let session=Session::new(api,caller,conversation);
+            start_publisher(&session,new_session.sink.clone())?;
+            sessions.insert(id.clone(),session);
             // request.cwd deliberately grants no filesystem authority.
             responder.respond(NewSessionResponse::new(id))
+        },agent_client_protocol::on_receive_request!())
+        .on_receive_request(async move |request:LoadSessionRequest,responder,cx| {
+            let adapter=load_session.clone();
+            cx.spawn(async move {responder.respond_with_result(load(adapter,request).await)})?;
+            Ok(())
         },agent_client_protocol::on_receive_request!())
         .on_receive_request(async move |request:PromptRequest,responder,cx| {
             // Keep the SDK incoming actor available for other requests. The
@@ -275,6 +313,184 @@ where
     reason
 }
 
+fn conversation_error(cause: ConversationError) -> Error {
+    match cause {
+        ConversationError::HistoryUnavailable => error(-32018),
+        ConversationError::OutputTooLarge => error(-32013),
+        ConversationError::Source(cause) => start_error(cause),
+    }
+}
+fn start_publisher(session: &Arc<Session>, sink: EventSink) -> Result<(), Error> {
+    let weak = Arc::downgrade(session);
+    let changed = session.changed.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {_ = sink.closed()=>return, _ = changed.notified()=>{}}
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            if let Err(cause) = deliver(&session, &sink, false).await {
+                // Rendering limits are reported by the owning prompt; do not
+                // turn them into EOF before its fixed classification can flush.
+                if !matches!(i32::from(cause.code), -32013 | -32018) {
+                    sink.disconnect();
+                }
+                return;
+            }
+        }
+    });
+    *session.publisher.lock().map_err(unavailable)? = Some(task);
+    Ok(())
+}
+fn bundle(session: &Session) -> Result<ConversationLoad, Error> {
+    session
+        .api
+        .lock()
+        .map_err(unavailable)?
+        .conversation_load(&session.caller, &session.conversation)
+        .map_err(conversation_error)
+}
+fn preflight_view(sid: &SessionId, view: &Value) -> Result<(), Error> {
+    if serde_json::to_vec(&json!({"jsonrpc":"2.0","method":"_acpflow/view","params":{"sessionId":sid,"_meta":{META:view}}})).map_err(unavailable)?.len()+1>MAX_BYTES {return Err(error(-32013));}
+    Ok(())
+}
+async fn deliver(session: &Session, sink: &EventSink, current: bool) -> Result<(), Error> {
+    // A single bounded publisher per session; Engine observers only notify it.
+    // The cursor advances after flush and is connection-local, never persisted.
+    let mut after = session.delivery.lock().await;
+    let mut bundle = bundle(session)?;
+    let floor = bundle
+        .history
+        .excluded_through
+        .values()
+        .map(|s| s.parse::<i64>().map_err(unavailable))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    if *after < floor {
+        return Err(error(-32018));
+    }
+    let sid = SessionId::new(session.conversation.id().to_owned());
+    if current {
+        let operation = bundle
+            .view
+            .pointer("/snapshot/operation/operationId")
+            .and_then(Value::as_str);
+        let slot = session.slot.lock().map_err(unavailable)?;
+        bundle.view["readOnly"] =
+            json!(slot.control.is_none() || slot.operation.as_deref() != operation);
+        preflight_view(&sid, &bundle.view)?;
+    }
+    for item in &bundle.history.items {
+        let seq = item.seq.parse::<i64>().map_err(unavailable)?;
+        if seq > *after {
+            sink.canonical(item)
+                .map_err(unavailable)?
+                .await
+                .map_err(unavailable)?;
+            *after = seq;
+        }
+    }
+    *after = bundle
+        .history
+        .source_watermark
+        .parse()
+        .map_err(unavailable)?;
+    if current {
+        sink.view(&sid, bundle.view)
+            .map_err(unavailable)?
+            .await
+            .map_err(unavailable)?;
+    }
+    Ok(())
+}
+async fn load(
+    adapter: Arc<Adapter>,
+    request: LoadSessionRequest,
+) -> Result<LoadSessionResponse, Error> {
+    if !request.mcp_servers.is_empty() {
+        return Err(error(-32012));
+    }
+    let id = request.session_id.to_string();
+    let (session, mut bundle) = {
+        let open = adapter.open.lock().map_err(unavailable)?;
+        if !*open {
+            return Err(error(-32015));
+        }
+        if !adapter.ready.load(Ordering::Acquire) {
+            return Err(error(-32011));
+        }
+        let mut sessions = adapter.sessions.lock().map_err(unavailable)?;
+        if let Some(existing) = sessions.get(&id) {
+            if existing.prompt.load(Ordering::Acquire)
+                || existing.slot.lock().map_err(unavailable)?.control.is_some()
+            {
+                return Err(error(-32010));
+            }
+        } else if sessions.len() >= MAX_SESSIONS {
+            return Err(error(-32010));
+        }
+        let (api, caller) = adapter.profile.connect().map_err(start_error)?;
+        let context = api.load_conversation(&caller, &id).map_err(start_error)?;
+        for op in api
+            .conversation_operations(&caller, &context)
+            .map_err(start_error)?
+        {
+            if !adapter
+                .profile
+                .catalog()
+                .iter()
+                .any(|e| e.workflow == op.workflow && e.revision == op.revision)
+            {
+                return Err(error(-32014));
+            }
+        }
+        let session = Session::new(api, caller, context);
+        let mut bundle = bundle(&session)?;
+        bundle
+            .history
+            .require_complete()
+            .map_err(conversation_error)?;
+        bundle.view["readOnly"] = json!(true);
+        preflight_view(&request.session_id, &bundle.view)?;
+        session.prompt.store(true, Ordering::Release);
+        if let Some(old) = sessions.insert(id.clone(), session.clone())
+            && let Some(task) = old.publisher.lock().map_err(unavailable)?.take()
+        {
+            task.abort();
+        }
+        (session, bundle)
+    };
+    let _guard = PromptGuard(session.clone());
+    {
+        let mut after = session.delivery.lock().await;
+        for item in &bundle.history.items {
+            adapter
+                .sink
+                .canonical(item)
+                .map_err(unavailable)?
+                .await
+                .map_err(unavailable)?;
+        }
+        *after = bundle
+            .history
+            .source_watermark
+            .parse()
+            .map_err(unavailable)?;
+        adapter
+            .sink
+            .view(&request.session_id, bundle.view.take())
+            .map_err(unavailable)?
+            .await
+            .map_err(unavailable)?;
+    }
+    start_publisher(&session, adapter.sink.clone())?;
+    let mut response = LoadSessionResponse::default();
+    response.meta=Some(serde_json::from_value(json!({META:{"v":1,"readOnly":true,"conversationId":id,"sourceWatermark":bundle.history.source_watermark}})).map_err(unavailable)?);
+    Ok(response)
+}
+
 type ClientConnection = agent_client_protocol::v1::ConnectionTo<agent_client_protocol::Client>;
 async fn turn(
     adapter: Arc<Adapter>,
@@ -307,11 +523,6 @@ async fn turn(
     {
         return Err(error(-32014));
     }
-    let fingerprint = crate::event::digest(
-        crate::event::canonical_encode(&invocation)
-            .map_err(unavailable)?
-            .as_bytes(),
-    );
     let (operation, mut done) = {
         let open = adapter.open.lock().map_err(unavailable)?;
         if !*open {
@@ -337,11 +548,8 @@ async fn turn(
         ) {
             return Err(error(-32012));
         }
-        if slot.active && slot.fingerprint.as_deref() != Some(&fingerprint) {
-            return Err(error(-32010));
-        }
         let mut receipt = api
-            .start(&session.caller, &invocation)
+            .start_in_conversation(&session.caller, &session.conversation, &invocation)
             .map_err(start_error)?;
         let operation = receipt.view.operation_id.clone();
         if let Some(mut controller) = receipt.controller.take() {
@@ -349,23 +557,14 @@ async fn turn(
             let (sender, receiver) = watch::channel(None);
             slot.active = true;
             slot.operation = Some(operation.clone());
-            slot.fingerprint = Some(fingerprint);
             slot.control = Some(control.clone());
             slot.done = Some(receiver.clone());
             let driver_session = session.clone();
             let driver_adapter = adapter.clone();
-            let sid = request.session_id.clone();
             let op = operation.clone();
-            let observer_sink = adapter.sink.clone();
-            let store_id = session.caller.installation.clone();
-            let observer = Arc::new(move |event: &crate::event::Event| {
-                match project(&sid, &store_id, event) {
-                    Ok(Some(notification)) => {
-                        let _ = observer_sink.send(notification);
-                    }
-                    Err(()) => observer_sink.disconnect(),
-                    Ok(None) => {}
-                }
+            let changed = session.changed.clone();
+            let observer = Arc::new(move |_event: &crate::event::Event| {
+                changed.notify_one();
                 // Transport loss must not become an Engine business failure.
                 Ok(())
             });
@@ -443,7 +642,24 @@ async fn turn(
         snapshot: snapshot(&session, &operation)?,
         error: None,
     };
-    publish(&adapter.sink, &request.session_id, &mut completion).await?;
+    // Matching-key observations do not become messages or replace a live slot.
+    let context = session
+        .api
+        .lock()
+        .map_err(unavailable)?
+        .operation_conversation(&session.caller, &operation)
+        .map_err(start_error)?;
+    if let Some(id) = context {
+        let view = json!({"v":1,"kind":"inspection","readOnly":true,"conversationId":id,"snapshot":completion.snapshot});
+        adapter
+            .sink
+            .view(&request.session_id, view)
+            .map_err(unavailable)?
+            .await
+            .map_err(unavailable)?;
+    } else {
+        publish(&adapter.sink, &request.session_id, &mut completion).await?;
+    }
     response(completion)
 }
 
@@ -554,12 +770,14 @@ fn extension_request(adapter: &Adapter, request: ExtRequest) -> Result<Value, Er
             let session = adapter.session(&command.session_id)?;
             let slot = session.slot.lock().map_err(unavailable)?;
             let control = slot.control.as_ref().ok_or(error(-32014))?;
-            serde_json::to_value(
+            let result = serde_json::to_value(
                 control
                     .answer_question(&session.caller, &command.request)
                     .map_err(start_error)?,
             )
-            .map_err(unavailable)
+            .map_err(unavailable);
+            session.changed.notify_one();
+            result
         }
         "_acpflow/decision" => {
             let command: DecisionEnvelope =
@@ -570,12 +788,14 @@ fn extension_request(adapter: &Adapter, request: ExtRequest) -> Result<Value, Er
             }
             let slot = session.slot.lock().map_err(unavailable)?;
             let control = slot.control.as_ref().ok_or(error(-32014))?;
-            serde_json::to_value(
+            let result = serde_json::to_value(
                 control
                     .decide(&session.caller, &command.request)
                     .map_err(start_error)?,
             )
-            .map_err(unavailable)
+            .map_err(unavailable);
+            session.changed.notify_one();
+            result
         }
         _ => Err(error(-32601)),
     }
@@ -583,7 +803,7 @@ fn extension_request(adapter: &Adapter, request: ExtRequest) -> Result<Value, Er
 async fn continue_turn(
     adapter: Arc<Adapter>,
     session: Arc<Session>,
-    sid: SessionId,
+    _sid: SessionId,
     request: Request,
 ) -> Result<PromptResponse, Error> {
     let Command::Continue {
@@ -643,17 +863,17 @@ async fn continue_turn(
             Err(_) => {}
         }
     }
-    let mut completion = Completion {
+    let completion = Completion {
         snapshot: snapshot(&session, &operation)?,
         error: None,
     };
-    publish(&adapter.sink, &sid, &mut completion).await?;
+    deliver(&session, &adapter.sink, true).await?;
     response(completion)
 }
 async fn complete(
     adapter: &Adapter,
     session: &Session,
-    sid: &SessionId,
+    _sid: &SessionId,
     operation: &str,
     code: Option<i32>,
 ) -> Completion {
@@ -667,8 +887,24 @@ async fn complete(
         snapshot: value,
         error: code,
     };
-    if publish(&adapter.sink, sid, &mut completion).await.is_err() {
-        completion.error = Some(-32015);
+    if let Err(cause) = deliver(session, &adapter.sink, true).await {
+        let code = i32::from(cause.code);
+        completion.error = Some(code);
+        if matches!(code, -32013 | -32018) {
+            completion.snapshot["output"] = Value::Null;
+            completion.snapshot["error"] =
+                json!({"code":if code==-32013 {"output_too_large"}else{"history_unavailable"}});
+            // A bounded error view is explicitly not a complete conversation.
+            let view = json!({"v":1,"kind":"projection_error","readOnly":false,"snapshot":{"v":1,"operation":completion.snapshot["operation"],"usage":completion.snapshot["usage"],"output":null,"error":completion.snapshot["error"]}});
+            match adapter.sink.view(_sid, view) {
+                Ok(receipt) => {
+                    if receipt.await.is_err() {
+                        completion.error = Some(-32015);
+                    }
+                }
+                Err(_) => completion.error = Some(-32015),
+            }
+        }
     }
     if completion.snapshot["operation"]["controllerPhase"] == "detached"
         && let Ok(mut slot) = session.slot.lock()
@@ -846,28 +1082,6 @@ fn response(completion: Completion) -> Result<PromptResponse, Error> {
     let mut response = PromptResponse::new(reason);
     response.meta = Some(serde_json::from_value(json!({META:{"v":1,"operation":completion.snapshot["operation"],"pending": completion.snapshot["operation"]["controllerPhase"] != "detached"}})).map_err(unavailable)?);
     Ok(response)
-}
-
-fn project(
-    sid: &SessionId,
-    store_id: &str,
-    event: &crate::event::Event,
-) -> Result<Option<SessionNotification>, ()> {
-    let Some(projected) = super::replay::progress(store_id, event).map_err(|_| ())? else {
-        return Ok(None);
-    };
-    let status = projected.status;
-    let node = &projected.node_id;
-    let attempt = projected.attempt;
-    let id = format!("{node}:{attempt}");
-    let update = if event.kind == "NodeStart" {
-        json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"Workflow node","kind":"other","status":status})
-    } else {
-        json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status})
-    };
-    let mut value = json!({"sessionId":sid,"update":update});
-    value["update"]["_meta"] = json!({META:{"v":1,"storeId":store_id,"flowId":event.flow_instance_id,"eventId":event.event_id,"seq":event.seq.to_string(),"nodeId":node,"attempt":attempt}});
-    serde_json::from_value(value).map(Some).map_err(|_| ())
 }
 
 struct NativePermission {

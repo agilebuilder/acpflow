@@ -521,7 +521,7 @@ impl Native {
         )
         .await;
         let init = self.read().await;
-        assert_ne!(init["result"]["agentCapabilities"]["loadSession"], true);
+        assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
         self.send(
             "new",
             "session/new",

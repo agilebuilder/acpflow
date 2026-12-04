@@ -97,7 +97,7 @@ pub(crate) fn progress(store: &str, event: &Event) -> crate::Result<Option<Progr
         status,
     }))
 }
-fn cursor(caller: &Caller, operation: &str, seq: i64) -> crate::Result<String> {
+pub(crate) fn cursor(caller: &Caller, operation: &str, seq: i64) -> crate::Result<String> {
     // A scope/position checksum, not a credential or an authorization grant.
     let digest = event::digest(
         event::canonical_encode(&(

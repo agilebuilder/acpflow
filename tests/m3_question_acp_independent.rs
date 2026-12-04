@@ -248,7 +248,12 @@ impl Client {
         let r = self.prompt(sid, cmd).await;
         assert!(r.get("error").is_none(), "start {r}");
         let q = self.matching(|v| v["method"] == "elicitation/create").await;
-        self.pending.retain(|v| v["method"] != "session/update");
+        self.pending.retain(|v| {
+            !matches!(
+                v["method"].as_str(),
+                Some("session/update" | "_acpflow/view")
+            )
+        });
         (r, q)
     }
     async fn prompt(&mut self, sid: &str, cmd: Value) -> Value {
@@ -272,17 +277,14 @@ impl Client {
         loop {
             let v = self
                 .matching(|v| {
-                    v["method"] == "session/update"
-                        && v.pointer("/params/update/content/text").is_some()
+                    v["method"] == "_acpflow/view"
+                        && v.pointer("/params/_meta/acpflow~1integration/snapshot")
+                            .is_some()
                 })
                 .await;
-            let s: Value = serde_json::from_str(
-                v.pointer("/params/update/content/text")
-                    .unwrap()
-                    .as_str()
-                    .unwrap(),
-            )
-            .unwrap();
+            let view = &v["params"]["_meta"]["acpflow/integration"];
+            assert_eq!(view["kind"], "current");
+            let s = view["snapshot"].clone();
             if s.get("operation").is_some() && p(&s) {
                 return s;
             }
@@ -602,7 +604,12 @@ async fn independent_one_interactive_profile_keeps_question_permission_approval_
         .find(|v| v["kind"] == "allow_once")
         .unwrap()["optionId"]
         .clone();
-    c.pending.retain(|v| v["method"] != "session/update");
+    c.pending.retain(|v| {
+        !matches!(
+            v["method"].as_str(),
+            Some("session/update" | "_acpflow/view")
+        )
+    });
     c.send(json!({"jsonrpc":"2.0","id":p["id"],"result":{"outcome":{"outcome":"selected","optionId":permit}}})).await;
     c.snapshot_notice(|s| s["continuationRequired"] == true)
         .await;

@@ -78,6 +78,9 @@ pub struct EventSink {
     closed: CancellationToken,
 }
 impl EventSink {
+    pub(crate) async fn closed(&self) {
+        self.closed.cancelled().await;
+    }
     pub(crate) fn disconnect(&self) {
         self.closed.cancel();
     }
@@ -86,6 +89,14 @@ impl EventSink {
     /// Exhaustion revokes this connection; it never silently drops progress.
     pub fn send(&self, event: SessionNotification) -> Result<oneshot::Receiver<()>, Disconnect> {
         self.enqueue(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":event}))
+    }
+    /// Preserve the versioned canonical frame bytes used for retention.
+    pub(crate) fn canonical(
+        &self,
+        item: &super::conversation::ConversationItem,
+    ) -> Result<oneshot::Receiver<()>, Disconnect> {
+        let bytes = item.encoded_bytes().map_err(|_| Disconnect::InvalidFrame)?;
+        self.queue_bytes(bytes)
     }
     /// Trusted replacement view, separate from the canonical conversation.
     /// Receipts retain the same bounded queue and flush-before-response promise.
@@ -106,6 +117,19 @@ impl EventSink {
         }
         let mut bytes = serde_json::to_vec(&value).map_err(|_| fail(Disconnect::InvalidFrame))?;
         bytes.push(b'\n');
+        if bytes.len() > MAX_BYTES {
+            return Err(fail(Disconnect::OutputTooLarge));
+        }
+        self.queue_bytes(bytes)
+    }
+    fn queue_bytes(&self, bytes: Vec<u8>) -> Result<oneshot::Receiver<()>, Disconnect> {
+        let fail = |reason| {
+            self.closed.cancel();
+            reason
+        };
+        if self.closed.is_cancelled() {
+            return Err(Disconnect::SlowConsumer);
+        }
         if bytes.len() > MAX_BYTES {
             return Err(fail(Disconnect::OutputTooLarge));
         }
@@ -334,6 +358,10 @@ impl Wire {
                     event = events.recv() => {
                         let Some(event) = event else { return Disconnect::SdkClosed; };
                         if write_line(&mut output, &event.bytes).await.is_err() { return Disconnect::Io; }
+                        // A flush receipt also makes capacity reusable. Release
+                        // permits before waking a concurrent streaming sender.
+                        drop(event._bytes);
+                        drop(event._frame);
                         let _ = event.delivered.send(());
                         // Permits remain charged through the completed flush.
                     }

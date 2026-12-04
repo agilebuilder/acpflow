@@ -241,6 +241,8 @@
     "tests/m3_error_contract_independent.rs",
     "tests/m3_inner_question.rs",
     "tests/m3_inner_question_independent.rs",
+    "tests/m3_native_load.rs",
+    "tests/m3_native_load_independent.rs",
     "tests/m3_permission_wire.rs",
     "tests/m3_permission_wire_independent.rs",
     "tests/m3_profile_independent.rs",

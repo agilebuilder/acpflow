@@ -164,10 +164,7 @@ impl WireClient {
         self.send(Some(10),"initialize",json!({"protocolVersion":999,"clientCapabilities":{},"clientInfo":{"name":"not-authority","version":"0"}})).await;
         let response = self.reply(10).await.0;
         assert_eq!(response["result"]["protocolVersion"], 1);
-        assert_eq!(
-            response["result"]["agentCapabilities"]["loadSession"],
-            false
-        );
+        assert_eq!(response["result"]["agentCapabilities"]["loadSession"], true);
         assert_eq!(
             response["result"]["_meta"]["acpflow/integration"]["activeRecovery"],
             false
@@ -206,17 +203,14 @@ fn final_snapshot(updates: &[Value]) -> Value {
     let last = updates
         .last()
         .expect("snapshot must precede prompt response");
-    assert_eq!(last["method"], "session/update");
-    assert_eq!(
-        last["params"]["update"]["sessionUpdate"],
-        "agent_message_chunk"
-    );
-    serde_json::from_str(
-        last["params"]["update"]["content"]["text"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap()
+    assert_eq!(last["method"], "_acpflow/view");
+    let view = &last["params"]["_meta"]["acpflow/integration"];
+    assert!(matches!(
+        view["kind"].as_str(),
+        Some("current" | "projection_error")
+    ));
+    assert!(view["snapshot"].is_object());
+    view["snapshot"].clone()
 }
 
 #[tokio::test]
@@ -243,19 +237,34 @@ async fn cli_real_execution_has_ordered_safe_progress_defined_result_and_once_on
     assert_eq!(result["usage"]["output_tokens"]["known_sum"], 5);
     assert_eq!(result["usage"]["cache_read_tokens"]["known_sum"], 7);
     assert_eq!(result["usage"]["cache_write_tokens"]["known_sum"], 3);
+    let source = f.events();
     let mut identities = std::collections::BTreeSet::new();
     let mut previous = 0;
-    for update in updates
-        .iter()
-        .filter(|u| u["params"]["update"]["sessionUpdate"] != "agent_message_chunk")
-    {
+    for update in updates.iter().filter(|u| {
+        matches!(
+            u["params"]["update"]["sessionUpdate"].as_str(),
+            Some("tool_call" | "tool_call_update")
+        )
+    }) {
         let meta = &update["params"]["update"]["_meta"]["acpflow/integration"];
         let seq = meta["seq"].as_str().unwrap().parse::<i64>().unwrap();
         assert!(seq > previous);
         previous = seq;
         assert!(identities.insert(meta["eventId"].as_str().unwrap().to_owned()));
         assert!(meta["storeId"].as_str().is_some());
-        assert_eq!(meta["attempt"], 1);
+        assert_eq!(meta["ordinal"], 0);
+        let event = source
+            .iter()
+            .find(|event| Some(event.event_id.as_str()) == meta["eventId"].as_str())
+            .expect("progress has an authoritative source event");
+        assert_eq!(event.seq, seq);
+        let (node, attempt) = update["params"]["update"]["toolCallId"]
+            .as_str()
+            .unwrap()
+            .rsplit_once(':')
+            .unwrap();
+        assert_eq!(attempt.parse::<u32>().unwrap(), 1);
+        assert_eq!(Some(node), event.node_instance_id.as_deref());
     }
     assert_eq!(identities.len(), 4);
     let encoded = serde_json::to_string(&updates).unwrap();
@@ -330,7 +339,7 @@ async fn strict_requests_init_order_and_unsupported_capabilities_do_not_admit() 
         (
             33,
             "session/load",
-            json!({"sessionId":sid,"cwd":f.work,"mcpServers":[]}),
+            json!({"sessionId":"acp_00000000000000000000000000000000","cwd":f.work,"mcpServers":[]}),
         ),
         (
             34,

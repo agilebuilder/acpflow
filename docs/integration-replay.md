@@ -68,8 +68,8 @@ The source log remains append-only; no Engine evidence is physically pruned.
 Unmarked ordinary operations keep the original unpruned progress behavior.
 Newly conversation-bound operations use the logical window described below.
 Damaged/deleted source is not called valid retention or replaced with an
-unproven snapshot. Complete native load, its live/load equivalence, browser
-restoration and active detach/recovery remain separate required gates.
+unproven snapshot. Native load is described below. Owned-browser acceptance and active
+detach/recovery retain their separate gates.
 
 ## Trusted Rust conversation foundation
 
@@ -107,9 +107,9 @@ splits frames. `complete:false` and per-operation `excludedThrough` identify a
 real truncated prefix; `require_complete()` returns `HistoryUnavailable`.
 Unmarked old histories cannot be presented as complete new-version histories.
 
-This foundation does not enable native `session/load` or active detach/recovery.
-Those remain separate implementation and platform-evidence gates. Reading history
-does not drive, decide, acknowledge outbox or accumulate replacement usage totals.
+The native adapter now uses this foundation for session/load as described below.
+Active detach/recovery still requires its separate platform-evidence gate.
+Reading history does not drive, decide, acknowledge outbox or accumulate totals.
 
 ## Legitimate cursor expiration
 
@@ -139,3 +139,47 @@ write/flush failure or disconnect closes/quarantines the connection rather
 than claiming the view/error pair was delivered. Views share the existing
 1MiB/256-frame queue and per-write deadline. A client must not treat this
 replacement view as a canonical conversation message or add its usage again.
+
+## Complete native session loading
+
+The experimental adapter advertises loadSession and conversationVersion1.
+New sessions use the sealed conversation's public ID. Every new native start
+uses atomic conversation admission. Live and loaded canonical notifications
+use the exact same version1 source codec and JSON-LF bytes. A bounded Notify
+publisher coalesces Engine/control changes, rereads committed facts, and streams
+one complete frame per flush receipt; it neither copies a raw transcript nor
+accumulates historical usage. Current operation, pending interactions and usage
+arrive separately in `_acpflow/view` under the integration namespace.
+
+Standard session/load authenticates a new Caller using the protected launch
+profile, verifies the original owner and every member's frozen scope/catalog,
+and builds one consistent history/current pending view with owned operation
+cursors. It preflights the entire retained history and current-view size before
+publishing anything. Every required canonical frame and the current view flush
+before LoadSessionResponse. Incomplete or unmarked old history returns
+history_unavailable; an oversized required frame returns output_too_large.
+Stored results and source events are not rewritten to fit the transport.
+
+A loaded session is read-only with an empty control slot. It never inherits the
+old Caller, callback responders, grant, controller or epoch. Fresh authentication
+may add its own integration_sessions metadata row; loading does not create a
+business operation/event/usage or acknowledge outbox. Cancellation of an observer
+cannot cancel the original work. Repeated readonly loads on a connection are
+allowed; a session already retaining an owned Control returns operation_busy,
+so use a fresh observer connection rather than replacing that owner. Client cwd
+and MCP-server parameters cannot replace the frozen workspace/runtime; supplied
+MCP servers are refused. Revoked principals/unowned or unsupported histories fail.
+
+Matching idempotency keys keep their original operation and conversation. A
+cross-conversation receipt is an explicit readonly inspection view, with no new
+canonical message, membership or controller-slot replacement. A genuinely new
+key after all prior members close may start a new operation in the loaded
+conversation using its fresh caller. This is new admission, not old recovery.
+
+Projection limits remain explicit errors. A running prompt's oversized result
+uses a bounded projection_error view and fixed output_too_large RPC error; its
+committed successful output is unchanged. Load never calls that partial/error
+presentation a complete history. Source IDs are stable, notifications are at
+least once, and clients deduplicate source identities and replace current totals.
+Active detach, epoch acquisition and crash recovery remain disabled until the
+required platform-native evidence and review.

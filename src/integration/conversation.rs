@@ -10,6 +10,13 @@ mod kernel;
 mod privacy_v1;
 pub use kernel::{ConversationError, ConversationHistory, ConversationItem, RetentionPolicy};
 
+/// One consistent, authorized read for native load/current-view delivery.
+/// Pending descriptions are a replacement view, never canonical history.
+pub struct ConversationLoad {
+    pub history: ConversationHistory,
+    pub view: serde_json::Value,
+}
+
 /// Server-minted view identity. A public ID is not an old Caller or controller.
 /// Deliberately neither serializable, deserializable nor constructible from fields.
 pub struct Conversation {
@@ -136,6 +143,39 @@ impl Integration {
 }
 
 impl Integration {
+    pub(crate) fn operation_conversation(
+        &self,
+        caller: &Caller,
+        operation: &str,
+    ) -> Result<Option<String>> {
+        self.store.consistent_read(|store| {
+            let op = self.inspect(caller, operation)?;
+            kernel::conversation_id(&store.connection, &op.flow_id)
+        })
+    }
+    pub fn conversation_load(
+        &self,
+        caller: &Caller,
+        context: &Conversation,
+    ) -> std::result::Result<ConversationLoad, ConversationError> {
+        self.store.consistent_read(|_| Ok((|| -> std::result::Result<_,ConversationError> {
+            let history=self.conversation_history(caller,context)?;
+            let mut cursors=serde_json::Map::new();
+            for (operation,seq) in &history.operation_watermarks {
+                let seq=seq.parse().map_err(|_|Error::Corrupt)?;
+                cursors.insert(operation.clone(),serde_json::json!(super::replay::cursor(caller,operation,seq)?));
+            }
+            let snapshot=history.current.as_ref().map(|current| {
+                let op=&current.operation;
+                let profile=self.catalog_profile(caller,&op.workflow,&op.revision)?;
+                if matches!(profile.as_str(),"approval_v1"|"permission_v1"|"interactive_v1") {
+                    self.approval_snapshot(caller,&op.operation_id)
+                } else {serde_json::to_value(current).map_err(|_|Error::Corrupt)}
+            }).transpose()?;
+            let view=serde_json::json!({"v":1,"kind":"current","conversationId":context.id(),"sourceWatermark":history.source_watermark,"operationCursors":cursors,"snapshot":snapshot});
+            Ok(ConversationLoad{history,view})
+        })()))?
+    }
     pub(crate) fn retained_floor(
         &self,
         caller: &Caller,

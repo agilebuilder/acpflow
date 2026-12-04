@@ -117,8 +117,8 @@ operator setup without reinterpreting old history.
 [Runtime questions](integration-runtime-questions.md) documents actual inner
 suspension/re-presentation, trusted shared answers and the explicitly negotiated
 outer native form/answer route. The first-party local browser host has scoped
-question/permission/approval and authority qualification. Full conversation/load
-replay, full profiles and active Root recovery remain separate required gates.
+question/permission/approval and authority qualification. Complete native conversation/load is described in the replay guide. Full
+profiles and active Root recovery remain separate required gates.
 
 
 ## Trusted conversation-origin foundation
@@ -137,5 +137,5 @@ The trusted Rust foundation also supports `start_in_conversation`, ordered
 single-active admission, metadata-only association and deterministic retention.
 See the [canonical history API and limits](integration-replay.md#trusted-rust-conversation-foundation).
 The opaque display ID is not a credential or a native responder. Native
-session/load delivery and controller recovery still require
-their separate implementation/platform-evidence gates.
+session/load now streams complete retained safe history to a fresh read-only
+observer; controller recovery still needs its separate platform-evidence gate.

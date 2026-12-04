@@ -54,6 +54,8 @@ jobs:
         run: cargo +stable test --locked --features integration,test-hooks --test m3_permission_wire --test m3_permission_wire_independent -- --test-threads=1
       - name: Required legitimate cursor expiration and native view delivery
         run: cargo +stable test --locked --features integration,test-hooks --test m3_cursor_expiration --test m3_cursor_expiration_independent -- --test-threads=1
+      - name: Required complete native conversation load
+        run: cargo +stable test --locked --features integration,test-hooks --test m3_native_load --test m3_native_load_independent -- --test-threads=1
       - name: Required canonical conversation admission and history
         run: cargo +stable test --locked --features integration,test-hooks --test m3_conversation_history --test m3_conversation_history_independent -- --test-threads=1
       - name: Required caller-bound read-only conversation origins

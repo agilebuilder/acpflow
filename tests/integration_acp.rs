@@ -106,7 +106,7 @@ async fn connection(
     .await;
     let (init, _) = response(&mut r, 1).await;
     assert_eq!(init["result"]["protocolVersion"], 1);
-    assert_eq!(init["result"]["agentCapabilities"]["loadSession"], false);
+    assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
     assert_eq!(
         init["result"]["_meta"]["acpflow/integration"]["catalog"][0]["revision"],
         lab.revision
@@ -143,12 +143,10 @@ async fn actual_agent_code_final_output_progress_usage_and_replay() {
         false
     );
     let final_note = notes.last().unwrap();
-    let snapshot: Value = serde_json::from_str(
-        final_note["params"]["update"]["content"]["text"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    assert_eq!(final_note["method"], "_acpflow/view");
+    let view = &final_note["params"]["_meta"]["acpflow/integration"];
+    assert_eq!(view["kind"], "current");
+    let snapshot = view["snapshot"].clone();
     assert_eq!(snapshot["operation"]["status"], "succeeded");
     assert_eq!(snapshot["operation"]["controllerPhase"], "detached");
     assert_eq!(snapshot["output"]["structured"], json!({"answer":11}));
@@ -220,7 +218,7 @@ async fn rejected_capabilities_do_not_admit_operations() {
         (
             5,
             "session/load",
-            json!({"sessionId":sid,"cwd":"/","mcpServers":[]}),
+            json!({"sessionId":"acp_00000000000000000000000000000000","cwd":"/","mcpServers":[]}),
         ),
         (
             6,
