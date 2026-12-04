@@ -1,0 +1,205 @@
+//! One still-authorized controller with explicit, in-process continuation.
+//! Retaining this object is not detach, attach, load or crash recovery.
+use super::{
+    control::{Control, DrivePhase},
+    facade::{Caller, Controller, Integration, OperationView},
+    request::{Command, Request},
+};
+use crate::{
+    Error, Result,
+    engine::{Engine, Outcome},
+    state::FlowStatus,
+    store::Store,
+};
+use std::{path::Path, sync::Arc};
+
+pub struct LiveController {
+    controller: Controller,
+    engine: Arc<Engine>,
+    initial_called: bool,
+}
+impl Controller {
+    /// Preserve this Engine/pool through business-approval waits. Work does not
+    /// start until drive_initial, and a decision alone never resumes it.
+    pub fn into_live(
+        mut self,
+        caller: &Caller,
+        observer: crate::engine::Observer,
+        worker: Option<&Path>,
+    ) -> Result<LiveController> {
+        let view = identity(&self, caller, self.operation_id(), self.epoch())?;
+        let api = Integration::open(&self.path)?;
+        if api.catalog_profile(caller, &view.workflow, &view.revision)? != "approval_v1" {
+            return Err(Error::PermissionDenied);
+        }
+        let engine = self.make_engine(observer, worker)?;
+        Ok(LiveController {
+            controller: self,
+            engine,
+            initial_called: false,
+        })
+    }
+}
+fn identity(
+    controller: &Controller,
+    caller: &Caller,
+    operation: &str,
+    epoch: u64,
+) -> Result<OperationView> {
+    let a = &controller.authority;
+    if operation != a.operation
+        || caller.installation != a.installation
+        || caller.principal != a.principal
+        || caller.session != a.session
+    {
+        return Err(Error::PermissionDenied);
+    }
+    if epoch != a.epoch {
+        return Err(Error::Conflict);
+    }
+    let view = Integration::open(&controller.path)?.inspect(caller, operation)?;
+    if view.controller_epoch != epoch {
+        return Err(Error::Conflict);
+    }
+    Ok(view)
+}
+impl LiveController {
+    pub(crate) fn paused(&self) -> bool {
+        self.controller
+            .engine
+            .lock()
+            .is_ok_and(|state| state.phase == DrivePhase::Paused)
+    }
+    pub fn control(&self) -> Control {
+        self.controller.control()
+    }
+    pub fn operation_id(&self) -> &str {
+        self.controller.operation_id()
+    }
+    pub fn flow_id(&self) -> &str {
+        self.controller.flow_id()
+    }
+    pub async fn drive_initial(&mut self) -> Result<Outcome> {
+        if self.initial_called {
+            return Err(Error::Busy);
+        }
+        self.initial_called = true;
+        self.run().await
+    }
+    /// Resume only a decided, current approval or finish an already terminal
+    /// cancellation. Every resulting Engine write retains the same epoch guard.
+    pub async fn continue_operation(
+        &mut self,
+        caller: &Caller,
+        request: &Request,
+    ) -> Result<Outcome> {
+        let Command::Continue {
+            operation_id,
+            controller_epoch,
+            ..
+        } = request.command()
+        else {
+            return Err(Error::Transition);
+        };
+        let view = identity(&self.controller, caller, operation_id, *controller_epoch)?;
+        if !self.initial_called {
+            return Err(Error::Busy);
+        }
+        {
+            let mut binding = self.controller.engine.lock().map_err(|_| Error::Storage)?;
+            if binding.phase == DrivePhase::Closed {
+                if !view.status.terminal() {
+                    return Err(Error::Corrupt);
+                }
+                let store = Store::open_existing_integration(&self.controller.path)?;
+                return Ok(Outcome {
+                    id: view.flow_id.clone(),
+                    status: view.status,
+                    output: store.flow_output(&view.flow_id)?,
+                });
+            }
+            if binding.phase != DrivePhase::Paused {
+                return Err(Error::Busy);
+            }
+            let store = self.controller.open_store()?;
+            store.consistent_read(|store| {
+                crate::recovery::scan(store)?;
+                let flow = store.flow(self.flow_id())?;
+                if flow.status.terminal() {
+                    return Ok(());
+                }
+                if flow.status != FlowStatus::Running {
+                    return Err(Error::AwaitingHuman);
+                }
+                let node = flow.current_node_ids.first().ok_or(Error::Corrupt)?;
+                let pending = store.node_request(node)?.ok_or(Error::Transition)?;
+                if pending.kind != "approval"
+                    || pending.status != "decided"
+                    || pending.attempt != store.node(node)?.attempt
+                {
+                    return Err(Error::Transition);
+                }
+                Ok(())
+            })?;
+            binding.phase = DrivePhase::Driving;
+        }
+        self.run().await
+    }
+    /// Owner cleanup after an explicit durable cancellation during a wait.
+    /// This does not turn an observer/transport loss into cancellation.
+    pub async fn finish_cancelled(&mut self) -> Result<Outcome> {
+        {
+            let mut binding = self.controller.engine.lock().map_err(|_| Error::Storage)?;
+            if binding.phase != DrivePhase::Paused {
+                return Err(Error::Busy);
+            }
+            if self.controller.open_store()?.flow(self.flow_id())?.status != FlowStatus::Cancelled {
+                return Err(Error::Transition);
+            }
+            binding.phase = DrivePhase::Driving;
+        }
+        self.run().await
+    }
+    async fn run(&mut self) -> Result<Outcome> {
+        let outcome = self.engine.drive(self.flow_id()).await;
+        match &outcome {
+            Ok(o) if o.status.terminal() => {
+                self.engine.shutdown().await;
+                if let Err(error) = self.controller.finish_terminal() {
+                    self.uncertain();
+                    return Err(error);
+                }
+                self.controller
+                    .engine
+                    .lock()
+                    .map_err(|_| Error::Storage)?
+                    .phase = DrivePhase::Closed;
+            }
+            Ok(o) if o.status == FlowStatus::WaitingHuman => {
+                self.controller
+                    .engine
+                    .lock()
+                    .map_err(|_| Error::Storage)?
+                    .phase = DrivePhase::Paused;
+            }
+            _ => {
+                self.uncertain();
+                self.engine.shutdown().await;
+            }
+        }
+        outcome
+    }
+    fn uncertain(&self) {
+        if let Ok(mut state) = self.controller.engine.lock() {
+            state.phase = DrivePhase::Uncertain;
+        }
+        let _ = self.control().quarantine();
+    }
+}
+impl Drop for LiveController {
+    fn drop(&mut self) {
+        // Unknown cleanup is retained as unavailable; no Detached/OS lock
+        // release or resurrected authority is inferred from this drop.
+        let _ = self.control().quarantine();
+    }
+}

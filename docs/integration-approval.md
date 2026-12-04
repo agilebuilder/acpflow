@@ -8,9 +8,9 @@ and explicit auto approval. Protocol tool permissions remain denied in this
 approval-only profile; it grants no generic question or tool authorization.
 Schema10, legacy rows and existing frozen catalog bytes are unchanged.
 
-This is a staged embedding core. The ACP executable **refuses** approval_v1
-before admission while its actual interaction channel is unavailable. The
-current operator CLI and browser demo still provision only read_only_v1.
+The operator CLI can provision approval_v1 with `init --interaction workflow_approval`.
+ACP clients must explicitly negotiate the versioned business-approval/continue
+channel described below; unnegotiated clients are refused before admission.
 There is no hidden automatic approval, implicit continuation, attach or unlock.
 
 ## Read pending requests
@@ -59,10 +59,50 @@ back to running and continuing implicitly. The check shares the Engine
 registration mutex. Once the drive returns waiting_human, a decision records
 Running but does not execute the approval branch or any subsequent node.
 
-Live suspended-driver continuation, transport/form presentation, tool-permission
-mapping, generic questions and durable load/replay are subsequent checkpoints.
-The current one-shot driver stops its owned Engine resources on return; this
-does not promise retained live Runtime sessions or a new continuation API.
-Active detach/recovery remains disabled until separately reviewed per-platform
-native evidence. Dropping a controller, learning a request ID or reading a
-receipt never supplies that proof or releases uncertain capacity.
+## Retain the live wait and continue explicitly
+
+Convert the newly admitted Controller with `into_live(&caller, observer, worker)`.
+Call `drive_initial()` once; a waiting_human result retains the same Engine and
+Runtime pool under the original controller. A new decision is accepted only
+after that drive yields. Use its sealed `control().decide(...)`, inspect the
+receipt, then call `continue_operation(&caller, &request)` with the shared v1
+continue command. It consumes the existing approved/rejected request through
+the actual Engine. It creates no second operation, prompt allowance or decision.
+Pending approvals, wrong sessions/epochs and concurrent drives refuse. Repeated
+terminal continuation is an authenticated read with no new events or usage.
+
+When explicitly cancelling a paused wait, the owner must call
+`finish_cancelled()` to drain normal owned resources and finalize the terminal
+controller. A cancellation receipt alone is not a cleanup certificate. Dropping
+or losing the owner quarantines its authority; it does not cancel the workflow,
+claim native whole-tree closure or enable recovery.
+
+## Versioned ACP business-decision channel
+
+The owned host initializes with:
+
+```json
+{"protocolVersion":1,"clientCapabilities":{},"_meta":{"acpflow/integration":{"v":1,"workflowApproval":true,"explicitContinue":true}}}
+```
+
+This only negotiates transport support. The protected operator profile and
+sealed original caller still determine authority. Standard-only clients remain
+limited to noninteractive profiles. Native tool permissions, forms and generic
+questions are not advertised by this checkpoint.
+
+- `_acpflow/operation`: parameters `{v:1, sessionId, operationId}` return the
+  authorized operation/output/actual usage plus pending `approvals` atomically.
+- `_acpflow/decision`: parameters `{sessionId, request}` wrap the strict shared
+  v1 decide command above and return its immutable receipt/current operation.
+- `session/prompt`: one text block with
+  `{v:1, action:"continue", operationId, controllerEpoch}` resumes the still-owned
+  live operation. A completed start prompt awaiting a decision does not cancel
+  or detach it. The response pending flag describes retained ownership.
+
+The first-party browser renders business details as text, shows the limited
+workflow-approval scope, and requires a separate Continue operation click after
+recording a decision. Its HTTP mutations require the existing host-only cookie,
+exact Origin and CSRF header. Browser observer loss retains the Node-owned ACP
+connection. Active detach/recovery, durable load/replay, tool-permission mapping,
+generic questions and full-profile integration remain required later work;
+none is enabled or claimed by this channel.

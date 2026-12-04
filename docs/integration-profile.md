@@ -1,7 +1,8 @@
 # Protected local bootstrap and lifecycle controls
 
 This is an experimental Rust foundation for integration transports, available
-with `--features integration`. It does not yet expose an ACP/HTTP/MCP service.
+with `--features integration`. It exposes an optional experimental ACP Runtime; HTTP sidecar and MCP export
+remain later integration work.
 
 ## Operator profile
 
@@ -47,8 +48,10 @@ registration is serialized with pre-drive cancellation so no prompt escapes
 through a registration gap. Terminal cancellation receipts are idempotent and
 cannot roll back success/failure; `controllerPhase` separately reports cleanup.
 
-A Controller drives only once. Reusing it is refused, including after uncertain
-or quarantined work; no recovery, duplicate prompt or allowance reset is implied.
+A one-shot Controller drives only once. Approval profiles may instead convert it
+to a LiveController before driving, retaining the Engine through a yielded human
+wait and continuing only explicitly. See [approval lifecycle](integration-approval.md).
+Uncertain/quarantined work never gains recovery or a reset allowance this way.
 
 `control.quarantine()` is an **owner transport-lifetime revocation primitive**.
 It commits quiescing where possible and revokes callback authority even if the
@@ -70,7 +73,7 @@ Trusted local setup is available through these non-RPC subcommands:
 
 ```text
 acpflow-acp private-dir --path <new-absolute-private-directory>
-acpflow-acp init --profile <protected-file> --db <database> --definition <operator-selected-definition> --workspace <workspace> --workflow <catalog-id> [--worker <code-worker>]
+acpflow-acp init --profile <protected-file> --db <database> --definition <operator-selected-definition> --workspace <workspace> --workflow <catalog-id> [--worker <code-worker>] [--interaction workflow_approval]
 acpflow-acp pair --file <new-protected-pair-file> --origin http://127.0.0.1:<port>
 ```
 
@@ -94,9 +97,10 @@ Initialize negotiates ACP v1 and returns the allowlisted catalog under
 is ignored as authority and is never created. There are at most64 outer sessions
 per connection and one active operation per session. The existing eight-active-
 controller principal limit also applies across connections. This initial profile
-supports only noninteractive registered workflows without secrets, fan-out or
-loop regions; those remain separate required integration work. Load, active
-attach/recovery, host permission/form callbacks and non-text prompt blocks are
+supports noninteractive registered workflows and explicitly negotiated business
+approval workflows, without secrets, fan-out or loop regions; full-profile
+integration remains separate required work. Load, active
+attach/recovery, host tool-permission/native-form callbacks and non-text prompt blocks are
 not advertised or silently approved.
 
 Send one text block containing the strict invocation descriptor:

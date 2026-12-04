@@ -20,9 +20,21 @@ struct Lab {
     revision: String,
 }
 fn lab() -> Lab {
+    lab_with_agent(false)
+}
+fn lab_with_agent(agent: bool) -> Lab {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("state.db");
-    let document = json!({"acpflow_version":"1","flow":{"id":"approval-boundary","contract_version":"1","outputs":[{"name":"decision","from":"nodes.review.output.structured.decision"}]},"runtimes":{},"nodes":[{"id":"prepare","type":"code","input":{"source":"flow.input"},"code":"return input;","limits":{"timeout_ms":5000}},{"id":"review","type":"approval","title":"Untrusted display text","input":{"template":"Review {{nodes.prepare.output.structured.value}}"},"approve_edge":"yes","reject_edge":"no"},{"id":"yes","type":"code","input":{"source":"flow.input"},"code":"return {branch: 'yes'};"},{"id":"no","type":"code","input":{"source":"flow.input"},"code":"return {branch: 'no'};"}],"edges":[{"id":"s","from":"start","to":"prepare"},{"id":"r","from":"prepare","to":"review"},{"id":"yes","from":"review","to":"yes"},{"id":"no","from":"review","to":"no"},{"id":"ey","from":"yes","to":"end"},{"id":"en","from":"no","to":"end"}]});
+    let mut document = json!({"acpflow_version":"1","flow":{"id":"approval-boundary","contract_version":"1","outputs":[{"name":"decision","from":"nodes.review.output.structured.decision"}]},"runtimes":{},"nodes":[{"id":"prepare","type":"code","input":{"source":"flow.input"},"code":"return input;","limits":{"timeout_ms":5000}},{"id":"review","type":"approval","title":"Untrusted display text","input":{"template":"Review {{nodes.prepare.output.structured.value}}"},"approve_edge":"yes","reject_edge":"no"},{"id":"yes","type":"code","input":{"source":"flow.input"},"code":"return {branch: 'yes'};"},{"id":"no","type":"code","input":{"source":"flow.input"},"code":"return {branch: 'no'};"}],"edges":[{"id":"s","from":"start","to":"prepare"},{"id":"r","from":"prepare","to":"review"},{"id":"yes","from":"review","to":"yes"},{"id":"no","from":"review","to":"no"},{"id":"ey","from":"yes","to":"end"},{"id":"en","from":"no","to":"end"}]});
+    if agent {
+        document["runtimes"] = json!({"peer":{"command":env!("CARGO_BIN_EXE_acp-test-agent")}});
+        document["nodes"].as_array_mut().unwrap().push(json!({"id":"agent","type":"agent","runtime":"peer","input":{"template":"hello"},"output_contract":{"structured":"none"}}));
+        document["edges"][0]["to"] = json!("agent");
+        document["edges"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"a","from":"agent","to":"prepare"}));
+    }
     let path = root.path().join("workflow.json");
     std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
     let definition = LoadedDefinition::load(&path).unwrap();
@@ -88,6 +100,131 @@ fn event_count(lab: &Lab, kind: &str) -> usize {
         .iter()
         .filter(|e| e.kind == kind)
         .count()
+}
+
+#[tokio::test]
+async fn live_approval_requires_explicit_continue_and_terminal_replay_is_read_only() {
+    for choice in ["approve", "reject"] {
+        let mut lab = lab_with_agent(true);
+        let mut receipt = lab.api.start(&lab.caller, &parse(json!({"v":1,"action":"start","workflow":"review","revision":lab.revision,"input":{"value":"live"},"idempotencyKey":"live"}))).unwrap();
+        let mut live = receipt
+            .controller
+            .take()
+            .unwrap()
+            .into_live(
+                &lab.caller,
+                Arc::new(|_| Ok(())),
+                Some(std::path::Path::new(env!(
+                    "CARGO_BIN_EXE_acpflow-code-worker"
+                ))),
+            )
+            .unwrap();
+        let control = live.control();
+        assert_eq!(
+            live.drive_initial().await.unwrap().status,
+            FlowStatus::WaitingHuman
+        );
+        assert_eq!(event_count(&lab, "process_spawned"), 1);
+        assert_eq!(event_count(&lab, "process_exit"), 0);
+        let command = parse(
+            json!({"v":1,"action":"continue","operationId":receipt.view.operation_id,"controllerEpoch":1}),
+        );
+        assert!(matches!(
+            live.continue_operation(&lab.caller, &command).await,
+            Err(acpflow::Error::AwaitingHuman)
+        ));
+        let pending = lab
+            .api
+            .approvals(&lab.caller, &receipt.view.operation_id)
+            .unwrap();
+        let p = &pending[0];
+        let decide = decision(
+            &receipt.view.operation_id,
+            1,
+            &p.request_id,
+            p.generation,
+            choice,
+            "",
+        );
+        assert!(
+            control
+                .decide(&lab.caller, &decide)
+                .unwrap()
+                .continuation_required
+        );
+        assert_eq!(event_count(&lab, "NodeComplete"), 2);
+        let foreign = lab
+            .api
+            .authenticate(&lab.principal, &lab.credential)
+            .unwrap();
+        assert!(matches!(
+            live.continue_operation(&foreign, &command).await,
+            Err(acpflow::Error::PermissionDenied)
+        ));
+        let stale = parse(
+            json!({"v":1,"action":"continue","operationId":receipt.view.operation_id,"controllerEpoch":2}),
+        );
+        assert!(matches!(
+            live.continue_operation(&lab.caller, &stale).await,
+            Err(acpflow::Error::Conflict)
+        ));
+        let outcome = live
+            .continue_operation(&lab.caller, &command)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, FlowStatus::Succeeded);
+        let count = Store::open_read_only(&lab.db)
+            .unwrap()
+            .events(None)
+            .unwrap()
+            .len();
+        let replay = live
+            .continue_operation(&lab.caller, &command)
+            .await
+            .unwrap();
+        assert_eq!(replay.status, FlowStatus::Succeeded);
+        assert_eq!(
+            Store::open_read_only(&lab.db)
+                .unwrap()
+                .events(None)
+                .unwrap()
+                .len(),
+            count
+        );
+        assert_eq!(event_count(&lab, "HumanInput"), 1);
+        assert_eq!(event_count(&lab, "IntegrationDriverDetached"), 1);
+        assert_eq!(event_count(&lab, "process_spawned"), 1);
+        assert_eq!(event_count(&lab, "process_exit"), 1);
+    }
+}
+
+#[tokio::test]
+async fn live_wait_cancel_has_explicit_owner_cleanup() {
+    let mut lab = lab();
+    let mut receipt = lab.api.start(&lab.caller, &parse(json!({"v":1,"action":"start","workflow":"review","revision":lab.revision,"input":{"value":"cancel"},"idempotencyKey":"cancel-live"}))).unwrap();
+    let mut live = receipt
+        .controller
+        .take()
+        .unwrap()
+        .into_live(
+            &lab.caller,
+            Arc::new(|_| Ok(())),
+            Some(std::path::Path::new(env!(
+                "CARGO_BIN_EXE_acpflow-code-worker"
+            ))),
+        )
+        .unwrap();
+    assert_eq!(
+        live.drive_initial().await.unwrap().status,
+        FlowStatus::WaitingHuman
+    );
+    live.control().cancel(&lab.caller, &parse(json!({"v":1,"action":"cancel","operationId":receipt.view.operation_id,"controllerEpoch":1}))).unwrap();
+    assert_eq!(
+        live.finish_cancelled().await.unwrap().status,
+        FlowStatus::Cancelled
+    );
+    assert_eq!(event_count(&lab, "HumanInput"), 0);
+    assert_eq!(event_count(&lab, "IntegrationDriverDetached"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -17,7 +17,21 @@ use std::{
     sync::{Arc, Mutex, Weak, atomic::Ordering},
 };
 
-pub(crate) type EngineBinding = Arc<Mutex<Option<Weak<Engine>>>>;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DrivePhase {
+    #[default]
+    Ready,
+    Driving,
+    Paused,
+    Closed,
+    Uncertain,
+}
+#[derive(Default)]
+pub(crate) struct EngineState {
+    pub engine: Option<Weak<Engine>>,
+    pub phase: DrivePhase,
+}
+pub(crate) type EngineBinding = Arc<Mutex<EngineState>>;
 #[derive(Clone)]
 pub struct Control {
     pub(crate) authority: Arc<guard::Authority>,
@@ -65,7 +79,7 @@ impl Control {
         if !self.authority.live.load(Ordering::Acquire) {
             return Err(Error::PermissionDenied);
         }
-        let cancelled = if let Some(engine) = binding.as_ref().and_then(Weak::upgrade) {
+        let cancelled = if let Some(engine) = binding.engine.as_ref().and_then(Weak::upgrade) {
             engine.cancel(&self.authority.flow)
         } else {
             self.store()?
@@ -116,6 +130,7 @@ impl Control {
             .engine
             .lock()
             .map_err(|_| Error::Storage)?
+            .engine
             .as_ref()
             .and_then(Weak::upgrade);
         if let Some(engine) = engine {

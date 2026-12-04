@@ -46,11 +46,25 @@ pub fn command(name: &str, args: &[OsString]) -> Result<serde_json::Value> {
                 .and_then(|s| s.into_string().ok())
                 .ok_or(Error::Configuration)?;
             let worker = flags.remove("--worker").map(PathBuf::from);
+            let approvals = match flags
+                .remove("--interaction")
+                .map(|s| s.into_string().map_err(|_| Error::Configuration))
+                .transpose()?
+            {
+                None => false,
+                Some(value) if value == "workflow_approval" => true,
+                _ => return Err(Error::Configuration),
+            };
             if !flags.is_empty() {
                 return Err(Error::Configuration);
             }
             let definition = LoadedDefinition::load(&definition)?;
-            let catalog = LaunchProfile::provision(
+            let provision = if approvals {
+                LaunchProfile::provision_approvals
+            } else {
+                LaunchProfile::provision
+            };
+            let catalog = provision(
                 &profile,
                 &db,
                 &[Registration {

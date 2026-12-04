@@ -68,6 +68,25 @@ impl LaunchProfile {
         registrations: &[Registration<'_>],
         worker: Option<&Path>,
     ) -> Result<Vec<CatalogEntry>> {
+        Self::provision_mode(path, database, registrations, worker, false)
+    }
+    /// Explicit operator selection of workflow-approval interaction support.
+    /// This does not grant tool permissions, questions, secrets or recovery.
+    pub fn provision_approvals(
+        path: &Path,
+        database: &Path,
+        registrations: &[Registration<'_>],
+        worker: Option<&Path>,
+    ) -> Result<Vec<CatalogEntry>> {
+        Self::provision_mode(path, database, registrations, worker, true)
+    }
+    fn provision_mode(
+        path: &Path,
+        database: &Path,
+        registrations: &[Registration<'_>],
+        worker: Option<&Path>,
+        approvals: bool,
+    ) -> Result<Vec<CatalogEntry>> {
         if registrations.is_empty() || registrations.len() > 64 {
             return Err(Error::Configuration);
         }
@@ -98,11 +117,15 @@ impl LaunchProfile {
         for entry in registrations {
             catalog.push(CatalogEntry {
                 workflow: entry.id.into(),
-                revision: integration.register_workflow(
-                    entry.id,
-                    entry.definition,
-                    entry.workspace,
-                )?,
+                revision: if approvals {
+                    integration.register_approval_workflow(
+                        entry.id,
+                        entry.definition,
+                        entry.workspace,
+                    )?
+                } else {
+                    integration.register_workflow(entry.id, entry.definition, entry.workspace)?
+                },
             });
         }
         let (principal, credential) = integration.create_disabled_principal()?;

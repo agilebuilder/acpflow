@@ -147,6 +147,7 @@
     "src/integration/facade.rs",
     "src/integration/guard.rs",
     "src/integration/interaction.rs",
+    "src/integration/live.rs",
     "src/integration/mod.rs",
     "src/integration/profile.rs",
     "src/integration/request.rs",

@@ -54,6 +54,17 @@ pub struct DecisionResult {
 }
 
 impl Integration {
+    /// A consistent public operation and pending-request projection. No replay
+    /// or controller acquisition occurs while reading it.
+    pub fn approval_snapshot(&self, caller: &Caller, operation: &str) -> Result<Value> {
+        self.store.consistent_read(|_| {
+            let mut value = serde_json::to_value(self.snapshot(caller, operation)?)
+                .map_err(|_| Error::Corrupt)?;
+            value["approvals"] = serde_json::to_value(self.approvals(caller, operation)?)
+                .map_err(|_| Error::Corrupt)?;
+            Ok(value)
+        })
+    }
     /// Read only. Another authenticated session of the same principal can
     /// observe a pending request but acquires no controller or decision grant.
     pub fn approvals(&self, caller: &Caller, operation: &str) -> Result<Vec<ApprovalView>> {
@@ -196,16 +207,12 @@ impl Control {
         if let Some(receipt) = result(&store, caller, request)? {
             return Ok(receipt);
         }
-        // This checkpoint's one-shot driver must first yield. Otherwise a
+        // Either driver must first yield its human wait. Otherwise a
         // decision could turn WaitingHuman back into Running before the M2
         // drive loop observes it, causing implicit continuation. Serialize the
         // new decision with Engine registration; historical receipts stay reads.
         let binding = self.engine.lock().map_err(|_| Error::Storage)?;
-        if binding
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .is_some()
-        {
+        if binding.phase != super::control::DrivePhase::Paused {
             return Err(Error::Busy);
         }
         let current = store

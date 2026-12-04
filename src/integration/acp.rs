@@ -1,13 +1,15 @@
-//! ACP v1 adapter for the operator-selected, noninteractive read-only profile.
+//! ACP v1 adapter for protected read-only and negotiated business-approval profiles.
 //! Transport messages select data, never credentials, commands or workspaces.
 use super::{
     control::Control,
     facade::{Caller, Integration},
+    live::LiveController,
     profile::LaunchProfile,
     request::{Command, Request},
     wire::{Disconnect, EventSink, MAX_BYTES, Wire},
 };
 use agent_client_protocol::{Agent, Error, schema::ProtocolVersion, v1::schema::*};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -19,7 +21,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::watch,
+    sync::{Notify, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -38,6 +40,7 @@ fn start_error(cause: crate::Error) -> Error {
         crate::Error::Busy => -32010,
         crate::Error::PermissionDenied => -32014,
         crate::Error::InputSchema => -32602,
+        crate::Error::AwaitingHuman => -32017,
         _ => -32015,
     })
 }
@@ -47,6 +50,10 @@ struct Completion {
     snapshot: Value,
     error: Option<i32>,
 }
+struct ContinueJob {
+    request: Request,
+    reply: oneshot::Sender<Completion>,
+}
 #[derive(Default)]
 struct Slot {
     fingerprint: Option<String>,
@@ -55,6 +62,8 @@ struct Slot {
     control: Option<Control>,
     done: Option<watch::Receiver<Option<Completion>>>,
     driver: Option<JoinHandle<()>>,
+    commands: Option<mpsc::Sender<ContinueJob>>,
+    cancel: Option<Arc<Notify>>,
 }
 struct Session {
     caller: Caller,
@@ -65,6 +74,7 @@ struct Session {
 struct Adapter {
     profile: Arc<LaunchProfile>,
     ready: AtomicBool,
+    approval: AtomicBool,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     sink: EventSink,
     open: Mutex<bool>,
@@ -102,6 +112,9 @@ impl Adapter {
             control
                 .cancel(&session.caller, &request)
                 .map_err(|_| Disconnect::CancelRejected)?;
+            if let Some(cancel) = &slot.cancel {
+                cancel.notify_one();
+            }
         }
         Ok(())
     }
@@ -174,6 +187,7 @@ where
     let adapter = Arc::new(Adapter {
         profile: Arc::new(profile),
         ready: AtomicBool::new(false),
+        approval: AtomicBool::new(false),
         sessions: Mutex::new(BTreeMap::new()),
         sink,
         open: Mutex::new(true),
@@ -183,14 +197,17 @@ where
     let new_session = adapter.clone();
     let prompt = adapter.clone();
     let cancel = adapter.clone();
+    let extension = adapter.clone();
     let sdk = tokio::spawn(async move {
         Agent.v1()
-        .on_receive_request(async move |_:InitializeRequest,responder,_cx| {
+        .on_receive_request(async move |request:InitializeRequest,responder,_cx| {
             let open = initialize.open.lock().map_err(unavailable)?;
             if !*open {return Err(error(-32015));}
             if initialize.ready.swap(true,Ordering::AcqRel) {return Err(error(-32600));}
+            let supports=request.meta.as_ref().and_then(|meta|meta.get(META)).is_some_and(|meta|meta["v"]==1 && meta["workflowApproval"]==true && meta["explicitContinue"]==true);
+            initialize.approval.store(supports,Ordering::Release);
             let mut response = InitializeResponse::new(ProtocolVersion::V1);
-            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"read_only_v1","catalog":initialize.profile.catalog(),"load":false,"interactions":false,"activeRecovery":false}})).map_err(unavailable)?);
+            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":false,"interactions":false,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true}})).map_err(unavailable)?);
             responder.respond(response)
         },agent_client_protocol::on_receive_request!())
         .on_receive_request(async move |request:NewSessionRequest,responder,_cx| {
@@ -214,6 +231,11 @@ where
                 responder.respond_with_result(turn(prompt,request).await)
             })?;
             Ok(())
+        },agent_client_protocol::on_receive_request!())
+        .on_receive_request(async move |request:ClientRequest,responder,_cx| {
+            let ClientRequest::ExtMethodRequest(request)=request else {return Err(error(-32601));};
+            let value=extension_request(&extension,request)?;
+            responder.respond(value)
         },agent_client_protocol::on_receive_request!())
         .connect_to(channel).await
     });
@@ -247,6 +269,9 @@ async fn turn(adapter: Arc<Adapter>, request: PromptRequest) -> Result<PromptRes
         return Err(error(-32012));
     };
     let invocation = Request::parse(text.text.as_bytes()).map_err(|_| error(-32602))?;
+    if matches!(invocation.command(), Command::Continue { .. }) {
+        return continue_turn(adapter, session, request.session_id, invocation).await;
+    }
     let Command::Start {
         workflow, revision, ..
     } = invocation.command()
@@ -273,11 +298,13 @@ async fn turn(adapter: Arc<Adapter>, request: PromptRequest) -> Result<PromptRes
         }
         let mut slot = session.slot.lock().map_err(unavailable)?;
         let mut api = session.api.lock().map_err(unavailable)?;
-        if api
+        let profile = api
             .catalog_profile(&session.caller, workflow, revision)
-            .map_err(start_error)?
-            != "read_only_v1"
-        {
+            .map_err(start_error)?;
+        if profile == "approval_v1" && !adapter.approval.load(Ordering::Acquire) {
+            return Err(error(-32012));
+        }
+        if !matches!(profile.as_str(), "read_only_v1" | "approval_v1") {
             return Err(error(-32012));
         }
         if slot.active && slot.fingerprint.as_deref() != Some(&fingerprint) {
@@ -313,50 +340,53 @@ async fn turn(adapter: Arc<Adapter>, request: PromptRequest) -> Result<PromptRes
                 Ok(())
             });
             let sid = request.session_id.clone();
-            slot.driver = Some(tokio::spawn(async move {
-                let outcome = controller
-                    .drive(observer, driver_adapter.profile.worker())
-                    .await;
-                if !outcome
-                    .as_ref()
-                    .is_ok_and(|outcome| outcome.status.terminal())
-                {
-                    let _ = control.quarantine();
-                }
-                let result = snapshot(&driver_session, &op);
-                let completion = match result {
-                    Ok(value) => {
-                        let mut completion = Completion {
-                            snapshot: value,
-                            error: outcome.err().map(|_| -32015),
-                        };
-                        if publish(&driver_adapter.sink, &sid, &mut completion)
-                            .await
-                            .is_err()
-                        {
-                            completion.error = Some(-32015);
-                        }
-                        if completion.snapshot["operation"]["controllerPhase"] == "detached"
-                            && let Ok(mut slot) = driver_session.slot.lock()
-                        {
-                            slot.active = false;
-                        }
-                        completion
+            if profile == "approval_v1" {
+                let live = controller
+                    .into_live(&session.caller, observer, adapter.profile.worker())
+                    .map_err(start_error)?;
+                let (commands, receive) = mpsc::channel(4);
+                let cancel = Arc::new(Notify::new());
+                slot.commands = Some(commands);
+                slot.cancel = Some(cancel.clone());
+                slot.driver = Some(tokio::spawn(live_actor(LiveActor {
+                    adapter: driver_adapter,
+                    session: driver_session,
+                    sid,
+                    operation: op,
+                    live,
+                    commands: receive,
+                    cancel,
+                    initial: sender,
+                })));
+            } else {
+                slot.commands = None;
+                slot.cancel = None;
+                slot.driver = Some(tokio::spawn(async move {
+                    let outcome = controller
+                        .drive(observer, driver_adapter.profile.worker())
+                        .await;
+                    if !outcome.as_ref().is_ok_and(|o| o.status.terminal()) {
+                        let _ = control.quarantine();
                     }
-                    Err(_) => Completion {
-                        snapshot: Value::Null,
-                        error: Some(-32015),
-                    },
-                };
-                let _ = sender.send(Some(completion));
-            }));
+                    let completion = complete(
+                        &driver_adapter,
+                        &driver_session,
+                        &sid,
+                        &op,
+                        outcome.err().map(|_| -32015),
+                    )
+                    .await;
+                    let _ = sender.send(Some(completion));
+                }));
+            }
             (operation, Some(receiver))
         } else {
-            let receiver = if slot.operation.as_deref() == Some(&operation) {
-                slot.done.clone()
-            } else {
-                None
-            };
+            let receiver =
+                if slot.commands.is_none() && slot.operation.as_deref() == Some(&operation) {
+                    slot.done.clone()
+                } else {
+                    None
+                };
             (operation, receiver)
         }
     };
@@ -383,16 +413,223 @@ async fn turn(adapter: Arc<Adapter>, request: PromptRequest) -> Result<PromptRes
     response(completion)
 }
 
-fn snapshot(session: &Session, operation: &str) -> Result<Value, Error> {
-    serde_json::to_value(
-        session
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ReadOperation {
+    v: u8,
+    session_id: SessionId,
+    operation_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DecisionEnvelope {
+    session_id: SessionId,
+    request: Request,
+}
+fn extension_request(adapter: &Adapter, request: ExtRequest) -> Result<Value, Error> {
+    let open = adapter.open.lock().map_err(unavailable)?;
+    if !*open {
+        return Err(error(-32015));
+    }
+    match request.method.as_ref() {
+        "_acpflow/operation" => {
+            let query: ReadOperation =
+                serde_json::from_str(request.params.get()).map_err(|_| error(-32602))?;
+            if query.v != 1
+                || query.operation_id.len() != 35
+                || !query.operation_id.starts_with("op_")
+                || !query.operation_id[3..]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(error(-32602));
+            }
+            let session = adapter.session(&query.session_id)?;
+            snapshot(&session, &query.operation_id)
+        }
+        "_acpflow/decision" => {
+            let command: DecisionEnvelope =
+                serde_json::from_str(request.params.get()).map_err(|_| error(-32602))?;
+            let session = adapter.session(&command.session_id)?;
+            if !matches!(command.request.command(), Command::Decide { .. }) {
+                return Err(error(-32012));
+            }
+            let slot = session.slot.lock().map_err(unavailable)?;
+            let control = slot.control.as_ref().ok_or(error(-32014))?;
+            serde_json::to_value(
+                control
+                    .decide(&session.caller, &command.request)
+                    .map_err(start_error)?,
+            )
+            .map_err(unavailable)
+        }
+        _ => Err(error(-32601)),
+    }
+}
+async fn continue_turn(
+    adapter: Arc<Adapter>,
+    session: Arc<Session>,
+    sid: SessionId,
+    request: Request,
+) -> Result<PromptResponse, Error> {
+    let Command::Continue {
+        operation_id,
+        controller_epoch,
+        ..
+    } = request.command()
+    else {
+        return Err(error(-32602));
+    };
+    let (operation, reply) = {
+        let open = adapter.open.lock().map_err(unavailable)?;
+        if !*open {
+            return Err(error(-32015));
+        }
+        let slot = session.slot.lock().map_err(unavailable)?;
+        if slot.operation.as_deref() != Some(operation_id) {
+            return Err(error(-32014));
+        }
+        let view = session
             .api
             .lock()
             .map_err(unavailable)?
-            .snapshot(&session.caller, operation)
-            .map_err(unavailable)?,
+            .inspect(&session.caller, operation_id)
+            .map_err(start_error)?;
+        if view.controller_epoch != *controller_epoch {
+            return Err(error(-32016));
+        }
+        if view.status.terminal() {
+            (operation_id.clone(), None)
+        } else {
+            if view.status != crate::state::FlowStatus::Running {
+                return Err(error(-32017));
+            }
+            let control = slot.control.as_ref().ok_or(error(-32014))?;
+            if control.engine.lock().map_err(unavailable)?.phase
+                != super::control::DrivePhase::Paused
+            {
+                return Err(error(-32010));
+            }
+            let commands = slot.commands.as_ref().ok_or(error(-32012))?;
+            let (sender, receive) = oneshot::channel();
+            let operation = operation_id.clone();
+            commands
+                .try_send(ContinueJob {
+                    request,
+                    reply: sender,
+                })
+                .map_err(|_| error(-32010))?;
+            (operation, Some(receive))
+        }
+    };
+    if let Some(reply) = reply {
+        match tokio::time::timeout(TURN_WAIT, reply).await {
+            Ok(Ok(completion)) => return response(completion),
+            Ok(Err(_)) => return Err(error(-32015)),
+            Err(_) => {}
+        }
+    }
+    let mut completion = Completion {
+        snapshot: snapshot(&session, &operation)?,
+        error: None,
+    };
+    publish(&adapter.sink, &sid, &mut completion).await?;
+    response(completion)
+}
+async fn complete(
+    adapter: &Adapter,
+    session: &Session,
+    sid: &SessionId,
+    operation: &str,
+    code: Option<i32>,
+) -> Completion {
+    let Ok(value) = snapshot(session, operation) else {
+        return Completion {
+            snapshot: Value::Null,
+            error: Some(-32015),
+        };
+    };
+    let mut completion = Completion {
+        snapshot: value,
+        error: code,
+    };
+    if publish(&adapter.sink, sid, &mut completion).await.is_err() {
+        completion.error = Some(-32015);
+    }
+    if completion.snapshot["operation"]["controllerPhase"] == "detached"
+        && let Ok(mut slot) = session.slot.lock()
+    {
+        slot.active = false;
+    }
+    completion
+}
+struct LiveActor {
+    adapter: Arc<Adapter>,
+    session: Arc<Session>,
+    sid: SessionId,
+    operation: String,
+    live: LiveController,
+    commands: mpsc::Receiver<ContinueJob>,
+    cancel: Arc<Notify>,
+    initial: watch::Sender<Option<Completion>>,
+}
+async fn live_actor(actor: LiveActor) {
+    let LiveActor {
+        adapter,
+        session,
+        sid,
+        operation,
+        mut live,
+        mut commands,
+        cancel,
+        initial,
+    } = actor;
+    let outcome = live.drive_initial().await;
+    let completion = complete(
+        &adapter,
+        &session,
+        &sid,
+        &operation,
+        outcome.err().map(|_| -32015),
     )
-    .map_err(unavailable)
+    .await;
+    let _ = initial.send(Some(completion));
+    while live.paused() {
+        tokio::select! {
+            _=cancel.notified()=>{
+                let outcome=live.finish_cancelled().await;
+                let _=complete(&adapter,&session,&sid,&operation,outcome.err().map(|_|-32015)).await;
+                return;
+            }
+            job=commands.recv()=>{
+                let Some(job)=job else {return;};
+                let outcome=live.continue_operation(&session.caller,&job.request).await;
+                let completion=complete(&adapter,&session,&sid,&operation,outcome.err().map(|e|start_error(e).code.into())).await;
+                let _=job.reply.send(completion);
+            }
+        }
+    }
+}
+
+fn snapshot(session: &Session, operation: &str) -> Result<Value, Error> {
+    let api = session.api.lock().map_err(unavailable)?;
+    let view = api
+        .inspect(&session.caller, operation)
+        .map_err(start_error)?;
+    if api
+        .catalog_profile(&session.caller, &view.workflow, &view.revision)
+        .map_err(start_error)?
+        == "approval_v1"
+    {
+        api.approval_snapshot(&session.caller, operation)
+            .map_err(start_error)
+    } else {
+        serde_json::to_value(
+            api.snapshot(&session.caller, operation)
+                .map_err(start_error)?,
+        )
+        .map_err(unavailable)
+    }
 }
 fn message(sid: &SessionId, value: &Value) -> Result<SessionNotification, Error> {
     Ok(SessionNotification::new(

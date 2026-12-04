@@ -152,9 +152,9 @@ pub enum ControllerPhase {
 /// Holds the sole OS controller lock. Dropping this handle revokes subsequent
 /// callback writes; no active detach/reattach/recovery capability is advertised.
 pub struct Controller {
-    authority: Arc<guard::Authority>,
-    path: PathBuf,
-    engine: super::control::EngineBinding,
+    pub(crate) authority: Arc<guard::Authority>,
+    pub(crate) path: PathBuf,
+    pub(crate) engine: super::control::EngineBinding,
     started: bool,
 }
 impl Controller {
@@ -182,6 +182,24 @@ impl Controller {
         observer: crate::engine::Observer,
         worker: Option<&Path>,
     ) -> Result<crate::engine::Outcome> {
+        let engine = self.make_engine(observer, worker)?;
+        let outcome = engine.drive(&self.authority.flow).await;
+        engine.shutdown().await;
+        if outcome.as_ref().is_ok_and(|o| o.status.terminal()) {
+            self.finish_terminal()?;
+        }
+        self.engine.lock().map_err(|_| Error::Storage)?.phase = match &outcome {
+            Ok(o) if o.status.terminal() => super::control::DrivePhase::Closed,
+            Ok(o) if o.status == FlowStatus::WaitingHuman => super::control::DrivePhase::Paused,
+            _ => super::control::DrivePhase::Uncertain,
+        };
+        outcome
+    }
+    pub(crate) fn make_engine(
+        &mut self,
+        observer: crate::engine::Observer,
+        worker: Option<&Path>,
+    ) -> Result<Arc<crate::engine::Engine>> {
         if self.started {
             return Err(Error::Busy);
         }
@@ -193,49 +211,50 @@ impl Controller {
             engine
         };
         let engine = Arc::new(engine);
-        *self.engine.lock().map_err(|_| Error::Storage)? = Some(Arc::downgrade(&engine));
-        let outcome = engine.drive(&self.authority.flow).await;
-        engine.shutdown().await;
-        if outcome.as_ref().is_ok_and(|o| o.status.terminal()) {
-            let mut store = self.open_store()?;
-            store.consistent_read(|store| {
-                crate::recovery::scan(store)?;
-                let mut processes = std::collections::BTreeMap::<(Option<String>, u64), i64>::new();
-                for event in store.events(Some(&self.authority.flow))? {
-                    if matches!(event.kind.as_str(), "process_spawned" | "process_exit") {
-                        let pid = event.payload["pid"].as_u64().ok_or(Error::Corrupt)?;
-                        *processes.entry((event.node_instance_id, pid)).or_default() +=
-                            if event.kind == "process_spawned" {
-                                1
-                            } else {
-                                -1
-                            };
-                    }
+        let mut binding = self.engine.lock().map_err(|_| Error::Storage)?;
+        binding.engine = Some(Arc::downgrade(&engine));
+        binding.phase = super::control::DrivePhase::Driving;
+        Ok(engine)
+    }
+    pub(crate) fn finish_terminal(&mut self) -> Result<()> {
+        let mut store = self.open_store()?;
+        store.consistent_read(|store| {
+            crate::recovery::scan(store)?;
+            let mut processes = std::collections::BTreeMap::<(Option<String>, u64), i64>::new();
+            for event in store.events(Some(&self.authority.flow))? {
+                if matches!(event.kind.as_str(), "process_spawned" | "process_exit") {
+                    let pid = event.payload["pid"].as_u64().ok_or(Error::Corrupt)?;
+                    *processes.entry((event.node_instance_id, pid)).or_default() +=
+                        if event.kind == "process_spawned" {
+                            1
+                        } else {
+                            -1
+                        };
                 }
-                if processes.values().any(|count| *count != 0) {
-                    return Err(Error::Busy);
-                }
-                Ok(())
-            })?;
-            let operation = &self.authority.operation;
-            let epoch = self.authority.epoch;
-            let flow = &self.authority.flow;
-            store.apply(crate::event::NewEvent{event_id:format!("{flow}:controller-closed:{epoch}"),flow_instance_id:flow.clone(),node_instance_id:None,kind:"IntegrationDriverDetached".into(),payload:serde_json::json!({"version":1,"operation_id":operation,"controller_epoch":epoch,"reason":"terminal_shutdown"})},None,|tx,_|{
-                if !crate::store::get_flow(tx,flow)?.status.terminal(){return Err(Error::Transition)}
-                let quiesced=sql(tx.execute("UPDATE integration_controllers SET phase='quiescing' WHERE operation_id=?1 AND epoch=?2 AND phase='active'",params![operation,epoch as i64]))?;
-                if quiesced!=1{return Err(Error::Conflict)}
-                let updated=sql(tx.execute("UPDATE integration_controllers SET phase='detached' WHERE operation_id=?1 AND epoch=?2 AND phase='quiescing'",params![operation,epoch as i64]))?;
-                if updated!=1{return Err(Error::Conflict)}
-                Ok(false)
-            })?;
-            self.authority.live.store(false, Ordering::Release);
-            self.authority
-                .lock
-                .lock()
-                .map_err(|_| Error::Storage)?
-                .take();
-        }
-        outcome
+            }
+            if processes.values().any(|count| *count != 0) {
+                return Err(Error::Busy);
+            }
+            Ok(())
+        })?;
+        let operation = &self.authority.operation;
+        let epoch = self.authority.epoch;
+        let flow = &self.authority.flow;
+        store.apply(crate::event::NewEvent{event_id:format!("{flow}:controller-closed:{epoch}"),flow_instance_id:flow.clone(),node_instance_id:None,kind:"IntegrationDriverDetached".into(),payload:serde_json::json!({"version":1,"operation_id":operation,"controller_epoch":epoch,"reason":"terminal_shutdown"})},None,|tx,_|{
+            if !crate::store::get_flow(tx,flow)?.status.terminal(){return Err(Error::Transition)}
+            let quiesced=sql(tx.execute("UPDATE integration_controllers SET phase='quiescing' WHERE operation_id=?1 AND epoch=?2 AND phase='active'",params![operation,epoch as i64]))?;
+            if quiesced!=1{return Err(Error::Conflict)}
+            let updated=sql(tx.execute("UPDATE integration_controllers SET phase='detached' WHERE operation_id=?1 AND epoch=?2 AND phase='quiescing'",params![operation,epoch as i64]))?;
+            if updated!=1{return Err(Error::Conflict)}
+            Ok(false)
+        })?;
+        self.authority.live.store(false, Ordering::Release);
+        self.authority
+            .lock
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .take();
+        Ok(())
     }
     pub fn open_store(&self) -> Result<Store> {
         if !self.authority.live.load(Ordering::Acquire) {
