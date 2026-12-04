@@ -37,13 +37,48 @@ setup preserves the installation ID. Read-only setup is refused, and merely
 opening or inspecting schema9 never enables integration. Existing frozen data,
 events and envelopes are not rewritten. A default-feature binary refuses10.
 
-This storage checkpoint deliberately has no admission or authentication API.
-Any nonempty integration operation/binding state is refused until the complete
-atomic-admission/controller guard is available. Existing integration-enabled
-Store mutations recheck the database version and rollout gate in their write
-transaction; migration invalidates stale schema9 handles until reopened.
+## Caller-scoped admission
 
-Parsing an action or enabling metadata does not start a service, register a
-workflow, mint authority, acquire a controller, run an integration operation,
-or enable detach/recovery. Native active-controller capability remains gated.
-Do not deploy this intermediate checkpoint as a complete integration service.
+The `integration::facade::Integration` local owner API registers an immutable
+workflow revision and canonical workspace, provisions a random principal
+credential and allowlisted revisions, then authenticates that protected local
+credential into a sealed `Caller`. No incoming JSON field constructs a Caller.
+Credential Debug omits its value; persist it only in a protected owner file,
+never argv/env, URLs or logs. Transport profile ACL/pairing is a separate rollout
+gate; these APIs alone do not expose a server.
+
+`start(&caller, &request)` validates the catalog and input before admission.
+The caller/key mapping, frozen flow, controller metadata and control event commit
+in one transaction. Identical caller/key/payload reuses the prior operation
+without returning a second controller. Changed payload conflicts. A different
+principal has an independent key namespace. Private fingerprints never appear
+in events/responses; binding events carry server-created opaque IDs/revision.
+
+A fresh start returns an OS-lock-owning `Controller`. `open_store` is a trusted
+Rust embedder API for its scoped Store; ordinary unguarded drive/decide/cancel
+on a managed flow is refused. SQLite triggers invoke a non-deterministic,
+connection-private authority check using current installation/principal/session,
+scope, epoch and phase. This also refuses old cached connections that lack the
+function. Same-OS owners or Rust code able to patch DBs/functions are outside
+the custody boundary, as with the existing trusted Engine API.
+
+The initial catalog admits only no-Vault-secret, protocol-read-only workflows;
+explicit auto approval, human nodes, fan-out and loop regions are unavailable
+until their later integration checkpoints. This policy does not OS-sandbox
+installed Runtime-native tools. Code retains its existing sandbox contract.
+
+`Controller::drive(observer, optional_worker_path).await` owns the actual Engine
+and awaits its shutdown. Only a terminal outcome with balanced persisted
+process spawn/exit evidence closes that controller and releases its capacity.
+It returns the actual Engine outcome, including a genuine failed outcome.
+The initial limit is8 active/fenced/quiescing controllers per principal; a
+completed, proven-closed controller stops consuming that limit. Same-key replay
+consumes no additional slot. Dropping a live handle revokes writes but does not
+pretend cleanup, detach, recovered allowance or reusable capacity.
+
+Normal terminal shutdown is supported; active detach, reattach, crash recovery,
+secret injection and new platform-native guarantees remain disabled pending
+phase3.2 evidence. Missing closure stays busy/quarantined. The ACP adapter,
+sidecar, SDK and MCP transports are subsequent checkpoints, not advertised by
+this database/Rust foundation. Default-feature databases and legacy frozen
+history remain unchanged; schema10 setup is explicit.

@@ -38,21 +38,10 @@ pub(crate) fn preflight(connection: &Connection) -> Result<()> {
     ] {
         sql(connection.prepare(query))?;
     }
-    let operations: i64 = sql(connection.query_row(
-        "SELECT count(*) FROM integration_operations",
-        [],
-        |r| r.get(0),
-    ))?;
-    let bindings: bool = sql(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM event_log WHERE kind='IntegrationOperationBound')",
-        [],
-        |r| r.get(0),
-    ))?;
-    if operations != 0 || bindings {
-        // Temporary rollout gate: no integration flow can be driven through a
-        // legacy Store before the atomic admission + controller guard exists.
-        return Err(Error::Transition);
+    if super::guard::installed(connection)? {
+        super::guard::verify(connection)?;
     }
+    super::admission::verify(connection)?;
     Ok(())
 }
 
@@ -67,10 +56,7 @@ impl Store {
         let version: i32 = sql(self
             .connection
             .query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-        if version == 10 {
-            return preflight(&self.connection);
-        }
-        if version != 9 {
+        if version != 9 && version != 10 {
             return Err(Error::Corrupt);
         }
         let tx = sql(self
@@ -90,6 +76,7 @@ impl Store {
         } else {
             return Err(Error::Corrupt);
         }
+        super::guard::install(&tx)?;
         sql(tx.commit())?;
         self.schema_version = 10;
         Ok(())

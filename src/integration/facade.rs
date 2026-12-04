@@ -1,0 +1,464 @@
+//! Operator setup and the common caller-scoped integration facade.
+//! No serde request, supplied principal name or operation ID creates authority.
+use super::{
+    admission, guard,
+    request::{Command, Request},
+};
+use crate::{
+    Error, Result,
+    definition::{FrozenDefinition, LoadedDefinition, Node, Permission},
+    event,
+    permission::ExecutionPolicy,
+    state::FlowStatus,
+    store::{Store, sql},
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Bundle {
+    pub definition: FrozenDefinition,
+    pub workspace: PathBuf,
+    profile: String,
+}
+impl Bundle {
+    pub(crate) fn read(connection: &Connection, workflow: &str, revision: &str) -> Result<Self> {
+        let raw: String = sql(connection.query_row(
+            "SELECT bundle FROM integration_catalog WHERE workflow_id=?1 AND revision=?2",
+            params![workflow, revision],
+            |r| r.get(0),
+        ))?;
+        let bundle: Self = serde_json::from_str(&raw).map_err(|_| Error::Corrupt)?;
+        if bundle.profile != "read_only_v1" || bundle.revision()? != revision {
+            return Err(Error::Corrupt);
+        }
+        bundle.loaded()?;
+        Ok(bundle)
+    }
+    fn revision(&self) -> Result<String> {
+        Ok(event::digest(event::canonical_encode(self)?.as_bytes()))
+    }
+    fn loaded(&self) -> Result<LoadedDefinition> {
+        let loaded = LoadedDefinition::from_frozen(self.definition.clone())?;
+        if loaded.definition.loop_region.is_some()
+            || loaded.definition.nodes.iter().any(|node| match node {
+                Node::Agent(a) => {
+                    !a.secrets.is_empty()
+                        || a.fan_out.is_some()
+                        || matches!(a.permission, Permission::AutoApprove)
+                }
+                Node::Code(c) => !c.secrets.is_empty(),
+                Node::Approval(_) => true,
+                Node::Gate(_) => false,
+            })
+        {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(loaded)
+    }
+}
+/// Read once from a protected local profile. Never serialize/log it or pass it
+/// through argv/env; transport bootstrap is responsible for file ACL validation.
+pub struct Credential(Zeroizing<[u8; 32]>);
+impl Credential {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+    pub fn expose_for_protected_storage(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Credential([omitted])")
+    }
+}
+/// Server-minted session capability, intentionally not Deserialize/Serialize.
+pub struct Caller {
+    pub(crate) installation: String,
+    pub(crate) principal: String,
+    pub(crate) session: String,
+}
+impl fmt::Debug for Caller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Caller([omitted])")
+    }
+}
+impl Caller {
+    pub(crate) fn check(&self, connection: &Connection, scope: Option<(&str, &str)>) -> Result<()> {
+        let allowed:bool=sql(connection.query_row("SELECT EXISTS(SELECT 1 FROM integration_installation i,integration_principals p JOIN integration_sessions s ON s.principal_id=p.principal_id WHERE i.singleton=1 AND i.installation_id=?1 AND p.principal_id=?2 AND p.enabled=1 AND s.session_id=?3 AND s.phase='active')",params![self.installation,self.principal,self.session],|r|r.get(0)))?;
+        if !allowed {
+            return Err(Error::PermissionDenied);
+        }
+        if let Some((workflow, revision)) = scope {
+            let allowed:bool=sql(connection.query_row("SELECT EXISTS(SELECT 1 FROM integration_scopes WHERE principal_id=?1 AND workflow_id=?2 AND revision=?3)",params![self.principal,workflow,revision],|r|r.get(0)))?;
+            if !allowed {
+                return Err(Error::PermissionDenied);
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationView {
+    pub operation_id: String,
+    pub flow_id: String,
+    pub workflow: String,
+    pub revision: String,
+    pub status: FlowStatus,
+    pub controller_epoch: u64,
+}
+/// Holds the sole OS controller lock. Dropping this handle revokes subsequent
+/// callback writes; no active detach/reattach/recovery capability is advertised.
+pub struct Controller {
+    authority: Arc<guard::Authority>,
+    path: PathBuf,
+}
+impl Controller {
+    pub fn operation_id(&self) -> &str {
+        &self.authority.operation
+    }
+    pub fn flow_id(&self) -> &str {
+        &self.authority.flow
+    }
+    pub fn epoch(&self) -> u64 {
+        self.authority.epoch
+    }
+    /// Own one real Engine turn and await its process shutdown before releasing
+    /// a terminal controller. Pending/uncertain work remains fenced; this is not
+    /// active detach, attach or crash recovery.
+    pub async fn drive(
+        &mut self,
+        observer: crate::engine::Observer,
+        worker: Option<&Path>,
+    ) -> Result<crate::engine::Outcome> {
+        let engine = crate::engine::Engine::new(self.open_store()?, observer);
+        let engine = if let Some(worker) = worker {
+            engine.with_code_worker(worker)
+        } else {
+            engine
+        };
+        let outcome = engine.drive(&self.authority.flow).await;
+        engine.shutdown().await;
+        if outcome.as_ref().is_ok_and(|o| o.status.terminal()) {
+            let mut store = self.open_store()?;
+            store.consistent_read(|store| {
+                crate::recovery::scan(store)?;
+                let mut processes = std::collections::BTreeMap::<(Option<String>, u64), i64>::new();
+                for event in store.events(Some(&self.authority.flow))? {
+                    if matches!(event.kind.as_str(), "process_spawned" | "process_exit") {
+                        let pid = event.payload["pid"].as_u64().ok_or(Error::Corrupt)?;
+                        *processes.entry((event.node_instance_id, pid)).or_default() +=
+                            if event.kind == "process_spawned" {
+                                1
+                            } else {
+                                -1
+                            };
+                    }
+                }
+                if processes.values().any(|count| *count != 0) {
+                    return Err(Error::Busy);
+                }
+                Ok(())
+            })?;
+            let operation = &self.authority.operation;
+            let epoch = self.authority.epoch;
+            let flow = &self.authority.flow;
+            store.apply(crate::event::NewEvent{event_id:format!("{flow}:controller-closed:{epoch}"),flow_instance_id:flow.clone(),node_instance_id:None,kind:"IntegrationDriverDetached".into(),payload:serde_json::json!({"version":1,"operation_id":operation,"controller_epoch":epoch,"reason":"terminal_shutdown"})},None,|tx,_|{
+                if !crate::store::get_flow(tx,flow)?.status.terminal(){return Err(Error::Transition)}
+                let quiesced=sql(tx.execute("UPDATE integration_controllers SET phase='quiescing' WHERE operation_id=?1 AND epoch=?2 AND phase='active'",params![operation,epoch as i64]))?;
+                if quiesced!=1{return Err(Error::Conflict)}
+                let updated=sql(tx.execute("UPDATE integration_controllers SET phase='detached' WHERE operation_id=?1 AND epoch=?2 AND phase='quiescing'",params![operation,epoch as i64]))?;
+                if updated!=1{return Err(Error::Conflict)}
+                Ok(false)
+            })?;
+            self.authority.live.store(false, Ordering::Release);
+            self.authority
+                .lock
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .take();
+        }
+        outcome
+    }
+    pub fn open_store(&self) -> Result<Store> {
+        if !self.authority.live.load(Ordering::Acquire) {
+            return Err(Error::PermissionDenied);
+        }
+        let store = Store::open(&self.path)?;
+        let installation: String = sql(store.connection.query_row(
+            "SELECT installation_id FROM integration_installation WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        ))?;
+        if installation != self.authority.installation {
+            return Err(Error::PermissionDenied);
+        }
+        *store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)? = Some(self.authority.clone());
+        guard::check(&store.connection, &self.authority.flow)?;
+        Ok(store)
+    }
+}
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.authority.live.store(false, Ordering::Release);
+    }
+}
+pub struct StartReceipt {
+    pub view: OperationView,
+    pub controller: Option<Controller>,
+}
+
+/// Trusted local setup. Possession of a Store in the same process is an owner
+/// API, not a sandbox against a malicious Rust embedder or same-OS owner.
+pub struct Integration {
+    store: Store,
+}
+impl Integration {
+    pub fn setup(mut store: Store) -> Result<Self> {
+        store.enable_integration()?;
+        Ok(Self { store })
+    }
+    pub fn open(path: &Path) -> Result<Self> {
+        let store = Store::open(path)?;
+        guard::verify(&store.connection)?;
+        Ok(Self { store })
+    }
+    pub fn register_workflow(
+        &mut self,
+        id: &str,
+        definition: &LoadedDefinition,
+        workspace: &Path,
+    ) -> Result<String> {
+        // Reuse the exact public command's workflow syntax.
+        Request::try_from(Command::Start {
+            v: 1,
+            workflow: id.into(),
+            revision: "0".repeat(64),
+            input: Value::Null,
+            idempotency_key: "setup".into(),
+        })
+        .map_err(|_| Error::Transition)?;
+        let mut frozen = definition.freeze();
+        frozen.execution_policy = Some(ExecutionPolicy::default());
+        let bundle = Bundle {
+            definition: frozen,
+            workspace: workspace.canonicalize().map_err(|_| Error::Workspace)?,
+            profile: "read_only_v1".into(),
+        };
+        bundle.loaded()?;
+        if !bundle.workspace.is_dir() {
+            return Err(Error::Workspace);
+        }
+        let revision = bundle.revision()?;
+        sql(self.store.connection.execute(
+            "INSERT OR IGNORE INTO integration_catalog VALUES(?1,?2,?3)",
+            params![id, revision, event::canonical_encode(&bundle)?],
+        ))?;
+        Bundle::read(&self.store.connection, id, &revision)?;
+        Ok(revision)
+    }
+    pub fn create_principal(&mut self) -> Result<(String, Credential)> {
+        let id = format!("pr_{}", uuid::Uuid::new_v4().simple());
+        let mut token = Zeroizing::new([0; 32]);
+        getrandom::fill(&mut *token).map_err(|_| Error::Storage)?;
+        let mut salt = [0; 32];
+        getrandom::fill(&mut salt).map_err(|_| Error::Storage)?;
+        let salt = event::digest(&salt);
+        let verifier = credential_hash(&salt, &token);
+        sql(self.store.connection.execute(
+            "INSERT INTO integration_principals VALUES(?1,?2,?3,1)",
+            params![id, salt, verifier],
+        ))?;
+        Ok((id, Credential(token)))
+    }
+    pub fn allow_workflow(
+        &mut self,
+        principal: &str,
+        workflow: &str,
+        revision: &str,
+    ) -> Result<()> {
+        sql(self.store.connection.execute(
+            "INSERT OR IGNORE INTO integration_scopes VALUES(?1,?2,?3)",
+            params![principal, workflow, revision],
+        ))?;
+        Ok(())
+    }
+    pub fn revoke_principal(&mut self, principal: &str) -> Result<()> {
+        sql(self.store.connection.execute(
+            "UPDATE integration_principals SET enabled=0 WHERE principal_id=?1",
+            [principal],
+        ))?;
+        Ok(())
+    }
+    pub fn authenticate(&mut self, principal: &str, credential: &Credential) -> Result<Caller> {
+        let tx = sql(self
+            .store
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let stored:Option<(String,String,i64)>=sql(tx.query_row("SELECT credential_salt,credential_verifier,enabled FROM integration_principals WHERE principal_id=?1",[principal],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional())?;
+        let (salt, verifier, enabled) = stored.ok_or(Error::PermissionDenied)?;
+        if enabled != 1
+            || !bool::from(
+                credential_hash(&salt, &credential.0)
+                    .as_bytes()
+                    .ct_eq(verifier.as_bytes()),
+            )
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let installation = sql(tx.query_row(
+            "SELECT installation_id FROM integration_installation WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        ))?;
+        let session = format!("ses_{}", uuid::Uuid::new_v4().simple());
+        sql(tx.execute(
+            "INSERT INTO integration_sessions VALUES(?1,?2,'active')",
+            params![session, principal],
+        ))?;
+        sql(tx.commit())?;
+        Ok(Caller {
+            installation,
+            principal: principal.into(),
+            session,
+        })
+    }
+    pub fn inspect(&self, caller: &Caller, operation: &str) -> Result<OperationView> {
+        self.store.consistent_read(|store| {
+            crate::recovery::scan(store)?;
+            caller.check(&store.connection, None)?;
+            let view = read_view(&store.connection, caller, operation)?;
+            caller.check(&store.connection, Some((&view.workflow, &view.revision)))?;
+            Ok(view)
+        })
+    }
+    pub fn start(&mut self, caller: &Caller, request: &Request) -> Result<StartReceipt> {
+        let Command::Start {
+            workflow,
+            revision,
+            input,
+            idempotency_key,
+            ..
+        } = request.command()
+        else {
+            return Err(Error::Transition);
+        };
+        caller.check(&self.store.connection, Some((workflow, revision)))?;
+        let bundle = Bundle::read(&self.store.connection, workflow, revision)?;
+        let definition = bundle.loaded()?;
+        definition.validate_input(input)?;
+        let fingerprint =
+            admission::fingerprint(workflow, &bundle, input, &caller.principal, idempotency_key)?;
+        if let Some(view) = self.replay(caller, idempotency_key, &fingerprint)? {
+            return Ok(StartReceipt {
+                view,
+                controller: None,
+            });
+        }
+        let operation = format!("op_{}", uuid::Uuid::new_v4().simple());
+        let flow = format!("f_{}", uuid::Uuid::new_v4().simple());
+        let authority = Arc::new(guard::Authority {
+            installation: caller.installation.clone(),
+            principal: caller.principal.clone(),
+            session: caller.session.clone(),
+            operation: operation.clone(),
+            flow: flow.clone(),
+            epoch: 1,
+            live: AtomicBool::new(true),
+            lock: Mutex::new(Some(self.store.lock_flow(&operation)?)),
+        });
+        let admission = admission::Admission {
+            caller,
+            workflow,
+            revision,
+            key: idempotency_key,
+            fingerprint: &fingerprint,
+            authority: &authority,
+        };
+        *self
+            .store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)? = Some(authority.clone());
+        let outcome = self.store.create_integration_flow(
+            &flow,
+            &definition,
+            input,
+            &bundle.workspace,
+            &admission,
+        );
+        self.store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .take();
+        match outcome {
+            Ok(_) => Ok(StartReceipt {
+                view: self.inspect(caller, &operation)?,
+                controller: Some(Controller {
+                    authority,
+                    path: self.store.database_path().to_owned(),
+                }),
+            }),
+            Err(Error::Conflict) => self
+                .replay(caller, idempotency_key, &fingerprint)?
+                .map(|view| StartReceipt {
+                    view,
+                    controller: None,
+                })
+                .ok_or(Error::Conflict),
+            Err(error) => Err(error),
+        }
+    }
+    fn replay(
+        &self,
+        caller: &Caller,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<OperationView>> {
+        let found:Option<(String,String)>=sql(self.store.connection.query_row("SELECT operation_id,request_fingerprint FROM integration_operations WHERE principal_id=?1 AND idempotency_key=?2",params![caller.principal,key],|r|Ok((r.get(0)?,r.get(1)?))).optional())?;
+        match found {
+            Some((id, protected)) if protected == fingerprint => {
+                self.inspect(caller, &id).map(Some)
+            }
+            Some(_) => Err(Error::Conflict),
+            None => Ok(None),
+        }
+    }
+}
+fn credential_hash(salt: &str, token: &[u8; 32]) -> String {
+    let mut input = Zeroizing::new(Vec::with_capacity(salt.len() + token.len()));
+    input.extend_from_slice(salt.as_bytes());
+    input.extend_from_slice(token);
+    event::digest(&input)
+}
+fn read_view(connection: &Connection, caller: &Caller, operation: &str) -> Result<OperationView> {
+    let row:Option<(String,String,String,String,i64)>=sql(connection.query_row("SELECT o.flow_id,o.workflow_id,o.revision,f.status,c.epoch FROM integration_operations o JOIN flow_instances f ON f.id=o.flow_id JOIN integration_controllers c ON c.operation_id=o.operation_id WHERE o.operation_id=?1 AND o.principal_id=?2",params![operation,caller.principal],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional())?;
+    let (flow_id, workflow, revision, status, controller_epoch) =
+        row.ok_or(Error::PermissionDenied)?;
+    Ok(OperationView {
+        operation_id: operation.into(),
+        flow_id,
+        workflow,
+        revision,
+        status: serde_json::from_value(Value::String(status)).map_err(|_| Error::Corrupt)?,
+        controller_epoch: u64::try_from(controller_epoch).map_err(|_| Error::Corrupt)?,
+    })
+}

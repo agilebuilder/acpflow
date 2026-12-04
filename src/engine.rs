@@ -2666,7 +2666,22 @@ impl Engine {
             .clone()
             .unwrap_or_else(|| Arc::new(crate::permission::MockHost(policy.simulated_host)));
         let host_tasks = self.host_tasks.clone();
+        #[cfg(feature = "integration")]
+        let integration_readonly = {
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            let authority = store
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?;
+            authority
+                .as_ref()
+                .is_some_and(|a| a.flow == node.flow_instance_id)
+        };
         Ok(Arc::new(move |details| {
+            #[cfg(feature = "integration")]
+            if integration_readonly {
+                return Ok(PermissionAction::Deny);
+            }
             if effective == PermissionPolicy::Auto {
                 return Ok(PermissionAction::Allow);
             }

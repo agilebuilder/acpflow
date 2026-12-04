@@ -243,6 +243,16 @@ mod integration {
         assert!(append.is_err() || Store::open(&db).is_err());
     }
     fn metadata(connection: &Connection) {
+        // The new reader registers the connection-local guard even for ordinary
+        // legacy writes. False supplies no authority to any controlled flow.
+        connection
+            .create_scalar_function(
+                "acpflow_controller",
+                10,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                |_| Ok(false),
+            )
+            .unwrap();
         connection.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         for principal in ["alice", "bob"] {
             connection

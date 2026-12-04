@@ -497,7 +497,14 @@ async fn spawn_inner(
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                 }
-                true
+                #[cfg(feature = "integration")]
+                {
+                    matches!(child.try_wait(), Ok(Some(_)))
+                }
+                #[cfg(not(feature = "integration"))]
+                {
+                    true
+                }
             }
         };
         if let Some(drain) = drain {

@@ -92,6 +92,8 @@ pub struct Store {
     read_authentication: RefCell<Option<ReadAuthentication>>,
     pub(crate) schema_version: i32,
     pub(crate) agent_privacy: crate::agent_process::privacy::Contexts,
+    #[cfg(feature = "integration")]
+    pub(crate) integration_context: crate::integration::guard::Context,
     #[cfg(feature = "test-hooks")]
     before_projection: Option<ProjectionHook>,
 }
@@ -515,6 +517,16 @@ pub(crate) fn append_uncommitted(
         "node_progress" | "session_update" => &["progress_hash", "attempt", "turn_id"],
         "usage_update" => &["attempt", "turn_id", "source"],
         "prompt_dispatch" => &["attempt", "turn_id"],
+        #[cfg(feature = "integration")]
+        "IntegrationOperationBound" => &[
+            "version",
+            "operation_id",
+            "revision",
+            "principal_id",
+            "session_id",
+        ],
+        #[cfg(feature = "integration")]
+        "IntegrationDriverDetached" => &["version", "operation_id", "controller_epoch", "reason"],
         "HumanRequested" => &["request_id", "request_hash", "request_kind", "generation"],
         "HumanInput" => &["request_id", "approved", "decision_hash", "has_comment"],
         "HumanResumed" | "PermissionConsumed" => &["request_id"],
@@ -660,6 +672,8 @@ impl Store {
             )))?;
         }
         sql(connection.execute_batch("COMMIT"))?;
+        #[cfg(feature = "integration")]
+        let integration_context = crate::integration::guard::register(&connection)?;
         let result = Self {
             connection,
             path: path.canonicalize().map_err(|_| Error::Storage)?,
@@ -667,6 +681,8 @@ impl Store {
             read_authentication: RefCell::default(),
             schema_version: version.max(9),
             agent_privacy: Default::default(),
+            #[cfg(feature = "integration")]
+            integration_context,
             #[cfg(feature = "test-hooks")]
             before_projection: None,
         };
@@ -709,6 +725,8 @@ impl Store {
             return Err(Error::Corrupt);
         }
         crate::code::compat::preflight(&connection, false)?;
+        #[cfg(feature = "integration")]
+        let integration_context = crate::integration::guard::register(&connection)?;
         let store = Self {
             connection,
             path: path.canonicalize().map_err(|_| Error::Storage)?,
@@ -716,6 +734,8 @@ impl Store {
             read_authentication: RefCell::default(),
             schema_version: version,
             agent_privacy: Default::default(),
+            #[cfg(feature = "integration")]
+            integration_context,
             #[cfg(feature = "test-hooks")]
             before_projection: None,
         };
@@ -723,7 +743,12 @@ impl Store {
     }
     pub fn lock_flow(&self, id: &str) -> Result<DriverLock> {
         #[cfg(feature = "integration")]
-        crate::code::compat::preflight(&self.connection, true)?;
+        {
+            crate::code::compat::preflight(&self.connection, true)?;
+            if self.schema_version == 10 {
+                crate::integration::guard::check(&self.connection, id)?;
+            }
+        }
         if !id_valid(id) {
             return Err(Error::Transition);
         }
@@ -939,6 +964,12 @@ impl Store {
             .into_iter()
             .map(|event| crate::agent_process::privacy::prepare(&tx, event, &self.agent_privacy))
             .collect::<Result<Vec<_>>>()?;
+        #[cfg(feature = "integration")]
+        if self.schema_version == 10 {
+            for event in &batch {
+                crate::integration::guard::check(&tx, &event.flow_instance_id)?;
+            }
+        }
         if batch.is_empty() {
             return Ok(ApplyOutcome {
                 inserted: false,
@@ -1104,6 +1135,49 @@ impl Store {
         policy: Option<crate::permission::ExecutionPolicy>,
         prepare: impl FnOnce(&mut FrozenDefinition) -> Result<()>,
     ) -> Result<ApplyOutcome> {
+        self.create_flow_transaction(
+            id,
+            definition,
+            input,
+            workspace,
+            policy,
+            prepare,
+            #[cfg(feature = "integration")]
+            None,
+        )
+    }
+    #[cfg(feature = "integration")]
+    pub(crate) fn create_integration_flow(
+        &mut self,
+        id: &str,
+        definition: &LoadedDefinition,
+        input: &Value,
+        workspace: &Path,
+        admission: &crate::integration::admission::Admission<'_>,
+    ) -> Result<ApplyOutcome> {
+        self.create_flow_transaction(
+            id,
+            definition,
+            input,
+            workspace,
+            Some(Default::default()),
+            |_| Ok(()),
+            Some(admission),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn create_flow_transaction(
+        &mut self,
+        id: &str,
+        definition: &LoadedDefinition,
+        input: &Value,
+        workspace: &Path,
+        policy: Option<crate::permission::ExecutionPolicy>,
+        prepare: impl FnOnce(&mut FrozenDefinition) -> Result<()>,
+        #[cfg(feature = "integration")] admission: Option<
+            &crate::integration::admission::Admission<'_>,
+        >,
+    ) -> Result<ApplyOutcome> {
         if !id_valid(id) {
             return Err(Error::Transition);
         }
@@ -1125,6 +1199,8 @@ impl Store {
         let instance = node_instance_id(id, &physical_entry);
         let planned = std::cell::RefCell::new(None);
         self.apply_events(|tx| {
+            #[cfg(feature="integration")]
+            if let Some(admission)=admission { admission.prepare(tx)?; }
             // Authenticate the existing creation before consulting mutable names.
             let existing: bool = sql(tx.query_row("SELECT EXISTS(SELECT 1 FROM flow_instances WHERE id=?1)",[id],|r|r.get(0)))?;
             if existing {
@@ -1157,6 +1233,8 @@ impl Store {
                 payload:json!({"def_version":definition.def_version,"input_hash":event::digest(input_json.as_bytes()),"snapshot_hash":event::digest(frozen.as_bytes()),"entry":entry,"workspace_hash":event::digest(workspace.as_bytes())}),
             }];
             if let Some(event) = crate::vault::bindings::frozen_event(id,&snapshot)? { events.push(event); }
+            #[cfg(feature="integration")]
+            if let Some(admission)=admission { events.push(admission.event()); }
             *planned.borrow_mut() = Some((frozen,snapshot.clone()));
             Ok(events)
         },Some(event::secret_values(input)),|tx,events|{
