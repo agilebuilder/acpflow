@@ -120,3 +120,6 @@ Native question negotiation/forms and controller recovery remain disabled.
 
 Explicit trusted Rust storage: [question persistence and slots](integration-question-storage.md).
 Native question negotiation/forms and controller recovery remain disabled.
+
+Trusted live controllers support [inner Runtime questions](integration-runtime-questions.md).
+Outer host/browser forms and active Root recovery remain separate gates.

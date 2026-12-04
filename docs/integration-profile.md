@@ -39,10 +39,11 @@ the loaded Agent definitions. Invalid declarations refuse before DB/profile
 creation. CLI output remains only workflow/revision catalog entries, not policy
 or credential data. Editing the original file does not change a frozen revision.
 
-This setup checkpoint does not advertise native form support or connect Runtime
-question replay. Current clients still receive an explicit unsupported-capability
-refusal before admitting an interactive flow. Do not use this preview as evidence
-of completed native questions, pool suspension, answer delivery or recovery.
+Setup does not run a prompt. The trusted Rust live controller now connects
+[inner Runtime questions](integration-runtime-questions.md); outer ACP clients
+still receive an explicit unsupported-capability
+refusal before admitting an interactive flow. This is not outer host/browser form
+support or active detach/Root-process recovery.
 See [question storage](integration-question-storage.md) for the available trusted
 Rust core and its separate authority requirements.
 

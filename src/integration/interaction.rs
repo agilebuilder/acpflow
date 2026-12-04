@@ -135,7 +135,7 @@ impl Integration {
         })
     }
 }
-fn authorized(store: &Store, caller: &Caller, operation: &str) -> Result<OperationView> {
+pub(crate) fn authorized(store: &Store, caller: &Caller, operation: &str) -> Result<OperationView> {
     caller.check(&store.connection, None)?;
     let view = read_view(&store.connection, caller, operation)?;
     caller.check(&store.connection, Some((&view.workflow, &view.revision)))?;
@@ -143,7 +143,7 @@ fn authorized(store: &Store, caller: &Caller, operation: &str) -> Result<Operati
         Bundle::read(&store.connection, &view.workflow, &view.revision)?
             .profile
             .as_str(),
-        "approval_v1" | "permission_v1"
+        "approval_v1" | "permission_v1" | "interactive_v1"
     ) {
         return Err(Error::PermissionDenied);
     }

@@ -21,7 +21,8 @@ missing/non-Agent sources refuse. There are at most16 declarations per node.
 Declaration and logical IDs use1..128 ASCII alphanumeric, dot, underscore or
 hyphen bytes. A policy contains schema data, never a trust claim supplied by a
 Runtime. The trusted [catalog and CLI setup](integration-profile.md#declared-question-setup-preview)
-uses these checks; native Runtime form/re-presentation wiring remains separate.
+uses these checks; [live Runtime form wiring](integration-runtime-questions.md)
+is a separate guarded layer.
 
 ## Raw schema before SDK conversion
 

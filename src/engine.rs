@@ -589,6 +589,11 @@ impl Engine {
             code_startup: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
+    #[cfg(feature = "integration")]
+    pub(crate) fn with_question_interactions(mut self) -> Self {
+        self.pool = Pool::with_questions(16);
+        self
+    }
     pub fn with_policy(mut self, policy: crate::permission::ExecutionPolicy) -> Self {
         self.policy = policy;
         self
@@ -1433,6 +1438,22 @@ impl Engine {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect())
+    }
+    #[cfg(feature = "integration")]
+    pub(crate) fn question_known_for_flow(&self, id: &str) -> Result<Vec<String>> {
+        let mut known = self.known_for_flow(id)?;
+        known.extend(event::secret_values(
+            &self
+                .state
+                .store
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .flow(id)?
+                .input,
+        ));
+        known.sort();
+        known.dedup();
+        Ok(known)
     }
     #[cfg(target_os = "linux")]
     fn agent_domain(&self) -> Result<Arc<crate::agent_process::linux_fs::Domain>> {
@@ -2545,6 +2566,8 @@ impl Engine {
                     },
                 )?);
             }
+            #[cfg(feature = "integration")]
+            session.set_question_handler(self.question_handler(node)?);
             Ok((session, input))
         };
         let result = async {
@@ -2645,6 +2668,50 @@ impl Engine {
             return Err(Error::Corrupt);
         }
         Ok(total)
+    }
+    #[cfg(feature = "integration")]
+    fn question_handler(
+        &self,
+        node: &NodeInstance,
+    ) -> Result<Option<crate::integration::inner_question::Handler>> {
+        let enabled = {
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            let context = store
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?;
+            context
+                .as_ref()
+                .is_some_and(|a| a.questions && a.flow == node.flow_instance_id)
+        };
+        if !enabled {
+            return Ok(None);
+        }
+        let state = self.state.clone();
+        let node = node.clone();
+        let known = self.question_known_for_flow(&node.flow_instance_id)?;
+        Ok(Some(Arc::new(move |form| {
+            use crate::integration::inner_question::Action;
+            let question = state.write(|store| {
+                store.request_question(
+                    &node.id,
+                    &form.question,
+                    &form.logical,
+                    &form.message,
+                    &form.schema,
+                    &known,
+                )
+            })?;
+            if question.status == "pending" {
+                return Ok(Action::Pending);
+            }
+            let answer =
+                state.write(|store| store.consume_question(&question.request_id, &known))?;
+            Ok(Action::Answer {
+                outcome: answer.outcome(),
+                data: answer.data().cloned(),
+            })
+        })))
     }
     fn permission_handler(
         &self,

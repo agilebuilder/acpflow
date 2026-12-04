@@ -30,6 +30,8 @@ struct Inner {
 #[derive(Clone)]
 pub struct Pool {
     inner: Arc<Inner>,
+    #[cfg(feature = "integration")]
+    questions: bool,
 }
 impl Default for Pool {
     fn default() -> Self {
@@ -53,7 +55,17 @@ impl Pool {
                 reap(&inner, false).await;
             }
         });
-        Self { inner }
+        Self {
+            inner,
+            #[cfg(feature = "integration")]
+            questions: false,
+        }
+    }
+    #[cfg(feature = "integration")]
+    pub(crate) fn with_questions(capacity: usize) -> Self {
+        let mut pool = Self::new(capacity);
+        pool.questions = true;
+        pool
     }
     pub async fn get_or_spawn(
         &self,
@@ -115,6 +127,12 @@ impl Pool {
         } else {
             crate::event::encode(&(runtime, workspace, deny, permission))?
         };
+        #[cfg(feature = "integration")]
+        let fingerprint = if self.questions {
+            crate::event::canonical_encode(&("questions:v1", fingerprint))?
+        } else {
+            fingerprint
+        };
         let key = (key.0.to_string(), key.1.to_string());
         let mut entries = self.inner.entries.lock().await;
         if let Some(entry) = entries.get(&key) {
@@ -173,7 +191,28 @@ impl Pool {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::Busy)?;
-        let session = Arc::new(if let Some(context) = &context {
+        #[cfg(feature = "integration")]
+        let question_session = if self.questions {
+            Some(
+                client::spawn_questions(
+                    runtime,
+                    workspace,
+                    deny,
+                    permission,
+                    sink.clone(),
+                    self.inner.slots.clone(),
+                    context.clone(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(feature = "integration"))]
+        let question_session: Option<Session> = None;
+        let session = Arc::new(if let Some(session) = question_session {
+            session
+        } else if let Some(context) = &context {
             client::spawn_injected(context.clone(), sink, self.inner.slots.clone()).await?
         } else {
             client::spawn(

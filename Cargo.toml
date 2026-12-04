@@ -36,7 +36,7 @@ include = [
     "/Cargo.toml", "/Cargo.lock", "/README.md", "/README.zh-CN.md", "/LICENSE",
     "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md",
     "/docs/verification.md",
-    "/docs/integration-request.schema.json", "/docs/integration.md", "/docs/integration-profile.md", "/docs/integration-approval.md", "/docs/integration-permissions.md", "/docs/integration-replay.md", "/docs/integration-question-validation.md", "/docs/integration-question-records.md", "/docs/integration-question-storage.md",
+    "/docs/integration-request.schema.json", "/docs/integration.md", "/docs/integration-profile.md", "/docs/integration-approval.md", "/docs/integration-permissions.md", "/docs/integration-replay.md", "/docs/integration-question-validation.md", "/docs/integration-question-records.md", "/docs/integration-question-storage.md", "/docs/integration-runtime-questions.md",
     "/docs/secrets.md",
     "/docs/metering.md",
     "/docs/m2-1.1.md",
@@ -55,7 +55,7 @@ url = "2.5.9"
 sha2 = "0.10"
 subtle = { version = "=2.6.1", optional = true }
 hmac = { version = "=0.12.1", default-features = false, optional = true }
-futures-util = { version = "=0.3.34", default-features = false, features = ["std"], optional = true }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std", "sink"], optional = true }
 argon2 = { version = "=0.5.3", default-features = false, features = ["zeroize"] }
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
 getrandom = "=0.3.4"

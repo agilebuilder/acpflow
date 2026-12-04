@@ -20,6 +20,10 @@ fn capture() -> Arc<Mutex<Capture>> {
         permission_handler: None,
         #[cfg(feature = "integration")]
         integration_write_fence: None,
+        #[cfg(feature = "integration")]
+        question_handler: None,
+        #[cfg(feature = "integration")]
+        question_replay: false,
         suspend: CancellationToken::new(),
         write_grants: Default::default(),
     }))

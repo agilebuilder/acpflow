@@ -61,6 +61,10 @@ pub(crate) struct Capture {
     pub write_grants: std::collections::BTreeMap<std::path::PathBuf, Option<String>>,
     #[cfg(feature = "integration")]
     pub integration_write_fence: Option<crate::integration::guard::WriteFence>,
+    #[cfg(feature = "integration")]
+    pub question_handler: Option<crate::integration::inner_question::Handler>,
+    #[cfg(feature = "integration")]
+    pub question_replay: bool,
 }
 
 pub struct Session {
@@ -112,6 +116,13 @@ impl Session {
     }
     pub fn set_permission_handler(&self, handler: crate::permission::PermissionHandler) {
         self.capture.lock().unwrap().permission_handler = Some(handler);
+    }
+    #[cfg(feature = "integration")]
+    pub(crate) fn set_question_handler(
+        &self,
+        handler: Option<crate::integration::inner_question::Handler>,
+    ) {
+        self.capture.lock().unwrap().question_handler = handler;
     }
     pub fn pid(&self) -> u32 {
         self.pid

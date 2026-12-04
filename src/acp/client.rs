@@ -78,7 +78,20 @@ pub(crate) async fn spawn(
     sink: EventSink,
     slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<Session> {
-    spawn_inner(runtime, workspace, deny, permission, sink, slots, None).await
+    spawn_inner(
+        runtime,
+        workspace,
+        deny,
+        permission,
+        sink,
+        slots,
+        Mode {
+            context: None,
+            #[cfg(feature = "integration")]
+            questions: false,
+        },
+    )
+    .await
 }
 pub(crate) async fn spawn_injected(
     context: Arc<super::injected::Context>,
@@ -92,7 +105,40 @@ pub(crate) async fn spawn_injected(
         &context.permission,
         sink,
         slots,
-        Some(context.clone()),
+        Mode {
+            context: Some(context.clone()),
+            #[cfg(feature = "integration")]
+            questions: false,
+        },
+    )
+    .await
+}
+struct Mode {
+    context: Option<Arc<super::injected::Context>>,
+    #[cfg(feature = "integration")]
+    questions: bool,
+}
+#[cfg(feature = "integration")]
+pub(crate) async fn spawn_questions(
+    runtime: &Runtime,
+    workspace: &Path,
+    deny: &[String],
+    permission: &Permission,
+    sink: EventSink,
+    slots: Arc<tokio::sync::Semaphore>,
+    context: Option<Arc<super::injected::Context>>,
+) -> Result<Session> {
+    spawn_inner(
+        runtime,
+        workspace,
+        deny,
+        permission,
+        sink,
+        slots,
+        Mode {
+            context,
+            questions: true,
+        },
     )
     .await
 }
@@ -165,8 +211,11 @@ async fn spawn_inner(
     permission: &Permission,
     sink: EventSink,
     slots: Arc<tokio::sync::Semaphore>,
-    context: Option<Arc<super::injected::Context>>,
+    mode: Mode,
 ) -> Result<Session> {
+    let context = mode.context;
+    #[cfg(feature = "integration")]
+    let questions = mode.questions;
     let callbacks = context.as_ref().map(|context| context.scope.clone());
     let connection_id = uuid::Uuid::new_v4();
     let diagnostic_sink = sink.clone();
@@ -251,6 +300,10 @@ async fn spawn_inner(
         permission_handler: None,
         #[cfg(feature = "integration")]
         integration_write_fence: None,
+        #[cfg(feature = "integration")]
+        question_handler: None,
+        #[cfg(feature = "integration")]
+        question_replay: false,
         suspend: CancellationToken::new(),
         write_grants: std::collections::BTreeMap::new(),
     }));
@@ -280,10 +333,27 @@ async fn spawn_inner(
     let permission_scope = callbacks.clone();
     let read_scope = callbacks.clone();
     let write_scope = callbacks.clone();
+    #[cfg(feature = "integration")]
+    let question_capture = capture.clone();
+    #[cfg(feature = "integration")]
+    let initialize_capture = capture.clone();
+    #[cfg(feature = "integration")]
+    let question_scope = callbacks.clone();
     tokio::spawn(async move {
         let initialized = Arc::new(AtomicBool::new(false));
         let initialized_request = initialized.clone();
-        let connection = Client
+        #[cfg(feature = "integration")]
+        let transport = if questions {
+            crate::integration::inner_question::transport(stdin, stdout)
+        } else {
+            agent_client_protocol::DynConnectTo::<Client>::new(ByteStreams::new(
+                stdin.compat_write(),
+                stdout.compat(),
+            ))
+        };
+        #[cfg(not(feature = "integration"))]
+        let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
+        let builder = Client
             .v1()
             .on_receive_notification(
                 async move |n: SessionNotification, _cx| {
@@ -435,21 +505,71 @@ async fn spawn_inner(
                 },
                 agent_client_protocol::on_receive_request!(),
             )
-            .connect_with(
-                ByteStreams::new(stdin.compat_write(), stdout.compat()),
-                move |cx: ConnectionTo<Agent>| async move {
-                    let init = InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
-                        ClientCapabilities::new().fs(FileSystemCapabilities::new()
-                            .read_text_file(true)
-                            .write_text_file(write_capable)),
-                    );
-                    cx.send_request(init).block_task().await?;
-                    initialized_request.store(true, Ordering::Release);
-                    let _ = ready_tx.send(cx.clone());
-                    foreground_stop.cancelled().await;
-                    Ok(())
-                },
-            );
+;
+        #[cfg(feature = "integration")]
+        let builder = builder.on_receive_request(
+            async move |request: agent_client_protocol::UntypedMessage, responder, _cx| {
+                let _callback = question_scope
+                    .as_ref()
+                    .map(|s| s.enter())
+                    .transpose()
+                    .map_err(|_| protocol_error())?;
+                let (response, pending) =
+                    crate::integration::inner_question::dispatch(&question_capture, request)?;
+                let result = responder.respond(response);
+                if pending {
+                    question_capture
+                        .lock()
+                        .map_err(|_| protocol_error())?
+                        .suspend
+                        .cancel();
+                }
+                result
+            },
+            agent_client_protocol::on_receive_request!(),
+        );
+        let connection =
+            builder.connect_with(transport, move |cx: ConnectionTo<Agent>| async move {
+                let capabilities = ClientCapabilities::new().fs(FileSystemCapabilities::new()
+                    .read_text_file(true)
+                    .write_text_file(write_capable));
+                #[cfg(feature = "integration")]
+                let capabilities = if questions {
+                    capabilities.elicitation(
+                        ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()),
+                    )
+                } else {
+                    capabilities
+                };
+                let init =
+                    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities);
+                #[cfg(feature = "integration")]
+                let init = if questions {
+                    init.meta(serde_json::Map::from_iter([(
+                        "acpflow/integration".into(),
+                        json!({"v":1,"questionReplay":true}),
+                    )]))
+                } else {
+                    init
+                };
+                let response = cx.send_request(init).block_task().await?;
+                #[cfg(feature = "integration")]
+                if questions {
+                    let value = serde_json::to_value(&response)?;
+                    let meta = &value["_meta"]["acpflow/integration"];
+                    initialize_capture
+                        .lock()
+                        .map_err(|_| protocol_error())?
+                        .question_replay =
+                        meta["v"].as_u64() == Some(1) && meta["questionReplay"] == true;
+                }
+                #[cfg(not(feature = "integration"))]
+                let _ = response;
+                initialized_request.store(true, Ordering::Release);
+                let _ = ready_tx.send(cx.clone());
+                foreground_stop.cancelled().await;
+                Ok(())
+            });
         let owner_diagnostic = tokio::select! {
             result=connection=>super::diagnostic::Diagnostic::connection(
                 &connection_id, initialized.load(Ordering::Acquire), result),

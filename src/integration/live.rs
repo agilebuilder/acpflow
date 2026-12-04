@@ -31,18 +31,24 @@ impl Controller {
         let view = identity(&self, caller, self.operation_id(), self.epoch())?;
         let api = Integration::open(&self.path)?;
         let profile = api.catalog_profile(caller, &view.workflow, &view.revision)?;
-        if !matches!(profile.as_str(), "approval_v1" | "permission_v1") {
+        if !matches!(
+            profile.as_str(),
+            "approval_v1" | "permission_v1" | "interactive_v1"
+        ) {
             return Err(Error::PermissionDenied);
         }
-        let (host, permission_queue) = if profile == "permission_v1" {
-            let (sender, receive) = tokio::sync::mpsc::channel(8);
-            (
-                Some(Arc::new(PendingHost(sender)) as Arc<dyn crate::permission::PermissionHost>),
-                Some(receive),
-            )
-        } else {
-            (None, None)
-        };
+        let (host, permission_queue) =
+            if matches!(profile.as_str(), "permission_v1" | "interactive_v1") {
+                let (sender, receive) = tokio::sync::mpsc::channel(8);
+                (
+                    Some(
+                        Arc::new(PendingHost(sender)) as Arc<dyn crate::permission::PermissionHost>
+                    ),
+                    Some(receive),
+                )
+            } else {
+                (None, None)
+            };
         let engine = self.make_engine_with_host(observer, worker, host)?;
         Ok(LiveController {
             controller: self,
@@ -133,17 +139,22 @@ impl LiveController {
             if binding.phase != DrivePhase::Paused {
                 return Err(Error::Busy);
             }
-            let store = self.controller.open_store()?;
-            store.consistent_read(|store| {
+            let mut store = self.controller.open_store()?;
+            let question = store.consistent_read(|store| {
                 crate::recovery::scan(store)?;
                 let flow = store.flow(self.flow_id())?;
                 if flow.status.terminal() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 if flow.status != FlowStatus::Running {
                     return Err(Error::AwaitingHuman);
                 }
                 let node = flow.current_node_ids.first().ok_or(Error::Corrupt)?;
+                if self.controller.authority.questions
+                    && let Some(id) = store.answered_question(node)?
+                {
+                    return Ok(Some(id));
+                }
                 let pending = store.node_request(node)?.ok_or(Error::Transition)?;
                 if !matches!(pending.kind.as_str(), "approval" | "permission")
                     || (pending.kind == "permission" && !self.controller.authority.tool_permissions)
@@ -152,8 +163,12 @@ impl LiveController {
                 {
                     return Err(Error::Transition);
                 }
-                Ok(())
+                Ok(None)
             })?;
+            if let Some(id) = question {
+                store
+                    .resume_question(&id, &self.engine.question_known_for_flow(self.flow_id())?)?;
+            }
             binding.phase = DrivePhase::Driving;
         }
         self.run().await

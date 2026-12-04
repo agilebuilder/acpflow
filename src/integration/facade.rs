@@ -237,6 +237,11 @@ impl Controller {
         }
         self.started = true;
         let engine = crate::engine::Engine::new(self.open_store()?, observer);
+        let engine = if self.authority.questions {
+            engine.with_question_interactions()
+        } else {
+            engine
+        };
         let engine = if let Some(worker) = worker {
             engine.with_code_worker(worker)
         } else {
@@ -594,6 +599,7 @@ impl Integration {
             epoch: 1,
             live: AtomicBool::new(true),
             tool_permissions: matches!(bundle.profile.as_str(), "permission_v1" | "interactive_v1"),
+            questions: bundle.profile == "interactive_v1",
             callback_gate: Mutex::new(()),
             lock: Mutex::new(Some(self.store.lock_flow(&operation)?)),
         });

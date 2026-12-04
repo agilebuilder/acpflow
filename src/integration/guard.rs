@@ -18,6 +18,7 @@ pub(crate) struct Authority {
     pub epoch: u64,
     pub live: AtomicBool,
     pub tool_permissions: bool,
+    pub questions: bool,
     pub callback_gate: Mutex<()>,
     pub lock: Mutex<Option<DriverLock>>,
 }

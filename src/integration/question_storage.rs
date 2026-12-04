@@ -301,7 +301,17 @@ fn get_binding_flow(text: &str) -> Result<String> {
         .map(str::to_owned)
         .ok_or(Error::Corrupt)
 }
+fn known_values(db: &Connection, node: &str, provided: &[String]) -> Result<Vec<String>> {
+    let node = get_node(db, node)?;
+    let mut known = event::secret_values(&get_flow(db, &node.flow_instance_id)?.input);
+    known.extend_from_slice(provided);
+    known.sort();
+    known.dedup();
+    Ok(known)
+}
 fn authenticate(db: &Connection, row: &Row, known: &[String]) -> Result<QuestionSource> {
+    let combined_known = known_values(db, &row.node, known)?;
+    let known = combined_known.as_slice();
     let node = get_node(db, &row.node)?;
     // Historical attempts retain their original binding, not the current turn.
     let (policy, mut binding, _) =
@@ -319,6 +329,8 @@ fn answer(
     source: &QuestionSource,
     known: &[String],
 ) -> Result<Option<(QuestionAnswer, i64)>> {
+    let combined_known = known_values(db, &row.node, known)?;
+    let known = combined_known.as_slice();
     let data:Option<(Vec<u8>,String,String,i64)>=sql(db.query_row("SELECT answer_key,answer_json,answer_commitment,answered_seq FROM integration_question_answers WHERE request_id=?1",[&row.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional())?;
     data.map(|(key, text, tag, seq)| {
         Ok((
@@ -338,6 +350,13 @@ pub struct StoredQuestion {
     pub source: QuestionSource,
 }
 impl Store {
+    pub(crate) fn answered_question(&self, node: &str) -> Result<Option<String>> {
+        if !owned(&self.connection, node)? {
+            return Ok(None);
+        }
+        let current = self.node(node)?;
+        sql(self.connection.query_row("SELECT request_id FROM integration_questions WHERE node_instance_id=?1 AND attempt=?2 AND status='answered'",params![node,current.attempt],|r|r.get(0)).optional())
+    }
     /// Called only for a compatible Runtime. Wire handshake validation is an
     /// additional requirement of the adapter, not supplied by this method.
     pub fn request_question(
@@ -352,6 +371,8 @@ impl Store {
         if self.schema_version != 11 {
             return Err(Error::Transition);
         }
+        let combined_known = known_values(&self.connection, node, known)?;
+        let known = combined_known.as_slice();
         let (current,existing)=self.consistent_read(|store| {
         store.verify_chain()?;
         guard::check(&store.connection, &store.node(node)?.flow_instance_id)?;
@@ -378,6 +399,8 @@ impl Store {
                 source,
             })));
         }
+        if current.status!=crate::state::NodeStatus::Running || flow.status!=crate::state::FlowStatus::Running {return Err(Error::Conflict);}
+        ensure_free(&store.connection,node,current.attempt)?;
         Ok((current,None))
         })?;
         if let Some(existing) = existing {
@@ -442,6 +465,8 @@ impl Store {
         let (row, candidate, duplicate) = self.consistent_read(|store| {
             store.verify_chain()?;
             let row = get(&store.connection, id)?;
+            let combined_known = known_values(&store.connection, &row.node, known)?;
+            let known = combined_known.as_slice();
             let source = authenticate(&store.connection, &row, known)?;
             guard::check(&store.connection, &source.binding().flow)?;
             let candidate = QuestionAnswer::seal(&source, outcome, data, known)
@@ -572,6 +597,152 @@ impl Store {
             sql(tx.execute("UPDATE integration_questions SET status='consumed',consumed_seq=?2 WHERE request_id=?1",params![id,event.seq]))?;Ok(false)
         })?;
         Ok(answer)
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionView {
+    pub v: u8,
+    pub operation_id: String,
+    pub controller_epoch: u64,
+    pub request_id: String,
+    pub node_id: String,
+    pub attempt: u32,
+    pub generation: u32,
+    pub status: String,
+    pub kind: &'static str,
+    pub content_notice: &'static str,
+    pub authorization_scope: Value,
+    pub message: String,
+    pub schema: Value,
+}
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionReceipt {
+    pub v: u8,
+    pub operation_id: String,
+    pub request_id: String,
+    pub node_id: String,
+    pub attempt: u32,
+    pub generation: u32,
+    pub kind: &'static str,
+    pub outcome: AnswerOutcome,
+    pub has_data: bool,
+    pub answered_at: String,
+    pub continuation_required: bool,
+}
+impl super::facade::Integration {
+    /// Authorized non-secret form projection; never returns a submitted answer,
+    /// private key/tag or acquires a controller.
+    pub fn questions(
+        &self,
+        caller: &super::facade::Caller,
+        operation: &str,
+    ) -> Result<Vec<QuestionView>> {
+        self.store.consistent_read(|store|{
+            crate::recovery::scan(store)?;
+            let view=super::interaction::authorized(store,caller,operation)?;
+            if Bundle::read(&store.connection,&view.workflow,&view.revision)?.profile!="interactive_v1"{return Err(Error::PermissionDenied);}
+            let rows={let mut q=sql(store.connection.prepare("SELECT * FROM integration_questions WHERE operation_id=?1 AND status IN ('pending','answered') ORDER BY requested_seq"))?;
+                sql(q.query_map([operation],row))?.collect::<std::result::Result<Vec<_>,_>>().map_err(|_|Error::Corrupt)?};
+            rows.into_iter().map(|row|{
+                let known=event::secret_values(&store.flow(&view.flow_id)?.input);
+                let source=authenticate(&store.connection,&row,&known)?;
+                Ok(QuestionView{v:1,operation_id:operation.into(),controller_epoch:view.controller_epoch,request_id:row.id,node_id:row.node,attempt:row.attempt,generation:row.generation,status:row.status,kind:"question",content_notice:"untrusted_business_content",authorization_scope:json!({"kind":"non_secret_question","grants":false}),message:source.message().into(),schema:source.schema().clone()})
+            }).collect()
+        })
+    }
+}
+fn receipt(
+    store: &Store,
+    caller: &super::facade::Caller,
+    command: &super::request::Request,
+    known: &[String],
+) -> Result<Option<QuestionReceipt>> {
+    use super::request::{Command, QuestionOutcome};
+    let Command::AnswerQuestion {
+        operation_id,
+        controller_epoch,
+        request_id,
+        generation,
+        outcome,
+        data,
+        ..
+    } = command.command()
+    else {
+        return Err(Error::Transition);
+    };
+    store.consistent_read(|store|{
+        crate::recovery::scan(store)?;
+        let view=super::interaction::authorized(store,caller,operation_id)?;
+        if view.controller_epoch!=*controller_epoch{return Err(Error::Conflict);}
+        if Bundle::read(&store.connection,&view.workflow,&view.revision)?.profile!="interactive_v1"{return Err(Error::PermissionDenied);}
+        let exists:bool=sql(store.connection.query_row("SELECT EXISTS(SELECT 1 FROM integration_questions WHERE request_id=?1 AND operation_id=?2)",params![request_id,operation_id],|r|r.get(0)))?;
+        if !exists{return Err(Error::PermissionDenied);}
+        let row=get(&store.connection,request_id)?;
+        if row.generation!=*generation{return Err(Error::Conflict);}
+        let source=authenticate(&store.connection,&row,known)?;
+        let Some((answer,seq))=answer(&store.connection,&row,&source,known)? else{return Ok(None);};
+        let expected=match outcome{QuestionOutcome::Accept=>AnswerOutcome::Accept,QuestionOutcome::Decline=>AnswerOutcome::Decline,QuestionOutcome::Cancel=>AnswerOutcome::Cancel};
+        if answer.outcome()!=expected || answer.data()!=data.as_ref(){return Err(Error::Conflict);}
+        let time:String=sql(store.connection.query_row("SELECT ts FROM event_log WHERE seq=?1",[seq],|r|r.get(0)))?;
+        Ok(Some(QuestionReceipt{v:1,operation_id:operation_id.clone(),request_id:row.id,node_id:row.node,attempt:row.attempt,generation:row.generation,kind:"question",outcome:answer.outcome(),has_data:answer.data().is_some(),answered_at:time,continuation_required:row.status=="answered" && view.status==crate::state::FlowStatus::Running}))
+    })
+}
+impl super::control::Control {
+    /// A durable answer records no execution. A repeated immutable receipt is a
+    /// read; new answers require the actual driver's paused/yielded barrier.
+    pub fn answer_question(
+        &self,
+        caller: &super::facade::Caller,
+        request: &super::request::Request,
+    ) -> Result<QuestionReceipt> {
+        use super::request::{Command, QuestionOutcome};
+        let Command::AnswerQuestion {
+            operation_id,
+            controller_epoch,
+            request_id,
+            outcome,
+            data,
+            ..
+        } = request.command()
+        else {
+            return Err(Error::Transition);
+        };
+        let a = &self.authority;
+        if !a.questions
+            || operation_id != &a.operation
+            || caller.installation != a.installation
+            || caller.principal != a.principal
+            || caller.session != a.session
+        {
+            return Err(Error::PermissionDenied);
+        }
+        if *controller_epoch != a.epoch {
+            return Err(Error::Conflict);
+        }
+        let mut store = self.store()?;
+        let binding = self.engine.lock().map_err(|_| Error::Storage)?;
+        let engine = binding.engine.as_ref().and_then(std::sync::Weak::upgrade);
+        let known = if let Some(engine) = &engine {
+            engine.question_known_for_flow(&a.flow)?
+        } else {
+            event::secret_values(&store.flow(&a.flow)?.input)
+        };
+        if let Some(receipt) = receipt(&store, caller, request, &known)? {
+            return Ok(receipt);
+        }
+        if binding.phase != super::control::DrivePhase::Paused || engine.is_none() {
+            return Err(Error::Busy);
+        }
+        let outcome = match outcome {
+            QuestionOutcome::Accept => AnswerOutcome::Accept,
+            QuestionOutcome::Decline => AnswerOutcome::Decline,
+            QuestionOutcome::Cancel => AnswerOutcome::Cancel,
+        };
+        store.answer_question(request_id, outcome, data.clone(), &known)?;
+        receipt(&store, caller, request, &known)?.ok_or(Error::Corrupt)
     }
 }
 
