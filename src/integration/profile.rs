@@ -68,7 +68,7 @@ impl LaunchProfile {
         registrations: &[Registration<'_>],
         worker: Option<&Path>,
     ) -> Result<Vec<CatalogEntry>> {
-        Self::provision_mode(path, database, registrations, worker, false)
+        Self::provision_mode(path, database, registrations, worker, "read_only_v1")
     }
     /// Explicit operator selection of workflow-approval interaction support.
     /// This does not grant tool permissions, questions, secrets or recovery.
@@ -78,14 +78,23 @@ impl LaunchProfile {
         registrations: &[Registration<'_>],
         worker: Option<&Path>,
     ) -> Result<Vec<CatalogEntry>> {
-        Self::provision_mode(path, database, registrations, worker, true)
+        Self::provision_mode(path, database, registrations, worker, "approval_v1")
+    }
+    /// Explicit current tool-permission plus workflow-approval profile.
+    pub fn provision_permissions(
+        path: &Path,
+        database: &Path,
+        registrations: &[Registration<'_>],
+        worker: Option<&Path>,
+    ) -> Result<Vec<CatalogEntry>> {
+        Self::provision_mode(path, database, registrations, worker, "permission_v1")
     }
     fn provision_mode(
         path: &Path,
         database: &Path,
         registrations: &[Registration<'_>],
         worker: Option<&Path>,
-        approvals: bool,
+        profile: &str,
     ) -> Result<Vec<CatalogEntry>> {
         if registrations.is_empty() || registrations.len() > 64 {
             return Err(Error::Configuration);
@@ -117,7 +126,13 @@ impl LaunchProfile {
         for entry in registrations {
             catalog.push(CatalogEntry {
                 workflow: entry.id.into(),
-                revision: if approvals {
+                revision: if profile == "permission_v1" {
+                    integration.register_permission_workflow(
+                        entry.id,
+                        entry.definition,
+                        entry.workspace,
+                    )?
+                } else if profile == "approval_v1" {
                     integration.register_approval_workflow(
                         entry.id,
                         entry.definition,

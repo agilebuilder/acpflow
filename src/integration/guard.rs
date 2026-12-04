@@ -17,9 +17,42 @@ pub(crate) struct Authority {
     pub flow: String,
     pub epoch: u64,
     pub live: AtomicBool,
+    pub tool_permissions: bool,
+    pub callback_gate: Mutex<()>,
     pub lock: Mutex<Option<DriverLock>>,
 }
 pub(crate) type Context = Arc<Mutex<Option<Arc<Authority>>>>;
+
+/// A typed filesystem callback fence, never a wire credential. Serializing the
+/// final check and actual write with cancel/quarantine prevents a consumed
+/// permission from reviving through an old connection callback.
+#[derive(Clone)]
+pub(crate) struct WriteFence {
+    pub authority: Arc<Authority>,
+    pub path: std::path::PathBuf,
+}
+impl WriteFence {
+    pub fn run<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _gate = self
+            .authority
+            .callback_gate
+            .lock()
+            .map_err(|_| Error::Storage)?;
+        if !self.authority.live.load(Ordering::Acquire) {
+            return Err(Error::PermissionDenied);
+        }
+        let store = crate::store::Store::open_existing_integration(&self.path)?;
+        *store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)? = Some(self.authority.clone());
+        check(&store.connection, &self.authority.flow)?;
+        if store.flow(&self.authority.flow)?.status != crate::state::FlowStatus::Running {
+            return Err(Error::PermissionDenied);
+        }
+        write()
+    }
+}
 pub(crate) fn register(connection: &Connection) -> Result<Context> {
     let state: Context = Arc::default();
     let captured = state.clone();

@@ -106,3 +106,7 @@ exact Origin and CSRF header. Browser observer loss retains the Node-owned ACP
 connection. Active detach/recovery, durable load/replay, tool-permission mapping,
 generic questions and full-profile integration remain required later work;
 none is enabled or claimed by this channel.
+
+The separate [permission_v1 profile](integration-permissions.md) includes workflow
+approvals plus native once-only tool permissions. It does not change this older
+approval-only revision or make a workflow approval into a tool grant.

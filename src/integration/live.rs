@@ -17,6 +17,7 @@ pub struct LiveController {
     controller: Controller,
     engine: Arc<Engine>,
     initial_called: bool,
+    permission_queue: Option<tokio::sync::mpsc::Receiver<crate::permission::HostRequest>>,
 }
 impl Controller {
     /// Preserve this Engine/pool through business-approval waits. Work does not
@@ -29,14 +30,25 @@ impl Controller {
     ) -> Result<LiveController> {
         let view = identity(&self, caller, self.operation_id(), self.epoch())?;
         let api = Integration::open(&self.path)?;
-        if api.catalog_profile(caller, &view.workflow, &view.revision)? != "approval_v1" {
+        let profile = api.catalog_profile(caller, &view.workflow, &view.revision)?;
+        if !matches!(profile.as_str(), "approval_v1" | "permission_v1") {
             return Err(Error::PermissionDenied);
         }
-        let engine = self.make_engine(observer, worker)?;
+        let (host, permission_queue) = if profile == "permission_v1" {
+            let (sender, receive) = tokio::sync::mpsc::channel(8);
+            (
+                Some(Arc::new(PendingHost(sender)) as Arc<dyn crate::permission::PermissionHost>),
+                Some(receive),
+            )
+        } else {
+            (None, None)
+        };
+        let engine = self.make_engine_with_host(observer, worker, host)?;
         Ok(LiveController {
             controller: self,
             engine,
             initial_called: false,
+            permission_queue,
         })
     }
 }
@@ -133,7 +145,8 @@ impl LiveController {
                 }
                 let node = flow.current_node_ids.first().ok_or(Error::Corrupt)?;
                 let pending = store.node_request(node)?.ok_or(Error::Transition)?;
-                if pending.kind != "approval"
+                if !matches!(pending.kind.as_str(), "approval" | "permission")
+                    || (pending.kind == "permission" && !self.controller.authority.tool_permissions)
                     || pending.status != "decided"
                     || pending.attempt != store.node(node)?.attempt
                 {
@@ -161,7 +174,15 @@ impl LiveController {
         self.run().await
     }
     async fn run(&mut self) -> Result<Outcome> {
+        // Hints carry no decision authority; the authenticated durable view is
+        // reread by the outer broker. Drain bounded stale hints at each yield.
+        if let Some(queue) = &mut self.permission_queue {
+            while queue.try_recv().is_ok() {}
+        }
         let outcome = self.engine.drive(self.flow_id()).await;
+        if let Some(queue) = &mut self.permission_queue {
+            while queue.try_recv().is_ok() {}
+        }
         match &outcome {
             Ok(o) if o.status.terminal() => {
                 self.engine.shutdown().await;
@@ -201,5 +222,20 @@ impl Drop for LiveController {
         // Unknown cleanup is retained as unavailable; no Detached/OS lock
         // release or resurrected authority is inferred from this drop.
         let _ = self.control().quarantine();
+    }
+}
+
+struct PendingHost(tokio::sync::mpsc::Sender<crate::permission::HostRequest>);
+impl crate::permission::PermissionHost for PendingHost {
+    fn request(&self, request: crate::permission::HostRequest) -> crate::permission::HostFuture {
+        let id = request.request_id.clone();
+        let queued = self.0.try_send(request).map_err(|_| Error::Busy);
+        Box::pin(async move {
+            queued?;
+            Ok(crate::permission::HostReply {
+                request_id: id,
+                decision: crate::permission::HostDecision::Pending,
+            })
+        })
     }
 }

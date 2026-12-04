@@ -73,7 +73,7 @@ Trusted local setup is available through these non-RPC subcommands:
 
 ```text
 acpflow-acp private-dir --path <new-absolute-private-directory>
-acpflow-acp init --profile <protected-file> --db <database> --definition <operator-selected-definition> --workspace <workspace> --workflow <catalog-id> [--worker <code-worker>] [--interaction workflow_approval]
+acpflow-acp init --profile <protected-file> --db <database> --definition <operator-selected-definition> --workspace <workspace> --workflow <catalog-id> [--worker <code-worker>] [--interaction workflow_approval|tool_permission]
 acpflow-acp pair --file <new-protected-pair-file> --origin http://127.0.0.1:<port>
 ```
 
@@ -100,7 +100,7 @@ controller principal limit also applies across connections. This initial profile
 supports noninteractive registered workflows and explicitly negotiated business
 approval workflows, without secrets, fan-out or loop regions; full-profile
 integration remains separate required work. Load, active
-attach/recovery, host tool-permission/native-form callbacks and non-text prompt blocks are
+attach/recovery and native-form callbacks and non-text prompt blocks are
 not advertised or silently approved.
 
 Send one text block containing the strict invocation descriptor:
@@ -172,10 +172,12 @@ no test count or successful mock is substituted for an unsupported capability.
 
 ### Opt-in native permission carrier prerequisite
 
-`Wire::with_permissions()` is a separate transport constructor for the next
-permission-mapping checkpoint. The normal `Wire::new()` and current ACP serving
-entry still refuse outbound host requests. Selecting this constructor grants no
-permission and does not change any catalog or Engine execution policy.
+`Wire::with_permissions()` is the bounded native permission transport. The
+normal `Wire::new()` remains response-only. The actual ACP serving entry uses
+the opt-in carrier, but emits permission requests only for an explicitly
+provisioned permission_v1 workflow with negotiated toolPermissions support.
+Selecting a carrier alone grants no permission or Engine policy authority;
+see [actual permission mapping](integration-permissions.md).
 
 The pinned SDK may send only `session/request_permission` with one or two
 nonempty, distinct option IDs of kind AllowOnce/RejectOnce. AllowAlways,
@@ -191,12 +193,12 @@ SDK. Unknown/duplicate replies are ignored. Selected options must be from that
 request; invalid selections and peer errors become fixed machine errors with no
 peer text/data. Valid results are rebuilt without peer metadata or extra fields.
 The cancelled outcome remains cancellation, never approval. Carrier correlation
-is not the durable interaction's authority: the forthcoming controller must
+is not the durable interaction's authority: the controller must
 bind principal/session/op/epoch/node/attempt/request/generation and recheck them
 in the decision transaction, use fresh offered IDs and bound SDK publication
 before sending. Timeout/drop may close this carrier; they never supply a grant,
 implicit user cancellation or native cleanup proof.
 
-This prerequisite has no production permission business path enabled. Actual
-Engine request mapping, real host UI, single-consumption and late reply/cancel
-proof remain required before advertising or enabling tool-permission support.
+The separate permission_v1 profile supplies the actual Engine mapping and
+owned host UI; old read_only_v1/approval_v1 revisions still deny tool permissions.
+This is not native form/question support, replay or active detach/recovery.

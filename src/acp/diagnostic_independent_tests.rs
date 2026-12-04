@@ -18,6 +18,8 @@ fn capture() -> Arc<Mutex<Capture>> {
         session_id: None,
         failure: None,
         permission_handler: None,
+        #[cfg(feature = "integration")]
+        integration_write_fence: None,
         suspend: CancellationToken::new(),
         write_grants: Default::default(),
     }))

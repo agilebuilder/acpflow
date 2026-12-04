@@ -41,8 +41,10 @@ impl Bundle {
             |r| r.get(0),
         ))?;
         let bundle: Self = serde_json::from_str(&raw).map_err(|_| Error::Corrupt)?;
-        if !matches!(bundle.profile.as_str(), "read_only_v1" | "approval_v1")
-            || bundle.revision()? != revision
+        if !matches!(
+            bundle.profile.as_str(),
+            "read_only_v1" | "approval_v1" | "permission_v1"
+        ) || bundle.revision()? != revision
         {
             return Err(Error::Corrupt);
         }
@@ -62,7 +64,9 @@ impl Bundle {
                         || matches!(a.permission, Permission::AutoApprove)
                 }
                 Node::Code(c) => !c.secrets.is_empty(),
-                Node::Approval(_) => self.profile != "approval_v1",
+                Node::Approval(_) => {
+                    !matches!(self.profile.as_str(), "approval_v1" | "permission_v1")
+                }
                 Node::Gate(_) => false,
             })
         {
@@ -200,6 +204,17 @@ impl Controller {
         observer: crate::engine::Observer,
         worker: Option<&Path>,
     ) -> Result<Arc<crate::engine::Engine>> {
+        self.make_engine_with_host(observer, worker, None)
+    }
+    pub(crate) fn make_engine_with_host(
+        &mut self,
+        observer: crate::engine::Observer,
+        worker: Option<&Path>,
+        host: Option<Arc<dyn crate::permission::PermissionHost>>,
+    ) -> Result<Arc<crate::engine::Engine>> {
+        if self.authority.tool_permissions && host.is_none() {
+            return Err(Error::PermissionDenied);
+        }
         if self.started {
             return Err(Error::Busy);
         }
@@ -207,6 +222,11 @@ impl Controller {
         let engine = crate::engine::Engine::new(self.open_store()?, observer);
         let engine = if let Some(worker) = worker {
             engine.with_code_worker(worker)
+        } else {
+            engine
+        };
+        let engine = if let Some(host) = host {
+            engine.with_host(host)
         } else {
             engine
         };
@@ -320,6 +340,15 @@ impl Integration {
     ) -> Result<String> {
         self.register_profile(id, definition, workspace, "approval_v1")
     }
+    /// Trusted setup for current, once-only host permissions and approvals.
+    pub fn register_permission_workflow(
+        &mut self,
+        id: &str,
+        definition: &LoadedDefinition,
+        workspace: &Path,
+    ) -> Result<String> {
+        self.register_profile(id, definition, workspace, "permission_v1")
+    }
     fn register_profile(
         &mut self,
         id: &str,
@@ -337,7 +366,14 @@ impl Integration {
         })
         .map_err(|_| Error::Transition)?;
         let mut frozen = definition.freeze();
-        frozen.execution_policy = Some(ExecutionPolicy::default());
+        frozen.execution_policy = Some(ExecutionPolicy {
+            permission_policy: if profile == "permission_v1" {
+                crate::permission::PermissionPolicy::Host
+            } else {
+                crate::permission::PermissionPolicy::Human
+            },
+            ..ExecutionPolicy::default()
+        });
         let bundle = Bundle {
             definition: frozen,
             workspace: workspace.canonicalize().map_err(|_| Error::Workspace)?,
@@ -507,6 +543,8 @@ impl Integration {
             flow: flow.clone(),
             epoch: 1,
             live: AtomicBool::new(true),
+            tool_permissions: bundle.profile == "permission_v1",
+            callback_gate: Mutex::new(()),
             lock: Mutex::new(Some(self.store.lock_flow(&operation)?)),
         });
         let admission = admission::Admission {
@@ -527,6 +565,11 @@ impl Integration {
             &definition,
             input,
             &bundle.workspace,
+            bundle
+                .definition
+                .execution_policy
+                .clone()
+                .ok_or(Error::Corrupt)?,
             &admission,
         );
         self.store

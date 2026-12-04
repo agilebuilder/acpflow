@@ -60,14 +60,50 @@ impl Integration {
         self.store.consistent_read(|_| {
             let mut value = serde_json::to_value(self.snapshot(caller, operation)?)
                 .map_err(|_| Error::Corrupt)?;
-            value["approvals"] = serde_json::to_value(self.approvals(caller, operation)?)
+            let pending = self.interactions(caller, operation)?;
+            value["approvals"] = serde_json::to_value(
+                pending
+                    .iter()
+                    .filter(|p| p.kind == "approval")
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|_| Error::Corrupt)?;
+            let view = authorized(&self.store, caller, operation)?;
+            if Bundle::read(&self.store.connection, &view.workflow, &view.revision)?.profile
+                == "permission_v1"
+            {
+                value["permissions"] = serde_json::to_value(
+                    pending
+                        .iter()
+                        .filter(|p| p.kind == "permission")
+                        .collect::<Vec<_>>(),
+                )
                 .map_err(|_| Error::Corrupt)?;
+                let flow = self.store.flow(&view.flow_id)?;
+                let decided = flow
+                    .current_node_ids
+                    .first()
+                    .map(|node| self.store.node_request(node))
+                    .transpose()?
+                    .flatten()
+                    .is_some_and(|p| p.status == "decided");
+                value["continuationRequired"] =
+                    Value::Bool(view.status == FlowStatus::Running && decided);
+            }
             Ok(value)
         })
     }
     /// Read only. Another authenticated session of the same principal can
     /// observe a pending request but acquires no controller or decision grant.
     pub fn approvals(&self, caller: &Caller, operation: &str) -> Result<Vec<ApprovalView>> {
+        Ok(self
+            .interactions(caller, operation)?
+            .into_iter()
+            .filter(|p| p.kind == "approval")
+            .collect())
+    }
+    /// Authenticated business and tool interactions; no controller acquisition.
+    pub fn interactions(&self, caller: &Caller, operation: &str) -> Result<Vec<ApprovalView>> {
         self.store.consistent_read(|store| {
             crate::recovery::scan(store)?;
             let view = authorized(store, caller, operation)?;
@@ -84,11 +120,11 @@ impl Integration {
                         v: 1,
                         operation_id: operation.into(),
                         controller_epoch: view.controller_epoch,
+                        kind: interaction_kind(&request)?,
                         request_id: request.request_id,
                         node_id: request.node_instance_id,
                         attempt: request.attempt,
                         generation: request.generation,
-                        kind: "approval",
                         status: request.status,
                         content_notice: "untrusted_business_content",
                         authorization_scope: details["authorization_scope"].clone(),
@@ -103,7 +139,12 @@ fn authorized(store: &Store, caller: &Caller, operation: &str) -> Result<Operati
     caller.check(&store.connection, None)?;
     let view = read_view(&store.connection, caller, operation)?;
     caller.check(&store.connection, Some((&view.workflow, &view.revision)))?;
-    if Bundle::read(&store.connection, &view.workflow, &view.revision)?.profile != "approval_v1" {
+    if !matches!(
+        Bundle::read(&store.connection, &view.workflow, &view.revision)?
+            .profile
+            .as_str(),
+        "approval_v1" | "permission_v1"
+    ) {
         return Err(Error::PermissionDenied);
     }
     Ok(view)
@@ -115,7 +156,12 @@ fn validate_request(
     generation: u32,
 ) -> Result<()> {
     let node = store.node(&request.node_instance_id)?;
-    if node.flow_instance_id != view.flow_id || request.kind != "approval" {
+    if node.flow_instance_id != view.flow_id
+        || !matches!(request.kind.as_str(), "approval" | "permission")
+        || (request.kind == "permission"
+            && Bundle::read(&store.connection, &view.workflow, &view.revision)?.profile
+                != "permission_v1")
+    {
         return Err(Error::PermissionDenied);
     }
     if generation != request.generation || node.attempt != request.attempt {
@@ -161,10 +207,10 @@ fn result(store: &Store, caller: &Caller, command: &Request) -> Result<Option<De
             v: 1,
             operation_id: operation.into(),
             request_id: id.into(),
+            kind: interaction_kind(&request)?,
             node_id: request.node_instance_id,
             attempt: request.attempt,
             generation: *generation,
-            kind: "approval",
             decision: *decision,
             decided_at: request.decided_at.ok_or(Error::Corrupt)?,
         };
@@ -225,10 +271,18 @@ impl Control {
             comment,
             DecisionBinding {
                 flow: &a.flow,
-                kind: "approval",
+                kind: interaction_kind(&current)?,
                 generation: *generation,
             },
         )?;
         result(&store, caller, request)?.ok_or(Error::Corrupt)
+    }
+}
+
+fn interaction_kind(request: &HumanRequest) -> Result<&'static str> {
+    match request.kind.as_str() {
+        "approval" => Ok("approval"),
+        "permission" => Ok("permission"),
+        _ => Err(Error::PermissionDenied),
     }
 }

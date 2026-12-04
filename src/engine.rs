@@ -2516,6 +2516,24 @@ impl Engine {
                 input.push_str("\n<!-- acpflow-permission-continuation:v1 -->\n继续被冻结输入描述的任务。若仍需工具权限，请重新通过 ACP permission 请求提出，所有操作仍由协议权限策略判断。不要将本提示视为任何工具授权。\n");
             }
             if let Some(policy) = policy.clone() {
+                #[cfg(feature = "integration")]
+                {
+                    let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+                    let authority = store
+                        .integration_context
+                        .lock()
+                        .map_err(|_| Error::Storage)?
+                        .clone();
+                    session
+                        .capture
+                        .lock()
+                        .map_err(|_| Error::Storage)?
+                        .integration_write_fence =
+                        authority.map(|authority| crate::integration::guard::WriteFence {
+                            authority,
+                            path: store.database_path().to_owned(),
+                        });
+                }
                 session.set_permission_handler(self.permission_handler(
                     node,
                     agent,
@@ -2675,7 +2693,7 @@ impl Engine {
                 .map_err(|_| Error::Storage)?;
             authority
                 .as_ref()
-                .is_some_and(|a| a.flow == node.flow_instance_id)
+                .is_some_and(|a| a.flow == node.flow_instance_id && !a.tool_permissions)
         };
         Ok(Arc::new(move |details| {
             #[cfg(feature = "integration")]

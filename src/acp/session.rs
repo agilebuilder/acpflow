@@ -59,6 +59,8 @@ pub(crate) struct Capture {
     pub permission_handler: Option<crate::permission::PermissionHandler>,
     pub suspend: CancellationToken,
     pub write_grants: std::collections::BTreeMap<std::path::PathBuf, Option<String>>,
+    #[cfg(feature = "integration")]
+    pub integration_write_fence: Option<crate::integration::guard::WriteFence>,
 }
 
 pub struct Session {

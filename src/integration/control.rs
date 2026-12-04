@@ -68,6 +68,11 @@ impl Control {
         }
         // Serialize registration with pre-drive cancellation. Once installed,
         // Engine.cancel reaches both its write transaction and live token map.
+        let _callback_gate = self
+            .authority
+            .callback_gate
+            .lock()
+            .map_err(|_| Error::Storage)?;
         let binding = self.engine.lock().map_err(|_| Error::Storage)?;
         let view = Integration::open(&self.path)?.inspect(caller, operation_id)?;
         if view.controller_epoch != *controller_epoch {
@@ -102,6 +107,11 @@ impl Control {
     /// Owner transport-lifetime revocation only. This does not cancel the flow,
     /// prove native cleanup, publish Detached, release its lock or allow resume.
     pub fn quarantine(&self) -> Result<()> {
+        let _callback_gate = self
+            .authority
+            .callback_gate
+            .lock()
+            .map_err(|_| Error::Storage)?;
         if !self.authority.live.load(Ordering::Acquire) {
             return Ok(());
         }

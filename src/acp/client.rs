@@ -249,6 +249,8 @@ async fn spawn_inner(
         session_id: None,
         failure: None,
         permission_handler: None,
+        #[cfg(feature = "integration")]
+        integration_write_fence: None,
         suspend: CancellationToken::new(),
         write_grants: std::collections::BTreeMap::new(),
     }));
@@ -421,7 +423,14 @@ async fn spawn_inner(
                         let grant=capture.write_grants.remove(&path).ok_or_else(protocol_error)?;
                         if grant.is_some_and(|hash|hash!=crate::event::digest(r.content.as_bytes())){return Err(protocol_error());}
                     } else if !writable {return Err(protocol_error());}
-                    std::fs::write(path, r.content).map_err(|_| protocol_error())?;
+                    #[cfg(feature = "integration")]
+                    let fence=capture.integration_write_fence.clone();
+                    let write=||std::fs::write(path, r.content).map_err(|_| crate::Error::Agent);
+                    #[cfg(feature = "integration")]
+                    let result=if let Some(fence)=fence {fence.run(write)} else {write()};
+                    #[cfg(not(feature = "integration"))]
+                    let result=write();
+                    result.map_err(|_|protocol_error())?;
                     responder.respond(WriteTextFileResponse::new())
                 },
                 agent_client_protocol::on_receive_request!(),

@@ -1187,6 +1187,7 @@ impl Store {
         definition: &LoadedDefinition,
         input: &Value,
         workspace: &Path,
+        policy: crate::permission::ExecutionPolicy,
         admission: &crate::integration::admission::Admission<'_>,
     ) -> Result<ApplyOutcome> {
         self.create_flow_transaction(
@@ -1194,7 +1195,7 @@ impl Store {
             definition,
             input,
             workspace,
-            Some(Default::default()),
+            Some(policy),
             |_| Ok(()),
             Some(admission),
         )

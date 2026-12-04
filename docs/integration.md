@@ -89,7 +89,7 @@ owner-only launch profiles, explicit cancellation and quarantine boundaries.
 The optional `acpflow-acp` binary connects protected profiles to actual Engine
 execution, bounded ACP v1 IO, safe node-status progress and sealed final public
 output with actual-turn usage. Standard-only noninteractive clients can use it.
-This does not certify complete replay/load, native forms/tool permissions or
+This does not certify complete replay/load, native forms/questions or
 active native recovery. A reused caller key with changed input returns the fixed
 idempotency_conflict classification; invalid schema input returns invalid_params
 before admission. Neither error exposes the original input. The operator CLI
@@ -100,6 +100,7 @@ The [workflow-approval lifecycle](integration-approval.md) adds a separate
 approval_v1 catalog profile and guarded durable decision receipts. An explicitly
 negotiated ACP channel and the owned host support retained live waits and a
 separate continue command. Standard-only clients are refused before admission.
-This does not enable tool permissions, generic questions, active detach/recovery
-or durable load. Existing read_only_v1 revisions and default Engine behavior
+The separately provisioned [once-only permission profile](integration-permissions.md)
+adds guarded native tool permissions; generic questions, active detach/recovery
+and durable load remain unavailable. Existing read_only_v1 revisions and default Engine behavior
 are preserved.
