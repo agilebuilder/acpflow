@@ -64,6 +64,35 @@ and do not synchronously reenter Store/control methods from an observer.
 
 ## Qualification
 
+### Bounded ACP carrier prerequisite
+
+With the `integration` feature, `integration::wire::Wire::new` provides an SDK
+`Channel`, an `EventSink` and the single-use IO owner. Run the SDK and IO owner
+concurrently; `connect_to(...).await` drives the SDK until connection closure,
+so awaiting it before starting IO would deadlock bootstrap.
+
+The carrier admits at most32 pending request IDs. IDs remain pending until the
+corresponding response is actually written and flushed. Duplicate in-flight IDs,
+invalid/batched/truncated JSON and lines over1MiB close the connection. Unknown
+notifications and unsolicited client responses are ignored; `session/cancel`
+uses a typed synchronous owner-control callback without an SDK queue. Only SDK
+responses are permitted on its output channel. Initial capabilities do not
+include outbound host requests, permission callbacks or load/attach.
+
+Safe projected `session/update` notifications use `EventSink`, with simultaneous
+256-frame and1MiB aggregate budgets. A frame currently blocked in the writer
+still consumes both budgets. Overflow closes the connection, rather than
+silently dropping progress. A delivery receipt completes only after flush, so
+the adapter can order the final snapshot before its prompt response. Writes
+have a30s deadline. SDK error message/data/extension fields are replaced with a
+fixed machine classification and a new correlation ID, without peer error text.
+
+Every IO return, including EOF, requires the adapter to quarantine its owned
+controllers. Dropping the running IO future also closes the event sink. Neither
+action is durable user cancellation or evidence of native cleanup, and replay
+must never create new authority before the separate recovery gates pass. This
+carrier alone is not an executable ACP Runtime or a protocol-host acceptance.
+
 Native profile security and running cancellation have scoped Windows local
 tests. Other platforms, actual protocol-host e2e and active native recovery
 are separate qualifications. Required CI explicitly runs these feature tests;

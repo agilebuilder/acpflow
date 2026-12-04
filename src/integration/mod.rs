@@ -8,3 +8,4 @@ pub(crate) mod guard;
 pub mod profile;
 pub mod request;
 pub(crate) mod storage;
+pub mod wire;
