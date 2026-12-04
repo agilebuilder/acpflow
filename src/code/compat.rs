@@ -10,8 +10,12 @@ use std::collections::BTreeMap;
 
 pub(crate) fn preflight(connection: &Connection, writing: bool) -> Result<()> {
     let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-    if !(0..=9).contains(&version) {
+    if !(0..=crate::store::MAX_SCHEMA_VERSION).contains(&version) {
         return Err(Error::Corrupt);
+    }
+    #[cfg(feature = "integration")]
+    if version == 10 {
+        crate::integration::storage::preflight(connection)?;
     }
     if version == 0 {
         return Ok(());

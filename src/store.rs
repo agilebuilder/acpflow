@@ -5,6 +5,10 @@ use crate::{
     event::{self, Event, NewEvent},
     state::{ErrorClass, FlowStatus, NodeStatus},
 };
+#[cfg(feature = "integration")]
+pub(crate) const MAX_SCHEMA_VERSION: i32 = 10;
+#[cfg(not(feature = "integration"))]
+pub(crate) const MAX_SCHEMA_VERSION: i32 = 9;
 use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -164,12 +168,16 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
 /// Authenticate persisted machine evidence within the caller's existing SQL
 /// snapshot. Kept separate from Agent replay to avoid recursive verification.
 pub(crate) fn verified_events(connection: &Connection, version: i32) -> Result<Vec<Event>> {
-    if !(1..=9).contains(&version)
+    if !(1..=MAX_SCHEMA_VERSION).contains(&version)
         || sql(connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)))? != version
     {
         return Err(Error::Corrupt);
     }
 
+    #[cfg(feature = "integration")]
+    if version == 10 {
+        crate::integration::storage::preflight(connection)?;
+    }
     if version >= 8 {
         let invalid: i64 = sql(connection.query_row(
             "SELECT COUNT(*) FROM pragma_foreign_key_check",
@@ -617,7 +625,7 @@ impl Store {
         sql(connection.execute_batch("PRAGMA synchronous=FULL;"))?;
         sql(connection.execute_batch("BEGIN IMMEDIATE"))?;
         let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-        if version > 9 {
+        if version > MAX_SCHEMA_VERSION {
             return Err(Error::Corrupt);
         }
         crate::code::compat::preflight(&connection, true)?;
@@ -657,7 +665,7 @@ impl Store {
             path: path.canonicalize().map_err(|_| Error::Storage)?,
             read_only: false,
             read_authentication: RefCell::default(),
-            schema_version: 9,
+            schema_version: version.max(9),
             agent_privacy: Default::default(),
             #[cfg(feature = "test-hooks")]
             before_projection: None,
@@ -697,7 +705,7 @@ impl Store {
         ))?;
         sql(connection.busy_timeout(Duration::from_secs(5)))?;
         let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-        if !(1..=9).contains(&version) {
+        if !(1..=MAX_SCHEMA_VERSION).contains(&version) {
             return Err(Error::Corrupt);
         }
         crate::code::compat::preflight(&connection, false)?;
@@ -714,6 +722,8 @@ impl Store {
         Ok(store)
     }
     pub fn lock_flow(&self, id: &str) -> Result<DriverLock> {
+        #[cfg(feature = "integration")]
+        crate::code::compat::preflight(&self.connection, true)?;
         if !id_valid(id) {
             return Err(Error::Transition);
         }
@@ -915,6 +925,16 @@ impl Store {
             0,
         );
         let tx = sql(tx_result)?;
+        #[cfg(feature = "integration")]
+        {
+            let version: i32 = sql(tx.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+            if version != self.schema_version {
+                return Err(Error::Corrupt);
+            }
+            if version == 10 {
+                crate::integration::storage::preflight(&tx)?;
+            }
+        }
         let batch = build(&tx)?
             .into_iter()
             .map(|event| crate::agent_process::privacy::prepare(&tx, event, &self.agent_privacy))

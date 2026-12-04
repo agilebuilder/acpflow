@@ -28,7 +28,22 @@ interaction facade is enabled; this parser cannot validate an absent interaction
 Errors and Debug output omit business data. All transports must continue to
 avoid logging request bodies, serde raw errors or plaintext credentials.
 
-This initial feature only supplies request types. It does not start a service,
-create schema10, register workflows, authenticate a caller, acquire a controller,
-run an Engine, or enable detach/recovery. Recognizing an action is not advertising
-its availability. The default Engine and database schema remain unchanged.
+## Explicit storage setup
+
+A default `Store::open` still creates/upgrades legacy databases only to schema9.
+With `integration` enabled, a trusted local operator can explicitly call
+`store.enable_integration()?` to add schema10 metadata transactionally. Repeating
+setup preserves the installation ID. Read-only setup is refused, and merely
+opening or inspecting schema9 never enables integration. Existing frozen data,
+events and envelopes are not rewritten. A default-feature binary refuses10.
+
+This storage checkpoint deliberately has no admission or authentication API.
+Any nonempty integration operation/binding state is refused until the complete
+atomic-admission/controller guard is available. Existing integration-enabled
+Store mutations recheck the database version and rollout gate in their write
+transaction; migration invalidates stale schema9 handles until reopened.
+
+Parsing an action or enabling metadata does not start a service, register a
+workflow, mint authority, acquire a controller, run an integration operation,
+or enable detach/recovery. Native active-controller capability remains gated.
+Do not deploy this intermediate checkpoint as a complete integration service.

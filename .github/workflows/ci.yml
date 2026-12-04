@@ -42,8 +42,8 @@ jobs:
         timeout-minutes: 10
       - run: cargo +stable test --locked --no-fail-fast -- --test-threads=1
         timeout-minutes: 30
-      - name: Required integration request boundary tests
-        run: cargo +stable test --locked --features integration --test m3_request --test m3_request_independent -- --test-threads=1
+      - name: Required integration boundary and storage tests
+        run: cargo +stable test --locked --features integration --test m3_request --test m3_request_independent --test m3_schema --test m3_schema_independent -- --test-threads=1
       - name: Check integration feature
         run: cargo +stable clippy --locked --features integration --all-targets -- -D warnings
       - name: Diagnose code worker limits after a failure
