@@ -49,7 +49,7 @@ jobs:
       - name: Required protected bootstrap and lifecycle controls
         run: cargo +stable test --locked --features integration,test-hooks --test m3_bootstrap --test m3_profile_independent --test m3_control_independent --test integration_operator -- --test-threads=1
       - name: Required bounded ACP carrier and actual Engine adapter
-        run: cargo +stable test --locked --features integration,test-hooks --test integration_wire --test m3_wire_independent --test integration_acp --test m3_acp_independent -- --test-threads=1
+        run: cargo +stable test --locked --features integration,test-hooks --test integration_wire --test m3_wire_independent --test m3_error_contract_independent --test integration_acp --test m3_acp_independent -- --test-threads=1
       - name: Required opt-in native permission carrier
         run: cargo +stable test --locked --features integration,test-hooks --test m3_permission_wire --test m3_permission_wire_independent -- --test-threads=1
       - name: Required actual outer question protocol and mixed interactions

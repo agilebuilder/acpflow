@@ -74,7 +74,12 @@ async fn request_response_error_body_is_replaced_and_id_can_be_reused_after_flus
         assert!(!line.contains("PRIVATE_MARKER"));
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["error"]["message"], "invalid_params");
-        assert!(value["error"]["data"]["correlationId"].as_str().is_some());
+        let mut schema: serde_json::Value =
+            serde_json::from_str(include_str!("../docs/integration-request.schema.json")).unwrap();
+        schema.as_object_mut().unwrap().remove("oneOf");
+        schema["$ref"] = json!("#/definitions/error");
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        assert!(validator.is_valid(&value["error"]["data"]));
     }
     w.shutdown().await.unwrap();
     drop(w);

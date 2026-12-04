@@ -229,6 +229,7 @@
     "tests/m3_approval_independent.rs",
     "tests/m3_bootstrap.rs",
     "tests/m3_control_independent.rs",
+    "tests/m3_error_contract_independent.rs",
     "tests/m3_inner_question.rs",
     "tests/m3_inner_question_independent.rs",
     "tests/m3_permission_wire.rs",
