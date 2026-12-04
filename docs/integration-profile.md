@@ -42,8 +42,8 @@ or credential data. Editing the original file does not change a frozen revision.
 Setup does not run a prompt. The trusted Rust live controller now connects
 [inner Runtime questions](integration-runtime-questions.md). Outer ACP admission
 requires explicit native-form and namespace negotiation documented there;
-non-negotiating clients still refuse before flow creation. The owned browser form
-UI and active detach/Root-process recovery remain separate gates.
+non-negotiating clients still refuse before flow creation. The first-party browser
+has scoped form qualification; active detach/Root-process recovery remains gated.
 See [question storage](integration-question-storage.md) for the available trusted
 Rust core and its separate authority requirements.
 

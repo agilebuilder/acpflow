@@ -2,9 +2,9 @@
 
 The interactive Rust controller can run a declared question through the actual
 Engine and inner ACP Runtime. The outer ACP adapter also supports explicitly
-negotiated native forms and a shared guarded answer route. The owned browser
-form UI remains a separate checkpoint. This is not active detach/attach or
-Root-process recovery.
+negotiated native forms and a shared guarded answer route. The first-party local
+browser host has scoped real Engine/form qualification. This is not active
+detach/attach or Root-process recovery.
 
 ## Compatible Runtime
 
@@ -95,8 +95,9 @@ outstanding native-request byte budget, charged through a matching reply.
 Unknown/duplicate replies have no decision effect. Explicit session cancellation
 still bypasses a full SDK ledger. The carrier closing, timing out or losing a
 responder does not manufacture a durable question outcome, tool grant or closure
-certificate. Actual serving separately requires the capability negotiation below; the owned
-browser form mapping remains a separate gate.
+certificate. Actual serving separately requires the capability negotiation below. The owned
+browser maps its retained widget to the same guarded answer; the receipt precedes
+an identical native reply. No browser value supplies operation/epoch authority.
 
 ## Actual outer ACP adapter
 
@@ -141,3 +142,21 @@ validation to preserve original primitive JSON values, including integers above
 i64::MAX, instead of rounding through its typed i64/f64 response union. This does
 not bypass the raw/schema/known-value checks or create a new protocol method.
 Readonly load/attach and full profile/native recovery remain separately required.
+
+## First-party browser host boundary
+
+The application workspace's local host renders strings, numeric text, booleans,
+string enum/oneOf choices and plain untrusted source text. Submission/decline/
+question cancel records the corresponding question outcome; it never continues
+a prompt implicitly or grants a tool. The existing cookie, exact Origin/Host and
+CSRF boundary applies to the retained current widget. GET/SSE/receipts omit
+submitted values. Known-value/schema/size refusal keeps the active question
+available for a corrected explicit answer.
+
+Raw JSON duplicate-key refusal and exact integer preservation precede Node/browser
+serialization. Unsupported client precision is refused, not rounded. Optional
+blank string/number/choice fields are omitted; an unchecked checkbox explicitly
+sends false. Refresh/observer loss retains the host-owned session, not an obsolete
+Root callback or an active recovery capability. Local synthetic-Runtime browser
+qualification does not certify real provider behavior or other OS platforms.
+Full conversation/load/retention, native recovery and full profiles remain gated.

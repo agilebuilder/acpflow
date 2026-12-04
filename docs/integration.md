@@ -116,5 +116,6 @@ operator setup without reinterpreting old history.
 
 [Runtime questions](integration-runtime-questions.md) documents actual inner
 suspension/re-presentation, trusted shared answers and the explicitly negotiated
-outer native form/answer route. The owned browser form UI, full conversation/load
+outer native form/answer route. The first-party local browser host has scoped
+question/permission/approval and authority qualification. Full conversation/load
 replay, full profiles and active Root recovery remain separate required gates.
