@@ -213,7 +213,7 @@ where
             let permissions = supports && request.meta.as_ref().and_then(|m|m.get(META)).is_some_and(|m|m["toolPermissions"]==true);
             initialize.permission.store(permissions,Ordering::Release);
             let mut response = InitializeResponse::new(ProtocolVersion::V1);
-            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":false,"interactions":false,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true}})).map_err(unavailable)?);
+            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":false,"interactions":false,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"eventReplay":true,"projectionVersion":1}})).map_err(unavailable)?);
             responder.respond(response)
         },agent_client_protocol::on_receive_request!())
         .on_receive_request(async move |request:NewSessionRequest,responder,_cx| {
@@ -445,12 +445,53 @@ struct DecisionEnvelope {
     session_id: SessionId,
     request: Request,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ReadEvents {
+    v: u8,
+    session_id: SessionId,
+    operation_id: String,
+    after: Option<String>,
+    limit: usize,
+}
 fn extension_request(adapter: &Adapter, request: ExtRequest) -> Result<Value, Error> {
     let open = adapter.open.lock().map_err(unavailable)?;
     if !*open {
         return Err(error(-32015));
     }
     match request.method.as_ref() {
+        "_acpflow/events" => {
+            let query: ReadEvents =
+                serde_json::from_str(request.params.get()).map_err(|_| error(-32602))?;
+            if query.v != 1
+                || query.operation_id.len() != 35
+                || !query.operation_id.starts_with("op_")
+                || !query.operation_id[3..]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(error(-32602));
+            }
+            let session = adapter.session(&query.session_id)?;
+            let page = session
+                .api
+                .lock()
+                .map_err(unavailable)?
+                .events(
+                    &session.caller,
+                    &query.operation_id,
+                    query.after.as_deref(),
+                    query.limit,
+                )
+                .map_err(|e| match e {
+                    super::replay::ReplayError::InvalidCursor => error(-32602),
+                    super::replay::ReplayError::CursorAhead => error(-32019),
+                    super::replay::ReplayError::HistoryUnavailable => error(-32018),
+                    super::replay::ReplayError::OutputTooLarge => error(-32013),
+                    super::replay::ReplayError::Source(cause) => start_error(cause),
+                })?;
+            serde_json::to_value(page).map_err(unavailable)
+        }
         "_acpflow/operation" => {
             let query: ReadOperation =
                 serde_json::from_str(request.params.get()).map_err(|_| error(-32602))?;
@@ -730,20 +771,12 @@ fn project(
     store_id: &str,
     event: &crate::event::Event,
 ) -> Result<Option<SessionNotification>, ()> {
-    let status = match event.kind.as_str() {
-        "NodeStart" => "in_progress",
-        "NodeComplete" => "completed",
-        "NodeFailed" | "NodeCancelled" => "failed",
-        _ => return Ok(None),
+    let Some(projected) = super::replay::progress(store_id, event).map_err(|_| ())? else {
+        return Ok(None);
     };
-    let node = event.node_instance_id.as_deref().ok_or(())?;
-    let attempt = event
-        .event_id
-        .rsplit(':')
-        .nth(1)
-        .ok_or(())?
-        .parse::<u32>()
-        .map_err(|_| ())?;
+    let status = projected.status;
+    let node = &projected.node_id;
+    let attempt = projected.attempt;
     let id = format!("{node}:{attempt}");
     let update = if event.kind == "NodeStart" {
         json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"Workflow node","kind":"other","status":status})

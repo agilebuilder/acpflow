@@ -1269,7 +1269,7 @@ impl Store {
             }];
             if let Some(event) = crate::vault::bindings::frozen_event(id,&snapshot)? { events.push(event); }
             #[cfg(feature="integration")]
-            if let Some(admission)=admission { events.push(admission.event()); }
+            if let Some(admission)=admission { events.push(admission.event()); events.push(admission.projection_event()); }
             *planned.borrow_mut() = Some((frozen,snapshot.clone()));
             Ok(events)
         },Some(event::secret_values(input)),|tx,events|{

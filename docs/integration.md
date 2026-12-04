@@ -104,3 +104,7 @@ The separately provisioned [once-only permission profile](integration-permission
 adds guarded native tool permissions; generic questions, active detach/recovery
 and durable load remain unavailable. Existing read_only_v1 revisions and default Engine behavior
 are preserved.
+
+The [safe event-page guide](integration-replay.md) documents the authenticated
+read-only events API, frozen projection1 marker and bounded native ACP extension.
+It does not enable complete session/load conversation replay or native recovery.

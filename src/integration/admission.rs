@@ -56,6 +56,15 @@ impl Admission<'_> {
             payload: json!({"version":1,"operation_id":self.authority.operation,"revision":self.revision,"principal_id":self.caller.principal,"session_id":self.caller.session}),
         }
     }
+    pub fn projection_event(&self) -> NewEvent {
+        NewEvent {
+            event_id: format!("{}:integration-projection:1", self.authority.flow),
+            flow_instance_id: self.authority.flow.clone(),
+            node_instance_id: None,
+            kind: "IntegrationProjectionFrozen".into(),
+            payload: json!({"version":1,"operation_id":self.authority.operation,"projection_version":1}),
+        }
+    }
 }
 type AssociationRow = (
     String,
