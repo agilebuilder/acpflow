@@ -54,7 +54,7 @@ impl WriteFence {
         write()
     }
 }
-pub(crate) fn register(connection: &Connection) -> Result<Context> {
+pub(crate) fn register(connection: &Connection) -> Result<(Context, super::cleanup::Context)> {
     let state: Context = Arc::default();
     let captured = state.clone();
     sql(connection.create_scalar_function(
@@ -79,8 +79,8 @@ pub(crate) fn register(connection: &Connection) -> Result<Context> {
                 && ctx.get::<String>(9)? == authority.installation)
         },
     ))?;
-    super::guard2::register(connection)?;
-    Ok(state)
+    let cleanup = super::guard2::register(connection)?;
+    Ok((state, cleanup))
 }
 pub(crate) fn call(flow: &str) -> String {
     format!(

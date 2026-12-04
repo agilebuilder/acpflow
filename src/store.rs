@@ -94,6 +94,8 @@ pub struct Store {
     pub(crate) agent_privacy: crate::agent_process::privacy::Contexts,
     #[cfg(feature = "integration")]
     pub(crate) integration_context: crate::integration::guard::Context,
+    #[cfg(feature = "integration")]
+    pub(crate) integration_cleanup: crate::integration::cleanup::Context,
     #[cfg(feature = "test-hooks")]
     before_projection: Option<ProjectionHook>,
 }
@@ -346,6 +348,16 @@ pub(crate) fn append_uncommitted(
     new: &NewEvent,
     create_secrets: Option<&[String]>,
 ) -> Result<Event> {
+    let event = prepare_uncommitted(tx, new, create_secrets, None)?;
+    insert_prepared(tx, &event)?;
+    Ok(event)
+}
+pub(crate) fn prepare_uncommitted(
+    tx: &Transaction<'_>,
+    new: &NewEvent,
+    create_secrets: Option<&[String]>,
+    previous_entry: Option<&Event>,
+) -> Result<Event> {
     if new.event_id.is_empty()
         || new.event_id.len() > 512
         || new.kind.is_empty()
@@ -412,13 +424,17 @@ pub(crate) fn append_uncommitted(
         };
         (audit_only, secrets)
     };
-    let previous: Option<(i64, String)> = sql(tx
-        .query_row(
-            "SELECT seq,hash FROM event_log ORDER BY seq DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional())?;
+    let previous: Option<(i64, String)> = if let Some(previous) = previous_entry {
+        Some((previous.seq, previous.hash.clone()))
+    } else {
+        sql(tx
+            .query_row(
+                "SELECT seq,hash FROM event_log ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional())?
+    };
     let (seq, prev_hash) = previous
         .map(|(n, h)| (n + 1, h))
         .unwrap_or((1, event::GENESIS.into()));
@@ -644,8 +660,24 @@ pub(crate) fn append_uncommitted(
         payload,
     };
     event.hash = event.calculate_hash()?;
-    sql(tx.execute("INSERT INTO event_log(seq,event_id,prev_hash,hash,content_hash,ts,flow_instance_id,node_instance_id,kind,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![event.seq,event.event_id,event.prev_hash,event.hash,event.content_hash,event.ts,event.flow_instance_id,event.node_instance_id,event.kind,event::encode(&event.payload)?]))?;
     Ok(event)
+}
+pub(crate) fn insert_prepared(tx: &Transaction<'_>, event: &Event) -> Result<()> {
+    let previous: Option<(i64, String)> = sql(tx
+        .query_row(
+            "SELECT seq,hash FROM event_log ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional())?;
+    let (seq, hash) = previous
+        .map(|(seq, hash)| (seq + 1, hash))
+        .unwrap_or((1, event::GENESIS.into()));
+    if event.seq != seq || event.prev_hash != hash || event.calculate_hash()? != event.hash {
+        return Err(Error::Conflict);
+    }
+    sql(tx.execute("INSERT INTO event_log(seq,event_id,prev_hash,hash,content_hash,ts,flow_instance_id,node_instance_id,kind,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![event.seq,event.event_id,event.prev_hash,event.hash,event.content_hash,event.ts,event.flow_instance_id,event.node_instance_id,event.kind,event::encode(&event.payload)?]))?;
+    Ok(())
 }
 
 impl Store {
@@ -672,7 +704,8 @@ impl Store {
         crate::code::compat::preflight(&connection, true)?;
         crate::integration::guard::verify(&connection)?;
         sql(connection.execute_batch("COMMIT"))?;
-        let integration_context = crate::integration::guard::register(&connection)?;
+        let (integration_context, integration_cleanup) =
+            crate::integration::guard::register(&connection)?;
         let store = Self {
             connection,
             path: path.canonicalize().map_err(|_| Error::Storage)?,
@@ -681,6 +714,7 @@ impl Store {
             schema_version: version,
             agent_privacy: Default::default(),
             integration_context,
+            integration_cleanup,
             #[cfg(feature = "test-hooks")]
             before_projection: None,
         };
@@ -740,7 +774,8 @@ impl Store {
         }
         sql(connection.execute_batch("COMMIT"))?;
         #[cfg(feature = "integration")]
-        let integration_context = crate::integration::guard::register(&connection)?;
+        let (integration_context, integration_cleanup) =
+            crate::integration::guard::register(&connection)?;
         let result = Self {
             connection,
             path: path.canonicalize().map_err(|_| Error::Storage)?,
@@ -750,6 +785,8 @@ impl Store {
             agent_privacy: Default::default(),
             #[cfg(feature = "integration")]
             integration_context,
+            #[cfg(feature = "integration")]
+            integration_cleanup,
             #[cfg(feature = "test-hooks")]
             before_projection: None,
         };
@@ -793,7 +830,8 @@ impl Store {
         }
         crate::code::compat::preflight(&connection, false)?;
         #[cfg(feature = "integration")]
-        let integration_context = crate::integration::guard::register(&connection)?;
+        let (integration_context, integration_cleanup) =
+            crate::integration::guard::register(&connection)?;
         let store = Self {
             connection,
             path: path.canonicalize().map_err(|_| Error::Storage)?,
@@ -803,6 +841,8 @@ impl Store {
             agent_privacy: Default::default(),
             #[cfg(feature = "integration")]
             integration_context,
+            #[cfg(feature = "integration")]
+            integration_cleanup,
             #[cfg(feature = "test-hooks")]
             before_projection: None,
         };

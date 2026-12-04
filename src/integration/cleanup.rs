@@ -1,0 +1,463 @@
+//! Connection-private cleanup rows. No public SQL/event/callback grant exists.
+use super::guard::Authority;
+use crate::{
+    Error, Result,
+    event::{self, Event, NewEvent},
+    store::{Store, sql},
+};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior,
+    functions::{Context as SqlContext, FunctionFlags},
+    params,
+    types::{ToSql, ToSqlOutput, ValueRef},
+};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, atomic::Ordering},
+};
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Cell {
+    Null,
+    Integer(i64),
+    Real(u64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+impl Cell {
+    fn read(value: ValueRef<'_>) -> Self {
+        match value {
+            ValueRef::Null => Self::Null,
+            ValueRef::Integer(v) => Self::Integer(v),
+            ValueRef::Real(v) => Self::Real(v.to_bits()),
+            ValueRef::Text(v) => Self::Text(v.to_vec()),
+            ValueRef::Blob(v) => Self::Blob(v.to_vec()),
+        }
+    }
+    fn value(&self) -> ValueRef<'_> {
+        match self {
+            Self::Null => ValueRef::Null,
+            Self::Integer(v) => ValueRef::Integer(*v),
+            Self::Real(v) => ValueRef::Real(f64::from_bits(*v)),
+            Self::Text(v) => ValueRef::Text(v),
+            Self::Blob(v) => ValueRef::Blob(v),
+        }
+    }
+    fn text(value: impl AsRef<str>) -> Self {
+        Self::Text(value.as_ref().as_bytes().to_vec())
+    }
+}
+impl ToSql for Cell {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::Borrowed(self.value()))
+    }
+}
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RowKey(Vec<Cell>);
+struct Change {
+    table: &'static str,
+    columns: Vec<String>,
+    old: Option<Vec<Cell>>,
+    new: Option<Vec<Cell>>,
+}
+impl Change {
+    fn key(&self) -> RowKey {
+        let verb = if self.old.is_none() {
+            "INSERT"
+        } else if self.new.is_none() {
+            "DELETE"
+        } else {
+            "UPDATE"
+        };
+        let mut values = vec![
+            Cell::text(self.table),
+            Cell::text(verb),
+            Cell::Integer(i64::from(self.old.is_some())),
+            Cell::Integer(i64::from(self.new.is_some())),
+        ];
+        for row in [&self.old, &self.new] {
+            values.extend(
+                row.clone()
+                    .unwrap_or_else(|| vec![Cell::Null; self.columns.len()]),
+            );
+        }
+        RowKey(values)
+    }
+}
+struct Plan {
+    remaining: BTreeMap<RowKey, usize>,
+    changes: Vec<Change>,
+    failed: bool,
+}
+#[derive(Clone, Default)]
+pub(crate) struct Context(Arc<Mutex<Option<Plan>>>);
+pub(super) fn register(connection: &Connection) -> Result<Context> {
+    let context = Context::default();
+    let mode = context.clone();
+    sql(connection.create_scalar_function(
+        "acpflow_cleanup_mode",
+        0,
+        FunctionFlags::SQLITE_UTF8,
+        move |_| {
+            Ok(mode
+                .0
+                .lock()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?
+                .is_some())
+        },
+    ))?;
+    for (name, consume) in [
+        ("acpflow_cleanup_expected", false),
+        ("acpflow_cleanup_applied", true),
+    ] {
+        let captured = context.clone();
+        sql(connection.create_scalar_function(
+            name,
+            -1,
+            FunctionFlags::SQLITE_UTF8,
+            move |args: &SqlContext<'_>| {
+                let key = RowKey(
+                    (0..args.len())
+                        .map(|i| Cell::read(args.get_raw(i)))
+                        .collect(),
+                );
+                let mut state = captured
+                    .0
+                    .lock()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let Some(plan) = state.as_mut() else {
+                    return Ok(false);
+                };
+                let Some(left) = plan.remaining.get_mut(&key) else {
+                    plan.failed = true;
+                    return Ok(false);
+                };
+                if *left == 0 {
+                    plan.failed = true;
+                    return Ok(false);
+                }
+                if consume {
+                    *left -= 1;
+                }
+                Ok(true)
+            },
+        ))?;
+    }
+    Ok(context)
+}
+struct Scope(Context);
+impl Scope {
+    fn install(context: &Context, changes: Vec<Change>) -> Result<Self> {
+        let mut state = context.0.lock().map_err(|_| Error::Storage)?;
+        if let Some(plan) = state.as_mut() {
+            plan.failed = true;
+            return Err(Error::Busy);
+        }
+        let mut remaining = BTreeMap::new();
+        for change in &changes {
+            *remaining.entry(change.key()).or_insert(0) += 1;
+        }
+        *state = Some(Plan {
+            remaining,
+            changes,
+            failed: false,
+        });
+        Ok(Self(context.clone()))
+    }
+    fn verify(&self, connection: &Connection) -> Result<()> {
+        let state = self.0.0.lock().map_err(|_| Error::Storage)?;
+        let plan = state.as_ref().ok_or(Error::Corrupt)?;
+        if plan.failed || plan.remaining.values().any(|left| *left != 0) {
+            return Err(Error::PermissionDenied);
+        }
+        // AFTER counts alone cannot prove a statement was not subsequently
+        // rolled back. Verify complete final rows as well before COMMIT.
+        let mut final_rows = BTreeMap::new();
+        for change in &plan.changes {
+            let mut query =
+                sql(connection.prepare(&format!("PRAGMA table_xinfo('{}')", change.table)))?;
+            let mut primary = sql(query.query_map([], |row| {
+                Ok((
+                    row.get::<_, u32>(0)? as usize,
+                    row.get::<_, u32>(5)? as usize,
+                ))
+            }))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| Error::Corrupt)?;
+            primary.retain(|(_, position)| *position != 0);
+            primary.sort_by_key(|(_, position)| *position);
+            if primary.is_empty() {
+                return Err(Error::Corrupt);
+            }
+            let identity = |row: &[Cell]| {
+                primary
+                    .iter()
+                    .map(|(index, _)| row[*index].clone())
+                    .collect::<Vec<_>>()
+            };
+            if let Some(old) = &change.old {
+                final_rows.insert(
+                    (change.table, identity(old)),
+                    (&change.columns, primary.clone(), None),
+                );
+            }
+            if let Some(new) = &change.new {
+                final_rows.insert(
+                    (change.table, identity(new)),
+                    (&change.columns, primary, Some(new)),
+                );
+            }
+        }
+        for ((table, key), (columns, primary, expected)) in final_rows {
+            let predicate = primary
+                .iter()
+                .map(|(index, _)| format!("{} IS ?", columns[*index]))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let mut statement =
+                sql(connection.prepare(&format!("SELECT * FROM {table} WHERE {predicate}")))?;
+            let mut rows = sql(statement.query(rusqlite::params_from_iter(key.iter())))?;
+            let actual = sql(rows.next())?
+                .map(|row| {
+                    (0..columns.len())
+                        .map(|i| sql(row.get_ref(i)).map(Cell::read))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?;
+            if actual.as_ref() != expected || sql(rows.next())?.is_some() {
+                return Err(Error::Corrupt);
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for Scope {
+    fn drop(&mut self) {
+        match self.0.0.lock() {
+            Ok(mut state) => *state = None,
+            Err(poison) => *poison.into_inner() = None,
+        }
+    }
+}
+
+fn columns(connection: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut statement = sql(connection.prepare(&format!("PRAGMA table_xinfo('{table}')")))?;
+    sql(statement.query_map([], |row| row.get(1)))?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(|_| Error::Corrupt)
+}
+fn existing(
+    connection: &Connection,
+    table: &'static str,
+    key: &str,
+    value: &str,
+) -> Result<Change> {
+    let columns = columns(connection, table)?;
+    let old = sql(connection.query_row(
+        &format!("SELECT * FROM {table} WHERE {key}=?1"),
+        [value],
+        |row| {
+            (0..columns.len())
+                .map(|i| row.get_ref(i).map(Cell::read))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        },
+    ))?;
+    Ok(Change {
+        table,
+        columns,
+        old: Some(old.clone()),
+        new: Some(old),
+    })
+}
+fn set(change: &mut Change, column: &str, value: Cell) -> Result<()> {
+    let index = change
+        .columns
+        .iter()
+        .position(|name| name == column)
+        .ok_or(Error::Corrupt)?;
+    change.new.as_mut().ok_or(Error::Corrupt)?[index] = value;
+    Ok(())
+}
+fn inserted(connection: &Connection, table: &'static str, values: Vec<Cell>) -> Result<Change> {
+    let columns = columns(connection, table)?;
+    if columns.len() != values.len() {
+        return Err(Error::Corrupt);
+    }
+    Ok(Change {
+        table,
+        columns,
+        old: None,
+        new: Some(values),
+    })
+}
+fn event_changes(tx: &Transaction<'_>, event: &Event) -> Result<Vec<Change>> {
+    let mut changes = vec![inserted(
+        tx,
+        "event_log",
+        vec![
+            Cell::Integer(event.seq),
+            Cell::text(&event.event_id),
+            Cell::text(&event.prev_hash),
+            Cell::text(&event.hash),
+            Cell::text(&event.content_hash),
+            Cell::text(&event.ts),
+            Cell::text(&event.flow_instance_id),
+            event
+                .node_instance_id
+                .as_ref()
+                .map_or(Cell::Null, Cell::text),
+            Cell::text(&event.kind),
+            Cell::text(event::encode(&event.payload)?),
+        ],
+    )?];
+    let mut query = sql(tx.prepare(
+        "SELECT consumer_id FROM outbox_consumers WHERE start_seq<=?1 ORDER BY consumer_id",
+    ))?;
+    let consumers = sql(query.query_map([event.seq], |row| row.get::<_, String>(0)))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| Error::Corrupt)?;
+    for consumer in consumers {
+        changes.push(inserted(
+            tx,
+            "outbox",
+            vec![
+                Cell::text(consumer),
+                Cell::text(&event.event_id),
+                Cell::Integer(event.seq),
+                Cell::text("pending"),
+                Cell::Integer(1),
+                Cell::Integer(0),
+                Cell::Integer(0),
+                Cell::Null,
+                Cell::Null,
+                Cell::Integer(0),
+                Cell::Null,
+                Cell::Null,
+            ],
+        )?);
+    }
+    let mut flow = existing(tx, "flow_instances", "id", &event.flow_instance_id)?;
+    set(&mut flow, "last_event_seq", Cell::Integer(event.seq))?;
+    set(&mut flow, "last_event_hash", Cell::text(&event.hash))?;
+    set(&mut flow, "updated_at", Cell::text(&event.ts))?;
+    changes.push(flow);
+    Ok(changes)
+}
+
+fn family(connection: &Connection, root: &str) -> Result<Vec<String>> {
+    let mut query = sql(connection.prepare("WITH RECURSIVE descendants(id) AS (SELECT ?1 UNION SELECT c.child_flow_id FROM descendants d JOIN node_instances n ON n.flow_instance_id=d.id JOIN fan_out_children c ON c.parent_node_id=n.id) SELECT id FROM descendants ORDER BY id"))?;
+    let ids = sql(query.query_map([root], |row| row.get::<_, String>(0)))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| Error::Corrupt)?;
+    for id in &ids {
+        let actual: Option<String> = sql(connection.query_row(
+            &format!("SELECT {}", super::guard2::root("?1")),
+            [id],
+            |row| row.get(0),
+        ))?;
+        if actual.as_deref() != Some(root) {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(ids)
+}
+
+/// Only the sealed current operation owner can finish this incurred fence.
+/// Revocation of principal/session/scope never restores business authority.
+pub(super) fn fence(store: &mut Store, authority: &Arc<Authority>) -> Result<()> {
+    if authority.live.load(Ordering::Acquire) {
+        return Err(Error::Transition);
+    }
+    let operation_lock = authority.lock.lock().map_err(|_| Error::Storage)?;
+    if operation_lock.is_none() {
+        return Err(Error::Busy);
+    }
+    let ids = family(&store.connection, &authority.flow)?;
+    // Never wait on the driver's own lock. The transport retries after it has
+    // aborted/awaited its driver and joined the owned blocking Code tasks.
+    let _locks = ids
+        .iter()
+        .map(|id| Store::maintenance_lock(store.database_path(), id))
+        .collect::<Result<Vec<_>>>()?;
+    let context = store.integration_cleanup.clone();
+    let tx = sql(store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate))?;
+    super::storage::preflight(&tx)?;
+    if super::guard::version(&tx)? != 2 {
+        return Err(Error::Transition);
+    }
+    let schema: i32 = sql(tx.query_row("PRAGMA user_version", [], |row| row.get(0)))?;
+    let events = crate::store::verified_events(&tx, schema)?;
+    crate::agent_process::journal::verify_events(&tx, &events)?;
+    if family(&tx, &authority.flow)? != ids {
+        return Err(Error::Busy);
+    }
+    let identity:Option<(String,String,String,i64,String,String)>=sql(tx.query_row("SELECT o.principal_id,c.principal_id,c.session_id,c.epoch,c.phase,o.flow_id FROM integration_operations o JOIN integration_controllers c ON c.operation_id=o.operation_id WHERE o.operation_id=?1",[&authority.operation],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).optional())?;
+    let Some((owner, controller, session, epoch, phase, flow)) = identity else {
+        return Err(Error::Corrupt);
+    };
+    let installation: String = sql(tx.query_row(
+        "SELECT installation_id FROM integration_installation WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    ))?;
+    if installation != authority.installation
+        || owner != authority.principal
+        || controller != owner
+        || session != authority.session
+        || epoch != authority.epoch as i64
+        || flow != authority.flow
+    {
+        return Err(Error::PermissionDenied);
+    }
+    let new = NewEvent {
+        event_id: format!(
+            "{}:controller-quiescing:{}",
+            authority.flow, authority.epoch
+        ),
+        flow_instance_id: authority.flow.clone(),
+        node_instance_id: None,
+        kind: "IntegrationDriverQuiescing".into(),
+        payload: serde_json::json!({"version":1,"operation_id":authority.operation,"controller_epoch":authority.epoch,"reason":"detach_driver"}),
+    };
+    if phase == "quiescing" {
+        let previous = crate::store::find_event(&tx, &new.event_id)?.ok_or(Error::Corrupt)?;
+        if !previous.same_content(&new) {
+            return Err(Error::Corrupt);
+        }
+        return Ok(());
+    }
+    if phase != "active" {
+        return Err(Error::Busy);
+    }
+    let entry = crate::store::prepare_uncommitted(&tx, &new, None, None)?;
+    let mut changes = event_changes(&tx, &entry)?;
+    let mut controller = existing(
+        &tx,
+        "integration_controllers",
+        "operation_id",
+        &authority.operation,
+    )?;
+    set(&mut controller, "phase", Cell::text("quiescing"))?;
+    changes.push(controller);
+    let scope = Scope::install(&context, changes)?;
+    crate::store::insert_prepared(&tx, &entry)?;
+    sql(tx.execute(
+        "UPDATE integration_controllers SET phase='quiescing' WHERE operation_id=?1",
+        [&authority.operation],
+    ))?;
+    crate::outbox::enqueue(&tx, &entry)?;
+    sql(tx.execute(
+        "UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1",
+        params![authority.flow, entry.seq, entry.hash, entry.ts],
+    ))?;
+    scope.verify(&tx)?;
+    sql(tx.commit())?;
+    drop(scope);
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/m3_cleanup_context_independent.rs"]
+mod independent;

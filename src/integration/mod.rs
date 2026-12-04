@@ -4,6 +4,7 @@
 pub mod acp;
 pub(crate) mod admission;
 pub mod bootstrap;
+pub(crate) mod cleanup;
 pub mod control;
 pub mod conversation;
 pub mod facade;

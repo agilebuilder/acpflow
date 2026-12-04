@@ -301,7 +301,12 @@ where
     // Capture strong ownership before aborting LiveController/Engine callers.
     let engines: Vec<_> = controls
         .iter()
-        .filter_map(|control| control.quarantined_engine().ok().flatten())
+        .filter_map(|control| {
+            control
+                .quarantined_engine()
+                .ok()
+                .map(|engine| (control, engine))
+        })
         .collect();
     for driver in adapter.abort_drivers() {
         let _ = driver.await;
@@ -314,7 +319,7 @@ where
         futures_util::future::join_all(
             engines
                 .iter()
-                .map(|engine| engine.stop_quarantined_driver()),
+                .map(|(control, engine)| control.stop_retained_runtime(engine.clone())),
         ),
     )
     .await;

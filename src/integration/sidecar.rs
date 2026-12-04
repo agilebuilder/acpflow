@@ -139,7 +139,7 @@ impl Service {
     fn quarantine_principal(
         &self,
         principal: Option<&str>,
-    ) -> Vec<(JoinHandle<()>, Option<Arc<crate::engine::Engine>>)> {
+    ) -> Vec<(JoinHandle<()>, Option<Arc<crate::engine::Engine>>, Control)> {
         let mut owned = Vec::new();
         if let Ok(mut drivers) = self.drivers.lock() {
             for driver in drivers
@@ -152,7 +152,7 @@ impl Service {
                 let _ = driver.control.quarantine();
                 driver.retained = driver.control.quarantined_engine().ok().flatten();
                 task.abort();
-                owned.push((task, driver.retained.clone()));
+                owned.push((task, driver.retained.clone(), driver.control.clone()));
             }
         }
         owned
@@ -161,12 +161,12 @@ impl Service {
         let owned = self.quarantine_principal(principal);
         let _ = tokio::time::timeout(
             Duration::from_secs(30),
-            futures_util::future::join_all(owned.into_iter().map(|(task, engine)| async move {
-                let _ = task.await;
-                if let Some(engine) = engine {
-                    let _ = engine.stop_quarantined_driver().await;
-                }
-            })),
+            futures_util::future::join_all(owned.into_iter().map(
+                |(task, engine, control)| async move {
+                    let _ = task.await;
+                    let _ = control.stop_retained_runtime(engine).await;
+                },
+            )),
         )
         .await;
     }

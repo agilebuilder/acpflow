@@ -6,8 +6,9 @@ enabling questions never upgrades its guard format. Schema10/11 and their
 question commitments remain separate from guard versioning.
 
 This checkpoint delivers offline installation and old-writer fencing. Full
-family birth/interaction execution and private typed cleanup scope minting are
-not yet available; those scopes currently refuse. Recovery remains disabled.
+family birth/interaction execution and native/Code cleanup recovery are not yet
+available. The isolated private Fence path described below is implemented;
+all other unimplemented scopes refuse. Recovery remains disabled.
 Installing guard2 does not grant a Vault capability or enable full profiles.
 
 Stop every service/controller using the database. Create a new owner-only
@@ -58,3 +59,26 @@ Rollback requires stopping all users and restoring the verified whole backup.
 There is no in-place downgrade. After new work is admitted, restoring an old
 backup would discard it: preserve that work and obtain a separate explicit
 operator decision. The upgrade command never performs destructive restoration.
+
+## Private owner Fence
+
+For an operation already using guard2, transport quarantine revokes business
+writes even if the database is unavailable. Its sealed owner may persist only
+the exact Quiescing event, active-to-quiescing controller transition and chain/
+outbox bookkeeping. Principal/session/scope revocation does not erase that
+incurred responsibility. A private connection-local row plan validates complete
+OLD/NEW values and every expected mutation; it exposes no SQL/event/callback
+capability to callers. The persistent guard2 SQL remains unchanged.
+
+The owner retains its operation lock and obtains the authenticated family's flow
+locks. An active Code task holding a flow lock causes Busy. ACP and sidecar retain
+strong Engine ownership before aborting/awaiting the async driver, await actual
+owned blocking joins with Runtime shutdown, then retry Fence. The public
+`Control::stop_runtime_after_quarantine` requires its owner to stop the async
+driver first. Its success does not prove native closure or ledger recovery.
+
+Fence never cancels the flow, accepts an abandoned output, releases pins or locks,
+publishes Detached, or restores business authority. Code B recovery, native close,
+final Detached and fenced epoch attach remain separate required work. An exact
+prior Quiescing receipt makes Fence repetition idempotent. Unknown results retain
+ownership and require authenticated reconciliation rather than inferred cleanup.

@@ -107,15 +107,39 @@ impl Control {
     /// Owner transport-lifetime revocation only. This does not cancel the flow,
     /// prove native cleanup, publish Detached, release its lock or allow resume.
     pub fn quarantine(&self) -> Result<()> {
-        let _callback_gate = self
-            .authority
-            .callback_gate
-            .lock()
-            .map_err(|_| Error::Storage)?;
-        if !self.authority.live.load(Ordering::Acquire) {
-            return Ok(());
+        struct RevokeOnExit<'a>(&'a guard::Authority);
+        impl Drop for RevokeOnExit<'_> {
+            fn drop(&mut self) {
+                self.0.live.store(false, Ordering::Release);
+            }
         }
+        let _revoke = RevokeOnExit(&self.authority);
         let result = (|| {
+            let _callback_gate = self
+                .authority
+                .callback_gate
+                .lock()
+                .map_err(|_| Error::Storage)?;
+            // Revoke before releasing the callback gate on every exit, including
+            // a failed Store open or unwind. The outer guard covers lock failure.
+            let _revoke_before_gate = RevokeOnExit(&self.authority);
+            let owns_lock = {
+                self.authority
+                    .lock
+                    .lock()
+                    .map_err(|_| Error::Storage)?
+                    .is_some()
+            };
+            if owns_lock {
+                let mut store = self.store()?;
+                if super::guard::version(&store.connection)? == 2 {
+                    self.authority.live.store(false, Ordering::Release);
+                    return super::cleanup::fence(&mut store, &self.authority);
+                }
+            }
+            if !self.authority.live.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let mut store = self.store()?;
             let a = &self.authority;
             store.apply(NewEvent{event_id:format!("{}:controller-quiescing:{}",a.flow,a.epoch),flow_instance_id:a.flow.clone(),node_instance_id:None,kind:"IntegrationDriverQuiescing".into(),payload:json!({"version":1,"operation_id":a.operation,"controller_epoch":a.epoch,"reason":"detach_driver"})},None,|tx,_|{
@@ -147,10 +171,17 @@ impl Control {
     /// A previously bound Engine that has already been lost returns Busy;
     /// absence of its live handle cannot prove its blocking work was joined.
     pub async fn stop_runtime_after_quarantine(&self) -> Result<()> {
-        let engine = self.quarantined_engine()?;
+        self.stop_retained_runtime(self.quarantined_engine()?).await
+    }
+    pub(crate) async fn stop_retained_runtime(&self, engine: Option<Arc<Engine>>) -> Result<()> {
+        if self.authority.live.load(Ordering::Acquire) {
+            return Err(Error::Transition);
+        }
         if let Some(engine) = engine {
             engine.stop_quarantined_driver().await?;
         }
-        Ok(())
+        // The async driver has been stopped by the owner and its blocking Code
+        // joins have returned. Retry a fence that previously met its flow lock.
+        self.quarantine()
     }
 }

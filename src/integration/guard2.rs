@@ -59,7 +59,7 @@ pub(super) fn tables(schema: i32) -> Result<BTreeSet<String>> {
     }
     Ok(result)
 }
-pub(super) fn register(connection: &Connection) -> Result<()> {
+pub(super) fn register(connection: &Connection) -> Result<super::cleanup::Context> {
     sql(connection.create_scalar_function(
         "acpflow_guard_format2",
         0,
@@ -80,25 +80,7 @@ pub(super) fn register(connection: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_UTF8,
         |_| Ok(false),
     ))?;
-    sql(connection.create_scalar_function(
-        "acpflow_cleanup_expected",
-        -1,
-        FunctionFlags::SQLITE_UTF8,
-        |_| Ok(false),
-    ))?;
-    sql(connection.create_scalar_function(
-        "acpflow_cleanup_applied",
-        -1,
-        FunctionFlags::SQLITE_UTF8,
-        |_| Ok(false),
-    ))?;
-    sql(connection.create_scalar_function(
-        "acpflow_cleanup_mode",
-        0,
-        FunctionFlags::SQLITE_UTF8,
-        |_| Ok(false),
-    ))?;
-    Ok(())
+    super::cleanup::register(connection)
 }
 fn chain(flow: &str) -> String {
     format!(
