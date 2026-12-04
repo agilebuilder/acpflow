@@ -232,6 +232,8 @@
     "tests/m3_profile_independent.rs",
     "tests/m3_question_record.rs",
     "tests/m3_question_record_independent.rs",
+    "tests/m3_question_setup.rs",
+    "tests/m3_question_setup_independent.rs",
     "tests/m3_question_storage.rs",
     "tests/m3_question_storage_independent.rs",
     "tests/m3_question_validation.rs",

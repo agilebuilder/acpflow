@@ -4,6 +4,7 @@ use crate::{Error, Result, definition::LoadedDefinition, vault::private_file::Pr
 use std::{
     collections::BTreeMap,
     ffi::OsString,
+    io::Read,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -54,12 +55,39 @@ pub fn command(name: &str, args: &[OsString]) -> Result<serde_json::Value> {
                 None => 0,
                 Some(value) if value == "workflow_approval" => 1,
                 Some(value) if value == "tool_permission" => 2,
+                Some(value) if value == "general_input" => 3,
                 _ => return Err(Error::Configuration),
             };
+            let questions = flags.remove("--questions").map(PathBuf::from);
+            if (interaction == 3) != questions.is_some() {
+                return Err(Error::Configuration);
+            }
             if !flags.is_empty() {
                 return Err(Error::Configuration);
             }
             let definition = LoadedDefinition::load(&definition)?;
+            if let Some(questions) = questions {
+                let mut bytes = Vec::new();
+                std::fs::File::open(questions)
+                    .map_err(|_| Error::Configuration)?
+                    .take((super::question::MAX_POLICY_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| Error::Configuration)?;
+                let questions = super::question::QuestionPolicy::parse(&bytes)
+                    .map_err(|_| Error::Configuration)?;
+                let catalog = LaunchProfile::provision_interactive(
+                    &profile,
+                    &db,
+                    &[Registration {
+                        id: &workflow,
+                        definition: &definition,
+                        workspace: &workspace,
+                    }],
+                    &questions,
+                    worker.as_deref(),
+                )?;
+                return serde_json::to_value(catalog).map_err(|_| Error::Storage);
+            }
             let provision = match interaction {
                 0 => LaunchProfile::provision,
                 1 => LaunchProfile::provision_approvals,

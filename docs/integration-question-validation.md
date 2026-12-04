@@ -20,7 +20,8 @@ Call validate_nodes with the loaded definition before catalog registration;
 missing/non-Agent sources refuse. There are at most16 declarations per node.
 Declaration and logical IDs use1..128 ASCII alphanumeric, dot, underscore or
 hyphen bytes. A policy contains schema data, never a trust claim supplied by a
-Runtime. Supported catalog/CLI question registration is still a later checkpoint.
+Runtime. The trusted [catalog and CLI setup](integration-profile.md#declared-question-setup-preview)
+uses these checks; native Runtime form/re-presentation wiring remains separate.
 
 ## Raw schema before SDK conversion
 
@@ -45,7 +46,7 @@ exact canonical schema and the shared transport byte bound. All source identity
 strings, message and schema undergo known-secret/pattern refusal. Reordered
 object keys are canonical equivalents; changed schema fields are not inherited.
 The first Runtime message is not an operator declaration: exact retained-message/
-logical-request matching additionally belongs to the pending persistence layer.
+logical-request matching additionally belongs to the guarded persistence layer.
 
 ## Answers and privacy
 
@@ -59,6 +60,6 @@ machine errors. Neither successful nor refused input is redacted or rewritten
 into a different accepted answer, and an error never echoes offending bytes.
 
 No source/answer fingerprint, key, credential or submitted data is emitted to an
-event or envelope by this validator. Future persistence must independently enforce
+event or envelope by this validator. Guarded persistence must independently enforce
 the approved current-controller/cross-kind slot/HMAC/recovery rules; successful
 validation alone supplies no permission, execution or Vault-unlock authority.

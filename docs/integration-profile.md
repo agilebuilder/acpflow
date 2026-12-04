@@ -22,6 +22,30 @@ metadata or a disabled protected file; it does not automatically delete or
 repair it. Reconcile that owner setup or choose a fresh task directory.
 This explicit local setup may create/enable schema10; it is not a wire method.
 
+### Declared-question setup preview
+
+`provision_interactive(profile, database, registrations, questions, worker)` is a
+separate explicit owner action. The validated `QuestionPolicy` must refer to Agent
+nodes in every supplied registration before a database/profile is created. It
+selects schema11 and freezes an `interactive_v1` catalog revision with question
+metadata; ordinary provision/approval/permission modes still select10 and omit
+that field. Stop old drivers and reopen handles for an explicit format upgrade.
+
+The CLI spelling is `init --interaction general_input --questions <operator-file>`
+alongside the existing required profile/db/definition/workspace/workflow flags.
+Both new flags must be selected together. The file is bounded to64KiB, parsed
+with duplicate-key/schema/sensitive-declaration checks, then validated against
+the loaded Agent definitions. Invalid declarations refuse before DB/profile
+creation. CLI output remains only workflow/revision catalog entries, not policy
+or credential data. Editing the original file does not change a frozen revision.
+
+This setup checkpoint does not advertise native form support or connect Runtime
+question replay. Current clients still receive an explicit unsupported-capability
+refusal before admitting an interactive flow. Do not use this preview as evidence
+of completed native questions, pool suspension, answer delivery or recovery.
+See [question storage](integration-question-storage.md) for the available trusted
+Rust core and its separate authority requirements.
+
 The profile stores version1, the selected canonical DB/installation, principal,
 random256-bit credential, optional worker and selected workflow revisions.
 There is no credential clock-expiry feature: it remains valid until explicit

@@ -68,7 +68,7 @@ impl LaunchProfile {
         registrations: &[Registration<'_>],
         worker: Option<&Path>,
     ) -> Result<Vec<CatalogEntry>> {
-        Self::provision_mode(path, database, registrations, worker, "read_only_v1")
+        Self::provision_mode(path, database, registrations, worker, "read_only_v1", None)
     }
     /// Explicit operator selection of workflow-approval interaction support.
     /// This does not grant tool permissions, questions, secrets or recovery.
@@ -78,7 +78,7 @@ impl LaunchProfile {
         registrations: &[Registration<'_>],
         worker: Option<&Path>,
     ) -> Result<Vec<CatalogEntry>> {
-        Self::provision_mode(path, database, registrations, worker, "approval_v1")
+        Self::provision_mode(path, database, registrations, worker, "approval_v1", None)
     }
     /// Explicit current tool-permission plus workflow-approval profile.
     pub fn provision_permissions(
@@ -87,7 +87,25 @@ impl LaunchProfile {
         registrations: &[Registration<'_>],
         worker: Option<&Path>,
     ) -> Result<Vec<CatalogEntry>> {
-        Self::provision_mode(path, database, registrations, worker, "permission_v1")
+        Self::provision_mode(path, database, registrations, worker, "permission_v1", None)
+    }
+    /// Explicit owner setup for declared questions. The same policy must be
+    /// valid for every registration. This does not negotiate a native client.
+    pub fn provision_interactive(
+        path: &Path,
+        database: &Path,
+        registrations: &[Registration<'_>],
+        questions: &super::question::QuestionPolicy,
+        worker: Option<&Path>,
+    ) -> Result<Vec<CatalogEntry>> {
+        Self::provision_mode(
+            path,
+            database,
+            registrations,
+            worker,
+            "interactive_v1",
+            Some(questions),
+        )
     }
     fn provision_mode(
         path: &Path,
@@ -95,9 +113,20 @@ impl LaunchProfile {
         registrations: &[Registration<'_>],
         worker: Option<&Path>,
         profile: &str,
+        questions: Option<&super::question::QuestionPolicy>,
     ) -> Result<Vec<CatalogEntry>> {
         if registrations.is_empty() || registrations.len() > 64 {
             return Err(Error::Configuration);
+        }
+        if (profile == "interactive_v1") != questions.is_some() {
+            return Err(Error::Configuration);
+        }
+        if let Some(questions) = questions {
+            for entry in registrations {
+                questions
+                    .validate_nodes(entry.definition)
+                    .map_err(|_| Error::Configuration)?;
+            }
         }
         let mut ids = BTreeSet::new();
         if registrations.iter().any(|r| !ids.insert(r.id)) {
@@ -122,11 +151,21 @@ impl LaunchProfile {
             return Err(Error::Configuration);
         }
         let mut integration = Integration::setup(Store::open(database)?)?;
+        if questions.is_some() {
+            integration.store.enable_integration_questions()?;
+        }
         let mut catalog = vec![];
         for entry in registrations {
             catalog.push(CatalogEntry {
                 workflow: entry.id.into(),
-                revision: if profile == "permission_v1" {
+                revision: if let Some(questions) = questions {
+                    integration.register_interactive_workflow(
+                        entry.id,
+                        entry.definition,
+                        entry.workspace,
+                        questions,
+                    )?
+                } else if profile == "permission_v1" {
                     integration.register_permission_workflow(
                         entry.id,
                         entry.definition,
