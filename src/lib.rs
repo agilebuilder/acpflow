@@ -10,6 +10,8 @@ pub mod event;
 pub mod failure;
 pub mod fan_out;
 pub mod gate;
+#[cfg(feature = "integration")]
+pub mod integration;
 pub mod loop_region;
 pub mod metering;
 pub mod outbox;

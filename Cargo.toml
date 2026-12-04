@@ -36,6 +36,7 @@ include = [
     "/Cargo.toml", "/Cargo.lock", "/README.md", "/README.zh-CN.md", "/LICENSE",
     "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md",
     "/docs/verification.md",
+    "/docs/integration-request.schema.json", "/docs/integration.md",
     "/docs/secrets.md",
     "/docs/metering.md",
     "/docs/m2-1.1.md",
@@ -77,6 +78,7 @@ tokio = { version = "1", features = ["net"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_Security", "Win32_UI_Shell", "Win32_System_Console", "Win32_System_IO"] }
 
 [features]
+integration = []
 test-hooks = ["agent-client-protocol/stdio"]
 
 [dev-dependencies]

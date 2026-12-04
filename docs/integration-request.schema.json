@@ -1,0 +1,67 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "urn:acpflow:integration:v1",
+  "title": "Proposed ACPFlow integration v1 request shapes",
+  "description": "Draft for owner review. Context/authentication is server-created, never a request field. Business input is additionally checked against its frozen catalog schema. UTF-8 byte limits are enforced separately from maxLength.",
+  "definitions": {
+    "operationId": {"type":"string","pattern":"^op_[a-f0-9]{32}$"},
+    "idempotencyKey": {"type":"string","minLength":1,"maxLength":128,"pattern":"^[\\x21-\\x7e]+$"},
+    "epoch": {"type":"integer","minimum":1,"maximum":9007199254740991},
+    "start": {
+      "type":"object","additionalProperties":false,
+      "required":["v","action","workflow","revision","input","idempotencyKey"],
+      "properties":{
+        "v":{"const":1},"action":{"const":"start"},
+        "workflow":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"},
+        "revision":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+        "input":true,"idempotencyKey":{"$ref":"#/definitions/idempotencyKey"}
+      }
+    },
+    "control": {
+      "type":"object","additionalProperties":false,
+      "required":["v","action","operationId","controllerEpoch"],
+      "properties":{
+        "v":{"const":1},"action":{"enum":["attach","continue","cancel","detach"]},
+        "operationId":{"$ref":"#/definitions/operationId"},
+        "controllerEpoch":{"$ref":"#/definitions/epoch"}
+      }
+    },
+    "decision": {
+      "type":"object","additionalProperties":false,
+      "required":["v","action","operationId","controllerEpoch","requestId","generation","decision"],
+      "properties":{
+        "v":{"const":1},"action":{"const":"decide"},
+        "operationId":{"$ref":"#/definitions/operationId"},
+        "controllerEpoch":{"$ref":"#/definitions/epoch"},
+        "requestId":{"type":"string","minLength":1,"maxLength":160},
+        "generation":{"type":"integer","minimum":1,"maximum":4294967295},
+        "decision":{"enum":["approve","reject"]},
+        "comment":{"type":"string","maxLength":4096,"description":"At most4096 UTF-8 bytes; treated as untrusted data and never a command."}
+      }
+    },
+    "questionAnswer": {
+      "type":"object","additionalProperties":false,
+      "required":["v","action","operationId","controllerEpoch","requestId","generation","outcome"],
+      "properties":{
+        "v":{"const":1},"action":{"const":"answer_question"},
+        "operationId":{"$ref":"#/definitions/operationId"},
+        "controllerEpoch":{"$ref":"#/definitions/epoch"},
+        "requestId":{"type":"string","minLength":1,"maxLength":160},
+        "generation":{"type":"integer","minimum":1,"maximum":4294967295},
+        "outcome":{"enum":["accept","decline","cancel"]},
+        "data":{"type":"object","maxProperties":16,"additionalProperties":{"type":["string","number","integer","boolean"]},"description":"Additionally validate the exact retained flat question schema and4KiB UTF-8 total; only meaningful on accept. This data confers no permission."}
+      },
+      "allOf":[{"if":{"properties":{"outcome":{"const":"accept"}}},"then":{"required":["data"]},"else":{"not":{"required":["data"]}}}]
+    },
+    "error": {
+      "type":"object","additionalProperties":false,
+      "required":["v","code","correlationId","retryable"],
+      "properties":{
+        "v":{"const":1},"code":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},
+        "correlationId":{"type":"string","pattern":"^[a-f0-9]{32}$"},
+        "retryable":{"type":"boolean"},"operationId":{"$ref":"#/definitions/operationId"}
+      }
+    }
+  },
+  "oneOf":[{"$ref":"#/definitions/start"},{"$ref":"#/definitions/control"},{"$ref":"#/definitions/decision"},{"$ref":"#/definitions/questionAnswer"}]
+}
