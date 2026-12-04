@@ -89,9 +89,9 @@ owner-only launch profiles, explicit cancellation and quarantine boundaries.
 The optional `acpflow-acp` binary connects protected profiles to actual Engine
 execution, bounded ACP v1 IO, safe node-status progress and sealed final public
 output with actual-turn usage. Standard-only noninteractive clients can use it.
-This does not certify the owned browser demo, complete replay/load, interactions
-or active native recovery. Exact idempotency conflict error classification is
-still pending public error normalization: replay is once-only, but this adapter
-currently returns operation_unavailable instead of the contracted
-idempotency_conflict for changed input under an existing caller key. No old input
-is exposed. The distinction must be completed before claiming the full interface.
+This does not certify complete replay/load, interactions or active native
+recovery. A reused caller key with changed input returns the fixed
+idempotency_conflict classification; invalid schema input returns invalid_params
+before admission. Neither error exposes the original input. The operator CLI
+provides private-dir/init for protected local setup and pair for one-use
+origin-scoped owner-file pairing; see the profile guide.

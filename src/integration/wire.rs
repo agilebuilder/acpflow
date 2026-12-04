@@ -227,7 +227,7 @@ impl Wire {
                         let mut value = match serde_json::to_value(RawJsonRpcMessage::Response(response)) { Ok(v)=>v, Err(_)=>return Disconnect::InvalidSdkOutput };
                         if let Some(error) = value.get_mut("error") {
                             let code = error.get("code").and_then(|v|v.as_i64()).unwrap_or(-32603);
-                            let label = match code { -32700=>"parse_error", -32600=>"invalid_request", -32601=>"method_not_found", -32602=>"invalid_params", -32010=>"operation_busy", -32011=>"not_initialized", -32012=>"unsupported_capability", -32013=>"output_too_large", -32014=>"permission_denied", -32015=>"operation_unavailable", _=>"request_failed" };
+                            let label = match code { -32700=>"parse_error", -32600=>"invalid_request", -32601=>"method_not_found", -32602=>"invalid_params", -32010=>"operation_busy", -32011=>"not_initialized", -32012=>"unsupported_capability", -32013=>"output_too_large", -32014=>"permission_denied", -32015=>"operation_unavailable", -32016=>"idempotency_conflict", _=>"request_failed" };
                             *error = serde_json::json!({"code":code,"message":label,"data":{"v":1,"code":label,"correlationId":uuid::Uuid::new_v4().to_string(),"retryable":false}});
                         }
                         let mut bytes = match serde_json::to_vec(&value) { Ok(v)=>v, Err(_)=>return Disconnect::InvalidSdkOutput };

@@ -3,6 +3,22 @@ use acpflow::integration::{acp, profile::LaunchProfile};
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(command) = args
+        .first()
+        .and_then(|s| s.to_str())
+        .filter(|s| *s != "serve")
+    {
+        match acpflow::integration::bootstrap::command(command, &args[1..]) {
+            Ok(value) => {
+                println!("{value}");
+                return;
+            }
+            Err(_) => {
+                eprintln!("integration_bootstrap_refused");
+                std::process::exit(2);
+            }
+        }
+    }
     if args.len() != 3 || args[0] != "serve" || args[1] != "--profile" {
         eprintln!("usage: acpflow-acp serve --profile <protected-profile>");
         std::process::exit(2);

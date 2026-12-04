@@ -8,7 +8,7 @@
 
 M2 已按独立验收确认的配置矩阵关闭，当前仍是开发者预览；原生资格与限制见[验证范围](docs/verification.md)。外层画布、执行面板、管理台、调度器和企业审计独立于本 crate。候选验收不代表所有 Actions 运行或外部 Runtime 均已获资格，包发布仍保持关闭。
 
-M3 正在开发。可选的 `integration` feature 已提供实验性 Rust 接口及 `acpflow-acp` Runtime，支持不可变流程目录、受保护启动配置、受控 schema10 存储和真实非交互 Engine 执行。准确边界及待完善的错误分类见[集成指南](docs/integration.md)和 [Runtime／配置指南](docs/integration-profile.md)。自有浏览器 demo、完整重放与交互、sidecar/SDK、MCP 和主动 detach／恢复仍未完成。
+M3 正在开发。可选的 `integration` feature 已提供实验性 Rust 接口及 `acpflow-acp` Runtime，支持操作人初始化、不可变流程目录、受保护启动配置、受控 schema10 存储和真实非交互 Engine 执行。准确边界见[集成指南](docs/integration.md)和 [Runtime／配置指南](docs/integration-profile.md)。初始宿主纵向链路已有本机限定验收；完整重放与交互、sidecar/SDK、MCP 和主动 detach／恢复仍未完成。
 
 已支持 DAG、Agent/gate/approval/code、冻结输入、SQLite 事件与恢复、权限、独立 outbox、JS 沙箱、有界 fan_out/loop_region、on_failure、outputs 与本地密钥库核心。未知 YAML 字段会拒绝。
 

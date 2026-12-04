@@ -66,6 +66,21 @@ and do not synchronously reenter Store/control methods from an observer.
 
 ### Experimental ACP Runtime
 
+Trusted local setup is available through these non-RPC subcommands:
+
+```text
+acpflow-acp private-dir --path <new-absolute-private-directory>
+acpflow-acp init --profile <protected-file> --db <database> --definition <operator-selected-definition> --workspace <workspace> --workflow <catalog-id> [--worker <code-worker>]
+acpflow-acp pair --file <new-protected-pair-file> --origin http://127.0.0.1:<port>
+```
+
+Unknown/duplicate flags and preexisting files refuse. Init prints public catalog
+metadata only. Pair writes a fresh256-bit code and origin plus createdAt/expiresAt
+with exactly300000ms lifetime into a protected owner file; it never prints the
+code. The consuming host enforces single use and both expiry and a monotonic
+five-minute ceiling, then removes only that newly created pairing file.
+Subcommands are trusted operator setup, never RPC methods or browser authority.
+
 Build `cargo build --locked --features integration --bin acpflow-acp` and launch
 `acpflow-acp serve --profile <protected-profile>`. Provision the owner-only
 profile with `LaunchProfile::provision` before launch; its credential is never a

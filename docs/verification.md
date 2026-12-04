@@ -1,6 +1,17 @@
 # Verification scope
 
-## Current merge candidate
+## Current integration qualification
+
+The optional M3 integration feature has scoped Windows local qualification for
+protected operator setup, guarded admission, bounded ACPv1 IO and actual
+noninteractive Engine execution. Required feature-test steps are explicit in CI;
+zero-case default targets do not count as that evidence. The owned host vertical
+slice uses a real browser/ACP/Engine path. This is not complete replay, interaction,
+native detach/recovery, minimum-toolchain or final three-platform CI acceptance.
+Unexecuted qualification cases remain unexecuted. No new push/main promotion,
+Public visibility, tag or registry publication is implied.
+
+## Historical M2 merge-candidate evidence (retained)
 
 This candidate includes the engine-core additions and authenticated metering
 reads described in the Unreleased changelog. It is prepared locally for review;

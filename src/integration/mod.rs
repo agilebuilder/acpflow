@@ -3,6 +3,7 @@
 //! Request types alone do not enable dispatch, migration or controller recovery.
 pub mod acp;
 pub(crate) mod admission;
+pub mod bootstrap;
 pub mod control;
 pub mod facade;
 pub(crate) mod guard;

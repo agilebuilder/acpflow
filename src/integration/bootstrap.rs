@@ -1,0 +1,119 @@
+//! Trusted local operator helpers. None are reachable over integration RPC.
+use super::profile::{LaunchProfile, Registration};
+use crate::{Error, Result, definition::LoadedDefinition, vault::private_file::PrivateFile};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use zeroize::Zeroizing;
+
+/// Non-serving CLI commands return only public catalog metadata, never a token.
+pub fn command(name: &str, args: &[OsString]) -> Result<serde_json::Value> {
+    let mut flags = BTreeMap::<String, OsString>::new();
+    if !args.len().is_multiple_of(2) {
+        return Err(Error::Configuration);
+    }
+    for pair in args.as_chunks::<2>().0 {
+        let flag = pair[0].to_str().ok_or(Error::Configuration)?;
+        if !flag.starts_with("--") || flags.insert(flag.into(), pair[1].clone()).is_some() {
+            return Err(Error::Configuration);
+        }
+    }
+    let mut path = |key: &str| -> Result<PathBuf> {
+        flags
+            .remove(key)
+            .map(PathBuf::from)
+            .ok_or(Error::Configuration)
+    };
+    match name {
+        "private-dir" => {
+            let directory = path("--path")?;
+            if !flags.is_empty() {
+                return Err(Error::Configuration);
+            }
+            LaunchProfile::create_directory(&directory)?;
+            Ok(serde_json::json!({"created":true}))
+        }
+        "init" => {
+            let profile = path("--profile")?;
+            let db = path("--db")?;
+            let definition = path("--definition")?;
+            let workspace = path("--workspace")?;
+            let workflow = flags
+                .remove("--workflow")
+                .and_then(|s| s.into_string().ok())
+                .ok_or(Error::Configuration)?;
+            let worker = flags.remove("--worker").map(PathBuf::from);
+            if !flags.is_empty() {
+                return Err(Error::Configuration);
+            }
+            let definition = LoadedDefinition::load(&definition)?;
+            let catalog = LaunchProfile::provision(
+                &profile,
+                &db,
+                &[Registration {
+                    id: &workflow,
+                    definition: &definition,
+                    workspace: &workspace,
+                }],
+                worker.as_deref(),
+            )?;
+            serde_json::to_value(catalog).map_err(|_| Error::Storage)
+        }
+        "pair" => {
+            let file = path("--file")?;
+            let origin = flags
+                .remove("--origin")
+                .and_then(|s| s.into_string().ok())
+                .ok_or(Error::Configuration)?;
+            if !flags.is_empty() {
+                return Err(Error::Configuration);
+            }
+            create_pairing_code(&file, &origin)?;
+            Ok(serde_json::json!({"created":true}))
+        }
+        _ => Err(Error::Configuration),
+    }
+}
+
+fn create_pairing_code(path: &Path, origin: &str) -> Result<()> {
+    let url = url::Url::parse(origin).map_err(|_| Error::Configuration)?;
+    if url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || url.port().is_none()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || origin != url.origin().ascii_serialization()
+    {
+        return Err(Error::Configuration);
+    }
+    let file = PrivateFile::new(path).map_err(|_| Error::Configuration)?;
+    let lock = file.try_lock().map_err(|_| Error::Busy)?;
+    if file
+        .read_if_exists()
+        .map_err(|_| Error::Configuration)?
+        .is_some()
+    {
+        return Err(Error::Conflict);
+    }
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *bytes).map_err(|_| Error::Configuration)?;
+    let code = Zeroizing::new(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Configuration)?
+        .as_millis();
+    let material = Zeroizing::new(
+        serde_json::to_vec(
+        &serde_json::json!({"v":1,"code":*code,"origin":origin,"createdAt":now,"expiresAt":now+300_000}),
+        )
+        .map_err(|_| Error::Storage)?,
+    );
+    file.write(&material, false, &lock)
+        .map_err(|_| Error::Configuration)
+}

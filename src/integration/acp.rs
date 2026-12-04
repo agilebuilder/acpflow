@@ -32,6 +32,15 @@ fn error(code: i32) -> Error {
 fn unavailable<T>(_: T) -> Error {
     error(-32015)
 }
+fn start_error(cause: crate::Error) -> Error {
+    error(match cause {
+        crate::Error::Conflict => -32016,
+        crate::Error::Busy => -32010,
+        crate::Error::PermissionDenied => -32014,
+        crate::Error::InputSchema => -32602,
+        _ => -32015,
+    })
+}
 
 #[derive(Clone)]
 struct Completion {
@@ -269,7 +278,7 @@ async fn turn(adapter: Arc<Adapter>, request: PromptRequest) -> Result<PromptRes
         }
         let mut receipt = api
             .start(&session.caller, &invocation)
-            .map_err(unavailable)?;
+            .map_err(start_error)?;
         let operation = receipt.view.operation_id.clone();
         if let Some(mut controller) = receipt.controller.take() {
             let control = controller.control();
