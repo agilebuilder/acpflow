@@ -1,0 +1,227 @@
+//! Authenticated workflow-approval views and the single durable decision path.
+//! A decision records a fact; it never drives, attaches or unlocks anything.
+use super::{
+    control::Control,
+    facade::{Bundle, Caller, Integration, OperationView, read_view},
+    request::{Command, Decision, Request},
+};
+use crate::{
+    Error, Result,
+    approval::{DecisionBinding, HumanRequest},
+    event,
+    state::{FlowStatus, NodeStatus},
+    store::Store,
+};
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalView {
+    pub v: u8,
+    pub operation_id: String,
+    pub controller_epoch: u64,
+    pub request_id: String,
+    pub node_id: String,
+    pub attempt: u32,
+    pub generation: u32,
+    pub kind: &'static str,
+    pub status: String,
+    pub content_notice: &'static str,
+    pub authorization_scope: Value,
+    pub details: Value,
+}
+/// Immutable facts of the original accepted decision. Comments/hashes omitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionReceipt {
+    pub v: u8,
+    pub operation_id: String,
+    pub request_id: String,
+    pub node_id: String,
+    pub attempt: u32,
+    pub generation: u32,
+    pub kind: &'static str,
+    pub decision: Decision,
+    pub decided_at: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionResult {
+    pub receipt: DecisionReceipt,
+    pub operation: OperationView,
+    pub continuation_required: bool,
+}
+
+impl Integration {
+    /// Read only. Another authenticated session of the same principal can
+    /// observe a pending request but acquires no controller or decision grant.
+    pub fn approvals(&self, caller: &Caller, operation: &str) -> Result<Vec<ApprovalView>> {
+        self.store.consistent_read(|store| {
+            crate::recovery::scan(store)?;
+            let view = authorized(store, caller, operation)?;
+            let pending = store.pending_approvals(Some(&view.flow_id))?;
+            pending
+                .into_iter()
+                .map(|summary| {
+                    let request = store
+                        .human_request(&summary.request_id)?
+                        .ok_or(Error::Corrupt)?;
+                    validate_request(store, &view, &request, request.generation)?;
+                    let details = store.approval_details(&request.request_id)?;
+                    Ok(ApprovalView {
+                        v: 1,
+                        operation_id: operation.into(),
+                        controller_epoch: view.controller_epoch,
+                        request_id: request.request_id,
+                        node_id: request.node_instance_id,
+                        attempt: request.attempt,
+                        generation: request.generation,
+                        kind: "approval",
+                        status: request.status,
+                        content_notice: "untrusted_business_content",
+                        authorization_scope: details["authorization_scope"].clone(),
+                        details: details["details"].clone(),
+                    })
+                })
+                .collect()
+        })
+    }
+}
+fn authorized(store: &Store, caller: &Caller, operation: &str) -> Result<OperationView> {
+    caller.check(&store.connection, None)?;
+    let view = read_view(&store.connection, caller, operation)?;
+    caller.check(&store.connection, Some((&view.workflow, &view.revision)))?;
+    if Bundle::read(&store.connection, &view.workflow, &view.revision)?.profile != "approval_v1" {
+        return Err(Error::PermissionDenied);
+    }
+    Ok(view)
+}
+fn validate_request(
+    store: &Store,
+    view: &OperationView,
+    request: &HumanRequest,
+    generation: u32,
+) -> Result<()> {
+    let node = store.node(&request.node_instance_id)?;
+    if node.flow_instance_id != view.flow_id || request.kind != "approval" {
+        return Err(Error::PermissionDenied);
+    }
+    if generation != request.generation || node.attempt != request.attempt {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+fn result(store: &Store, caller: &Caller, command: &Request) -> Result<Option<DecisionResult>> {
+    let Command::Decide {
+        operation_id: operation,
+        controller_epoch: epoch,
+        request_id: id,
+        generation,
+        decision,
+        comment,
+        ..
+    } = command.command()
+    else {
+        return Err(Error::Transition);
+    };
+    let comment = comment.as_deref().unwrap_or("");
+    store.consistent_read(|store| {
+        crate::recovery::scan(store)?;
+        let view = authorized(store, caller, operation)?;
+        if view.controller_epoch != *epoch {
+            return Err(Error::Conflict);
+        }
+        let request = store.human_request(id)?.ok_or(Error::PermissionDenied)?;
+        validate_request(store, &view, &request, *generation)?;
+        let Some(hash) = &request.decision_hash else {
+            return Ok(None);
+        };
+        let approved = *decision == Decision::Approve;
+        let expected = event::digest(event::canonical_encode(&(approved, comment))?.as_bytes());
+        if hash != &expected || request.approved != Some(approved) {
+            return Err(Error::Conflict);
+        }
+        let node = store.node(&request.node_instance_id)?;
+        let continuation_required = view.status == FlowStatus::Running
+            && node.status == NodeStatus::Running
+            && request.status == "decided";
+        let receipt = DecisionReceipt {
+            v: 1,
+            operation_id: operation.into(),
+            request_id: id.into(),
+            node_id: request.node_instance_id,
+            attempt: request.attempt,
+            generation: *generation,
+            kind: "approval",
+            decision: *decision,
+            decided_at: request.decided_at.ok_or(Error::Corrupt)?,
+        };
+        Ok(Some(DecisionResult {
+            receipt,
+            operation: view,
+            continuation_required,
+        }))
+    })
+}
+impl Control {
+    /// Only this sealed controller's original caller session may decide. An
+    /// identical already committed receipt is a read, not revived authority.
+    pub fn decide(&self, caller: &Caller, request: &Request) -> Result<DecisionResult> {
+        let Command::Decide {
+            operation_id,
+            controller_epoch,
+            request_id,
+            generation,
+            decision,
+            comment,
+            ..
+        } = request.command()
+        else {
+            return Err(Error::Transition);
+        };
+        let a = &self.authority;
+        if operation_id != &a.operation
+            || caller.installation != a.installation
+            || caller.principal != a.principal
+            || caller.session != a.session
+        {
+            return Err(Error::PermissionDenied);
+        }
+        if *controller_epoch != a.epoch {
+            return Err(Error::Conflict);
+        }
+        let comment = comment.as_deref().unwrap_or("");
+        let mut store = self.store()?;
+        if let Some(receipt) = result(&store, caller, request)? {
+            return Ok(receipt);
+        }
+        // This checkpoint's one-shot driver must first yield. Otherwise a
+        // decision could turn WaitingHuman back into Running before the M2
+        // drive loop observes it, causing implicit continuation. Serialize the
+        // new decision with Engine registration; historical receipts stay reads.
+        let binding = self.engine.lock().map_err(|_| Error::Storage)?;
+        if binding
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some()
+        {
+            return Err(Error::Busy);
+        }
+        let current = store
+            .human_request(request_id)?
+            .ok_or(Error::PermissionDenied)?;
+        store.decide_bound(
+            &current.node_instance_id,
+            request_id,
+            *decision == Decision::Approve,
+            comment,
+            DecisionBinding {
+                flow: &a.flow,
+                kind: "approval",
+                generation: *generation,
+            },
+        )?;
+        result(&store, caller, request)?.ok_or(Error::Corrupt)
+    }
+}

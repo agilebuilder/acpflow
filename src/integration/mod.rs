@@ -7,6 +7,7 @@ pub mod bootstrap;
 pub mod control;
 pub mod facade;
 pub(crate) mod guard;
+pub mod interaction;
 pub mod profile;
 pub mod request;
 pub(crate) mod storage;

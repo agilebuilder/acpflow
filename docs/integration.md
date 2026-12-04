@@ -95,3 +95,9 @@ idempotency_conflict classification; invalid schema input returns invalid_params
 before admission. Neither error exposes the original input. The operator CLI
 provides private-dir/init for protected local setup and pair for one-use
 origin-scoped owner-file pairing; see the profile guide.
+
+The [workflow-approval core](integration-approval.md) adds a separate trusted-Rust
+approval_v1 catalog profile and guarded durable decision receipts. Its initial
+one-shot scope is not transport presentation, live continuation or recovery;
+the current ACP adapter refuses that profile before admission. Existing
+read_only_v1 catalog revisions and default Engine behavior are preserved.

@@ -25,7 +25,7 @@ pub struct Control {
     pub(crate) engine: EngineBinding,
 }
 impl Control {
-    fn store(&self) -> Result<Store> {
+    pub(crate) fn store(&self) -> Result<Store> {
         let store = Store::open_existing_integration(&self.path)?;
         *store
             .integration_context

@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 pub(crate) struct Bundle {
     pub definition: FrozenDefinition,
     pub workspace: PathBuf,
-    profile: String,
+    pub(crate) profile: String,
 }
 impl Bundle {
     pub(crate) fn read(connection: &Connection, workflow: &str, revision: &str) -> Result<Self> {
@@ -41,7 +41,9 @@ impl Bundle {
             |r| r.get(0),
         ))?;
         let bundle: Self = serde_json::from_str(&raw).map_err(|_| Error::Corrupt)?;
-        if bundle.profile != "read_only_v1" || bundle.revision()? != revision {
+        if !matches!(bundle.profile.as_str(), "read_only_v1" | "approval_v1")
+            || bundle.revision()? != revision
+        {
             return Err(Error::Corrupt);
         }
         bundle.loaded()?;
@@ -60,7 +62,7 @@ impl Bundle {
                         || matches!(a.permission, Permission::AutoApprove)
                 }
                 Node::Code(c) => !c.secrets.is_empty(),
-                Node::Approval(_) => true,
+                Node::Approval(_) => self.profile != "approval_v1",
                 Node::Gate(_) => false,
             })
         {
@@ -269,7 +271,7 @@ pub struct StartReceipt {
 /// Trusted local setup. Possession of a Store in the same process is an owner
 /// API, not a sandbox against a malicious Rust embedder or same-OS owner.
 pub struct Integration {
-    store: Store,
+    pub(crate) store: Store,
 }
 impl Integration {
     pub fn setup(mut store: Store) -> Result<Self> {
@@ -287,6 +289,25 @@ impl Integration {
         definition: &LoadedDefinition,
         workspace: &Path,
     ) -> Result<String> {
+        self.register_profile(id, definition, workspace, "read_only_v1")
+    }
+    /// Trusted Rust setup for workflow-approval nodes only. Tool permissions,
+    /// questions, secrets and recovery remain unavailable in this profile.
+    pub fn register_approval_workflow(
+        &mut self,
+        id: &str,
+        definition: &LoadedDefinition,
+        workspace: &Path,
+    ) -> Result<String> {
+        self.register_profile(id, definition, workspace, "approval_v1")
+    }
+    fn register_profile(
+        &mut self,
+        id: &str,
+        definition: &LoadedDefinition,
+        workspace: &Path,
+        profile: &str,
+    ) -> Result<String> {
         // Reuse the exact public command's workflow syntax.
         Request::try_from(Command::Start {
             v: 1,
@@ -301,7 +322,7 @@ impl Integration {
         let bundle = Bundle {
             definition: frozen,
             workspace: workspace.canonicalize().map_err(|_| Error::Workspace)?,
-            profile: "read_only_v1".into(),
+            profile: profile.into(),
         };
         bundle.loaded()?;
         if !bundle.workspace.is_dir() {
@@ -314,6 +335,17 @@ impl Integration {
         ))?;
         Bundle::read(&self.store.connection, id, &revision)?;
         Ok(revision)
+    }
+    pub(crate) fn catalog_profile(
+        &self,
+        caller: &Caller,
+        workflow: &str,
+        revision: &str,
+    ) -> Result<String> {
+        self.store.consistent_read(|store| {
+            caller.check(&store.connection, Some((workflow, revision)))?;
+            Ok(Bundle::read(&store.connection, workflow, revision)?.profile)
+        })
     }
     pub fn create_principal(&mut self) -> Result<(String, Credential)> {
         self.create_principal_with_state(true)
@@ -543,7 +575,11 @@ fn credential_hash(salt: &str, token: &[u8; 32]) -> String {
     input.extend_from_slice(token);
     event::digest(&input)
 }
-fn read_view(connection: &Connection, caller: &Caller, operation: &str) -> Result<OperationView> {
+pub(crate) fn read_view(
+    connection: &Connection,
+    caller: &Caller,
+    operation: &str,
+) -> Result<OperationView> {
     type ViewRow = (String, String, String, String, i64, String);
     let row:Option<ViewRow>=sql(connection.query_row("SELECT o.flow_id,o.workflow_id,o.revision,f.status,c.epoch,c.phase FROM integration_operations o JOIN flow_instances f ON f.id=o.flow_id JOIN integration_controllers c ON c.operation_id=o.operation_id WHERE o.operation_id=?1 AND o.principal_id=?2",params![operation,caller.principal],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional())?;
     let (flow_id, workflow, revision, status, controller_epoch, controller_phase) =

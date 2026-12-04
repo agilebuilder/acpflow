@@ -85,6 +85,72 @@ fn control(request: &HumanRequest, kind: &str, payload: Value) -> NewEvent {
     }
 }
 
+pub(crate) struct DecisionBinding<'a> {
+    pub flow: &'a str,
+    pub kind: &'a str,
+    pub generation: u32,
+}
+struct Vote<'a> {
+    approved: bool,
+    comment: &'a str,
+    hash: String,
+}
+fn decision_event(request: &HumanRequest, flow: String, vote: &Vote<'_>) -> NewEvent {
+    let mut new = control(
+        request,
+        "HumanInput",
+        json!({"request_id":request.request_id,"approved":vote.approved,"decision_hash":vote.hash,"has_comment":!vote.comment.is_empty()}),
+    );
+    new.flow_instance_id = flow;
+    new
+}
+fn check_binding(
+    request: &HumanRequest,
+    node: &crate::store::NodeInstance,
+    binding: &DecisionBinding<'_>,
+) -> Result<()> {
+    if node.flow_instance_id != binding.flow
+        || request.kind != binding.kind
+        || request.generation != binding.generation
+        || request.node_instance_id != node.id
+        || request.attempt != node.attempt
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+fn project_decision(
+    tx: &Connection,
+    event: &crate::event::Event,
+    request: &HumanRequest,
+    vote: &Vote<'_>,
+    binding: Option<&DecisionBinding<'_>>,
+) -> Result<bool> {
+    let current = get(tx, &request.request_id)?.ok_or(Error::Corrupt)?;
+    let node = get_node(tx, &request.node_instance_id)?;
+    let flow = get_flow(tx, &node.flow_instance_id)?;
+    if let Some(binding) = binding {
+        check_binding(&current, &node, binding)?;
+    }
+    if flow.status != crate::state::FlowStatus::WaitingHuman
+        || node.status != crate::state::NodeStatus::AwaitingHuman
+        || current.status != "pending"
+        || current.attempt != node.attempt
+    {
+        return Err(Error::Conflict);
+    }
+    sql(tx.execute("UPDATE human_requests SET status='decided',decision=?2,comment=?3,decision_hash=?4,decided_at=?5 WHERE request_id=?1",params![request.request_id,vote.approved,vote.comment,vote.hash,event.ts]))?;
+    sql(tx.execute(
+        "UPDATE node_instances SET status='running',last_event_seq=?2 WHERE id=?1",
+        params![node.id, event.seq],
+    ))?;
+    sql(tx.execute(
+        "UPDATE flow_instances SET status='running' WHERE id=?1",
+        [flow.id],
+    ))?;
+    Ok(false)
+}
+
 impl Store {
     pub fn human_request(&self, id: &str) -> Result<Option<HumanRequest>> {
         get(&self.connection, id)
@@ -225,22 +291,66 @@ impl Store {
                 Err(Error::Conflict)
             };
         }
-        let mut new = control(
-            &request,
-            "HumanInput",
-            json!({"request_id":request.request_id,"approved":approved,"decision_hash":hash,"has_comment":!comment.is_empty()}),
-        );
-        new.flow_instance_id = instance.flow_instance_id;
-        self.apply(new,None,|tx,event|{
-            let current=get(tx,&request.request_id)?.ok_or(Error::Corrupt)?;
-            let node=get_node(tx,node)?;
-            let flow=get_flow(tx,&node.flow_instance_id)?;
-            if flow.status!=crate::state::FlowStatus::WaitingHuman || node.status!=crate::state::NodeStatus::AwaitingHuman || current.status!="pending" || current.attempt!=node.attempt {return Err(Error::Conflict);}
-            sql(tx.execute("UPDATE human_requests SET status='decided',decision=?2,comment=?3,decision_hash=?4,decided_at=?5 WHERE request_id=?1",params![request.request_id,approved,comment,hash,event.ts]))?;
-            sql(tx.execute("UPDATE node_instances SET status='running',last_event_seq=?2 WHERE id=?1",params![node.id,event.seq]))?;
-            sql(tx.execute("UPDATE flow_instances SET status='running' WHERE id=?1",[flow.id]))?;
-            Ok(false)
+        let vote = Vote {
+            approved,
+            comment,
+            hash,
+        };
+        let new = decision_event(&request, instance.flow_instance_id, &vote);
+        self.apply(new, None, |tx, event| {
+            project_decision(tx, event, &request, &vote, None)
         })
+    }
+
+    /// Typed integration decision. Identity/kind/generation are read again in
+    /// the same write transaction, including an idempotent event lookup. The
+    /// connection-private controller guard is enforced by apply_events/triggers.
+    #[cfg(feature = "integration")]
+    pub(crate) fn decide_bound(
+        &mut self,
+        node: &str,
+        id: &str,
+        approved: bool,
+        comment: &str,
+        binding: DecisionBinding<'_>,
+    ) -> Result<ApplyOutcome> {
+        if comment.len() > 4096 {
+            return Err(Error::Configuration);
+        }
+        crate::recovery::scan(self)?;
+        let vote = Vote {
+            approved,
+            comment,
+            hash: event::digest(event::canonical_encode(&(approved, comment))?.as_bytes()),
+        };
+        let planned = std::cell::RefCell::new(None::<HumanRequest>);
+        self.apply_events(
+            |tx| {
+                let current = get(tx, id)?.ok_or(Error::Conflict)?;
+                let node = get_node(tx, node)?;
+                check_binding(&current, &node, &binding)?;
+                if current
+                    .decision_hash
+                    .as_ref()
+                    .is_some_and(|hash| hash != &vote.hash)
+                {
+                    return Err(Error::Conflict);
+                }
+                let new = decision_event(&current, node.flow_instance_id, &vote);
+                *planned.borrow_mut() = Some(current);
+                Ok(vec![new])
+            },
+            None,
+            |tx, events| {
+                project_decision(
+                    tx,
+                    &events[0],
+                    planned.borrow().as_ref().ok_or(Error::Corrupt)?,
+                    &vote,
+                    Some(&binding),
+                )
+            },
+        )
     }
 
     /// Explicit local details view; no observer/event is emitted by a read.

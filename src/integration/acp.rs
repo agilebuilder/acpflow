@@ -273,6 +273,13 @@ async fn turn(adapter: Arc<Adapter>, request: PromptRequest) -> Result<PromptRes
         }
         let mut slot = session.slot.lock().map_err(unavailable)?;
         let mut api = session.api.lock().map_err(unavailable)?;
+        if api
+            .catalog_profile(&session.caller, workflow, revision)
+            .map_err(start_error)?
+            != "read_only_v1"
+        {
+            return Err(error(-32012));
+        }
         if slot.active && slot.fingerprint.as_deref() != Some(&fingerprint) {
             return Err(error(-32010));
         }
