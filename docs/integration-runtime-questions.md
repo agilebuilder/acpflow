@@ -74,3 +74,24 @@ own writes; Control's separate guarded transactions do not become a complete
 observer transcript. Use authenticated Store history/scoped projections for
 durable facts, and publish the resulting current view after a control command.
 See [storage](integration-question-storage.md) and [private commitments](integration-question-records.md).
+
+## Opt-in outer form carrier prerequisite
+
+`Wire::with_questions()` admits session-scoped native `elicitation/create` forms
+in addition to the existing once-only permissions. `Wire::new()` stays response
+only; `Wire::with_permissions()` still refuses forms. This is transport plumbing,
+not a serving/profile admission capability or a durable decision authority.
+
+The carrier validates the original raw reply before SDK schema conversion:
+duplicate keys, unknown schema keywords, unsupported types, undeclared answer
+fields, invalid enum values, oversized or sensitive-pattern content refuse with
+a fixed machine error. Only accept carries schema-valid content; decline/cancel
+must carry no content. Peer metadata/error bodies are not forwarded. The live
+controller still must enforce current known-value and frozen-source checks.
+
+Forms and permissions share the existing32 total in/out request slots and1MiB
+outstanding native-request byte budget, charged through a matching reply.
+Unknown/duplicate replies have no decision effect. Explicit session cancellation
+still bypasses a full SDK ledger. The carrier closing, timing out or losing a
+responder does not manufacture a durable question outcome, tool grant or closure
+certificate. Actual outer serving/owned-browser mapping remains a separate gate.

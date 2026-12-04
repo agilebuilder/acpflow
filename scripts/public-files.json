@@ -242,6 +242,8 @@
     "tests/m3_question_storage_independent.rs",
     "tests/m3_question_validation.rs",
     "tests/m3_question_validation_independent.rs",
+    "tests/m3_question_wire.rs",
+    "tests/m3_question_wire_independent.rs",
     "tests/m3_replay.rs",
     "tests/m3_request.rs",
     "tests/m3_request_independent.rs",

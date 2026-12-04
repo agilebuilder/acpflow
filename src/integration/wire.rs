@@ -2,8 +2,8 @@
 //!
 //! This is transport policy, not caller authority or controller recovery. The
 //! owner must quarantine its controllers on every return from `run`. Only SDK
-//! responses may use the default channel; an explicit permission-only constructor
-//! additionally admits bounded native permission RPCs, never general host IO.
+//! responses may use the default channel. Explicit constructors additionally
+//! admit bounded native permissions/forms, never general host IO.
 //! Projected notifications use `EventSink` to preserve event backpressure.
 use agent_client_protocol::{
     Channel, RawJsonRpcMessage, TransportFrame,
@@ -28,8 +28,12 @@ pub const MAX_EVENTS: usize = 256;
 pub const MAX_REQUESTS: usize = 32;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+enum OfferedKind {
+    Permission(BTreeSet<String>),
+    Question(Box<super::question::QuestionSchema>),
+}
 struct Offered {
-    options: BTreeSet<String>,
+    kind: OfferedKind,
     bytes: usize,
 }
 #[derive(Default)]
@@ -122,6 +126,7 @@ pub struct Wire {
     events: mpsc::Receiver<Queued>,
     sink: EventSink,
     permissions: bool,
+    questions: bool,
 }
 struct CloseOnDrop(CancellationToken);
 impl Drop for CloseOnDrop {
@@ -132,15 +137,20 @@ impl Drop for CloseOnDrop {
 impl Wire {
     /// Return the SDK endpoint, bounded projection sink and one-shot IO owner.
     pub fn new() -> (Channel, EventSink, Self) {
-        Self::configured(false)
+        Self::configured(false, false)
     }
     /// Transport capability only. Owners must authenticate and bind each RPC
     /// to a current durable permission, and bound SDK publication before send.
-    /// The default ACP entry point does not select this constructor yet.
     pub fn with_permissions() -> (Channel, EventSink, Self) {
-        Self::configured(true)
+        Self::configured(true, false)
     }
-    fn configured(permissions: bool) -> (Channel, EventSink, Self) {
+    /// Native forms are transport-only: the controller must separately bind the
+    /// current caller, operation, epoch, generation and frozen declaration.
+    /// No serving entry point selects this constructor until its own gate passes.
+    pub fn with_questions() -> (Channel, EventSink, Self) {
+        Self::configured(true, true)
+    }
+    fn configured(permissions: bool, questions: bool) -> (Channel, EventSink, Self) {
         let (sdk, peer) = Channel::duplex();
         let (queue, events) = mpsc::channel(MAX_EVENTS);
         let sink = EventSink {
@@ -157,6 +167,7 @@ impl Wire {
                 events,
                 sink,
                 permissions,
+                questions,
             },
         )
     }
@@ -174,6 +185,7 @@ impl Wire {
             mut events,
             sink,
             permissions,
+            questions,
         } = self;
         let _close_on_drop = CloseOnDrop(sink.closed.clone());
         let (mut sdk_out, sdk_in) = peer.into_parts();
@@ -204,6 +216,23 @@ impl Wire {
                     let frame = match serde_json::from_slice::<RawJsonRpcMessage>(&line) {
                         Ok(v) => v,
                         Err(_) => return Disconnect::InvalidFrame,
+                    };
+                    // Keep raw form replies until duplicate-key validation, before
+                    // the pinned SDK can normalize content or unknown annotations.
+                    let raw_question = if let RawJsonRpcMessage::Response(ref reply) = frame {
+                        let key = serde_json::to_string(reply.id()).unwrap_or_default();
+                        let ids = pending.lock().unwrap_or_else(|p| p.into_inner());
+                        if ids
+                            .outgoing
+                            .get(&key)
+                            .is_some_and(|o| matches!(o.kind, OfferedKind::Question(_)))
+                        {
+                            Some(super::question::raw_value(&line, MAX_BYTES).ok())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     };
                     line.clear();
                     match frame {
@@ -262,7 +291,14 @@ impl Wire {
                                     Ok(v) => v,
                                     Err(_) => return Disconnect::InvalidFrame,
                                 };
-                            let clean = permission_response(value, &offered.options);
+                            let clean = match offered.kind {
+                                OfferedKind::Permission(options) => {
+                                    permission_response(value, &options)
+                                }
+                                OfferedKind::Question(schema) => {
+                                    question_response(raw_question.flatten(), &schema, &value["id"])
+                                }
+                            };
                             if sdk_in
                                 .unbounded_send(TransportFrame::Single(clean))
                                 .is_err()
@@ -287,12 +323,17 @@ impl Wire {
                     frame = sdk_out.next() => {
                         let Some(TransportFrame::Single(frame)) = frame else { return Disconnect::InvalidSdkOutput; };
                         if let RawJsonRpcMessage::Request(request) = frame {
-                            if !permissions || request.method.as_ref() != "session/request_permission" {return Disconnect::InvalidSdkOutput;}
+                            let method = request.method.to_string();
                             let value = match serde_json::to_value(RawJsonRpcMessage::Request(request)) { Ok(v)=>v, Err(_)=>return Disconnect::InvalidSdkOutput };
-                            let typed: RequestPermissionRequest = match serde_json::from_value(value["params"].clone()) {Ok(v)=>v,Err(_)=>return Disconnect::InvalidSdkOutput};
-                            if typed.options.is_empty() || typed.options.len()>2 || typed.options.iter().any(|o|!matches!(o.kind,PermissionOptionKind::AllowOnce|PermissionOptionKind::RejectOnce)) {return Disconnect::InvalidSdkOutput;}
-                            let options: BTreeSet<_> = typed.options.iter().map(|o|o.option_id.to_string()).collect();
-                            if options.len()!=typed.options.len() || options.iter().any(|id|id.is_empty()) {return Disconnect::InvalidSdkOutput;}
+                            let kind = if permissions && method == "session/request_permission" {
+                                let typed: RequestPermissionRequest = match serde_json::from_value(value["params"].clone()) {Ok(v)=>v,Err(_)=>return Disconnect::InvalidSdkOutput};
+                                if typed.options.is_empty() || typed.options.len()>2 || typed.options.iter().any(|o|!matches!(o.kind,PermissionOptionKind::AllowOnce|PermissionOptionKind::RejectOnce)) {return Disconnect::InvalidSdkOutput;}
+                                let options: BTreeSet<_> = typed.options.iter().map(|o|o.option_id.to_string()).collect();
+                                if options.len()!=typed.options.len() || options.iter().any(|id|id.is_empty()) {return Disconnect::InvalidSdkOutput;}
+                                OfferedKind::Permission(options)
+                            } else if questions && method == "elicitation/create" {
+                                match question_offer(&value["params"]) { Some(schema)=>OfferedKind::Question(Box::new(schema)), None=>return Disconnect::InvalidSdkOutput }
+                            } else { return Disconnect::InvalidSdkOutput; };
                             let key = match serde_json::to_string(&value["id"]) {Ok(v)=>v,Err(_)=>return Disconnect::InvalidSdkOutput};
                             let mut bytes = match serde_json::to_vec(&value) { Ok(v)=>v,Err(_)=>return Disconnect::InvalidSdkOutput };bytes.push(b'\n');
                             if bytes.len()>MAX_BYTES {return Disconnect::OutputTooLarge;}
@@ -301,7 +342,7 @@ impl Wire {
                                 if ids.outgoing.contains_key(&key) {return Disconnect::InvalidSdkOutput;}
                                 if ids.full() {return Disconnect::InflightLimit;}
                                 if ids.bytes+bytes.len()>MAX_BYTES {return Disconnect::OutputTooLarge;}
-                                ids.bytes+=bytes.len();ids.outgoing.insert(key,Offered{options,bytes:bytes.len()});
+                                ids.bytes+=bytes.len();ids.outgoing.insert(key,Offered{kind,bytes:bytes.len()});
                             }
                             if write_line(&mut output,&bytes).await.is_err() {return Disconnect::Io;}
                             continue;
@@ -332,6 +373,65 @@ impl Wire {
         sink.closed.cancel();
         result
     }
+}
+
+fn question_offer(value: &serde_json::Value) -> Option<super::question::QuestionSchema> {
+    let object = value.as_object()?;
+    if object.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "mode" | "sessionId" | "toolCallId" | "message" | "requestedSchema" | "_meta"
+        )
+    }) || value["mode"] != "form"
+        || value["sessionId"].as_str().is_none_or(|s| s.is_empty())
+        || value
+            .get("toolCallId")
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+    {
+        return None;
+    }
+    let message = value["message"].as_str()?;
+    if message.len() > MAX_BYTES
+        || super::question::sensitive(&serde_json::Value::String(message.into()), &[])
+    {
+        return None;
+    }
+    super::question::QuestionSchema::new(&value["requestedSchema"], &[]).ok()
+}
+fn question_response(
+    value: Option<serde_json::Value>,
+    schema: &super::question::QuestionSchema,
+    id: &serde_json::Value,
+) -> RawJsonRpcMessage {
+    let clean = value.and_then(|v| {
+        if v.get("error").is_some() {
+            return None;
+        }
+        let result = v.get("result")?.as_object()?;
+        if result
+            .keys()
+            .any(|k| !matches!(k.as_str(), "action" | "content" | "_meta"))
+        {
+            return None;
+        }
+        match result.get("action")?.as_str()? {
+            "accept" => {
+                let data = result.get("content")?;
+                schema.validate_answer(data, &[]).ok()?;
+                Some(serde_json::json!({"action":"accept","content":data}))
+            }
+            action @ ("decline" | "cancel") if !result.contains_key("content") => {
+                Some(serde_json::json!({"action":action}))
+            }
+            _ => None,
+        }
+    });
+    let frame = if let Some(result) = clean {
+        serde_json::json!({"jsonrpc":"2.0","id":id,"result":result})
+    } else {
+        serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"request_failed"}})
+    };
+    serde_json::from_value(frame).expect("fixed typed form response")
 }
 
 fn permission_response(value: serde_json::Value, offered: &BTreeSet<String>) -> RawJsonRpcMessage {
