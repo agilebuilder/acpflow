@@ -29,6 +29,14 @@ pub fn command(name: &str, args: &[OsString]) -> Result<serde_json::Value> {
             .ok_or(Error::Configuration)
     };
     match name {
+        "guard-upgrade" => {
+            let database = path("--db")?;
+            let backup = path("--backup")?;
+            if !flags.is_empty() {
+                return Err(Error::Configuration);
+            }
+            Ok(serde_json::json!({"guardFormat":super::upgrade::guard2(&database,&backup)?}))
+        }
         "private-dir" => {
             let directory = path("--path")?;
             if !flags.is_empty() {

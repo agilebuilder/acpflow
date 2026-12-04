@@ -153,6 +153,19 @@ impl PrivateFile {
         }
         self.directory.write(&self.name, bytes, replace)
     }
+    /// Internal SQLite-backup destination only. Pin a newly created protected
+    /// empty file before SQLite grows it; ordinary key reads/writes stay bounded.
+    #[cfg(feature = "integration")]
+    pub(crate) fn pin_empty_database(&self, lock: &OperationLock<'_>) -> Result<File> {
+        if !std::ptr::eq(lock.owner, self) {
+            return Err(Unavailable);
+        }
+        let file = self.directory.open_file(&self.name, false)?;
+        if file.metadata().map_err(|_| Unavailable)?.len() != 0 {
+            return Err(Unavailable);
+        }
+        Ok(file)
+    }
 }
 
 /// Empty process-lifetime metadata, not a key-file capability. Workflow DBs may

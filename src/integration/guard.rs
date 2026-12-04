@@ -79,6 +79,7 @@ pub(crate) fn register(connection: &Connection) -> Result<Context> {
                 && ctx.get::<String>(9)? == authority.installation)
         },
     ))?;
+    super::guard2::register(connection)?;
     Ok(state)
 }
 pub(crate) fn call(flow: &str) -> String {
@@ -86,7 +87,7 @@ pub(crate) fn call(flow: &str) -> String {
         "COALESCE((SELECT acpflow_controller(o.principal_id,COALESCE(c.session_id,''),o.operation_id,o.flow_id,COALESCE(c.epoch,0),COALESCE(c.phase,''),COALESCE(p.enabled,0),COALESCE(s.phase,''),EXISTS(SELECT 1 FROM integration_scopes z WHERE z.principal_id=o.principal_id AND z.workflow_id=o.workflow_id AND z.revision=o.revision),(SELECT installation_id FROM integration_installation WHERE singleton=1)) FROM integration_operations o LEFT JOIN integration_controllers c ON c.operation_id=o.operation_id AND c.principal_id=o.principal_id LEFT JOIN integration_principals p ON p.principal_id=o.principal_id LEFT JOIN integration_sessions s ON s.session_id=c.session_id AND s.principal_id=o.principal_id WHERE o.flow_id={flow}),1)"
     )
 }
-fn triggers() -> Vec<(String, String)> {
+pub(super) fn triggers() -> Vec<(String, String)> {
     let mut result = vec![];
     for (name, table, timing, flow, condition) in [
         (
@@ -165,6 +166,13 @@ fn triggers() -> Vec<(String, String)> {
 pub(crate) fn installed(connection: &Connection) -> Result<bool> {
     sql(connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_guard_format')",[],|r|r.get(0)))
 }
+pub(crate) fn version(connection: &Connection) -> Result<i64> {
+    sql(connection.query_row(
+        "SELECT version FROM integration_guard_format WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    ))
+}
 pub(crate) fn verify(connection: &Connection) -> Result<()> {
     if !installed(connection)? {
         return Err(Error::Transition);
@@ -174,6 +182,9 @@ pub(crate) fn verify(connection: &Connection) -> Result<()> {
         [],
         |r| r.get(0),
     ))?;
+    if version == 2 {
+        return super::guard2::verify(connection);
+    }
     if version != 1 {
         return Err(Error::Corrupt);
     }
@@ -202,6 +213,26 @@ pub(crate) fn install(connection: &Connection) -> Result<()> {
     verify(connection)
 }
 pub(crate) fn check(connection: &Connection, flow: &str) -> Result<()> {
+    let version: i64 = sql(connection.query_row(
+        "SELECT version FROM integration_guard_format WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    ))?;
+    if version == 2 {
+        let allowed: bool = sql(connection.query_row(
+            &format!("SELECT {}", super::guard2::call("?1")),
+            [flow],
+            |r| r.get(0),
+        ))?;
+        return if allowed {
+            Ok(())
+        } else {
+            Err(Error::PermissionDenied)
+        };
+    }
+    if version != 1 {
+        return Err(Error::Corrupt);
+    }
     let allowed: bool =
         sql(connection.query_row(&format!("SELECT {}", call("?1")), [flow], |r| r.get(0)))?;
     if allowed {

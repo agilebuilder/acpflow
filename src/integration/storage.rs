@@ -113,6 +113,9 @@ impl Store {
         if version == 10 {
             sql(tx.execute_batch(super::question_storage::MIGRATION))?;
             super::question_storage::install(&tx)?;
+            if super::guard::version(&tx)? == 2 {
+                super::guard2::install_table_gates(&tx)?;
+            }
         }
         preflight(&tx)?;
         sql(tx.commit())?;

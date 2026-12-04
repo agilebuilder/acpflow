@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub(crate) const MIGRATION: &str = include_str!("../../migrations/011_integration_questions.sql");
-fn triggers() -> Vec<(String, String)> {
+fn triggers(format: i64) -> Vec<(String, String)> {
     let mut result = vec![];
     for (table, flow) in [
         (
@@ -34,10 +34,21 @@ fn triggers() -> Vec<(String, String)> {
         for timing in ["INSERT", "UPDATE", "DELETE"] {
             let name = format!("{table}_guard_{}", timing.to_ascii_lowercase());
             let flow = flow.replace("{row}", if timing == "INSERT" { "NEW" } else { "OLD" });
-            let owned = format!(
-                "EXISTS(SELECT 1 FROM integration_operations o JOIN integration_catalog c ON c.workflow_id=o.workflow_id AND c.revision=o.revision WHERE o.flow_id={flow} AND json_extract(c.bundle,'$.profile')='interactive_v1')"
-            );
-            result.push((name.clone(),format!("CREATE TRIGGER {name} BEFORE {timing} ON {table} BEGIN SELECT CASE WHEN NOT ({owned} AND {}=1) THEN RAISE(ABORT,'integration authority required') END; END",guard::call(&flow))));
+            let owned = if format == 2 {
+                format!(
+                    "EXISTS(SELECT 1 FROM integration_operations o JOIN integration_catalog c ON c.workflow_id=o.workflow_id AND c.revision=o.revision WHERE o.flow_id={} AND json_extract(c.bundle,'$.profile')='interactive_v1')",
+                    super::guard2::root(&flow)
+                )
+            } else {
+                format!(
+                    "EXISTS(SELECT 1 FROM integration_operations o JOIN integration_catalog c ON c.workflow_id=o.workflow_id AND c.revision=o.revision WHERE o.flow_id={flow} AND json_extract(c.bundle,'$.profile')='interactive_v1')"
+                )
+            };
+            if format == 2 {
+                result.push((name.clone(),format!("CREATE TRIGGER {name} BEFORE {timing} ON {table} BEGIN SELECT CASE WHEN ({owned}) IS NOT 1 OR {} IS NOT 1 THEN RAISE(ABORT,'integration authority required') END; END",super::guard2::call(&flow))));
+            } else {
+                result.push((name.clone(),format!("CREATE TRIGGER {name} BEFORE {timing} ON {table} BEGIN SELECT CASE WHEN NOT ({owned} AND {}=1) THEN RAISE(ABORT,'integration authority required') END; END",guard::call(&flow))));
+            }
         }
     }
     for (table, columns) in [
@@ -64,7 +75,22 @@ fn triggers() -> Vec<(String, String)> {
     result
 }
 pub(crate) fn install(db: &Connection) -> Result<()> {
-    for (_, statement) in triggers() {
+    for (_, statement) in triggers(guard::version(db)?) {
+        sql(db.execute_batch(&statement))?;
+    }
+    Ok(())
+}
+pub(super) fn upgrade_guard2(db: &Connection) -> Result<()> {
+    for (name, _) in triggers(1)
+        .into_iter()
+        .filter(|(name, _)| name.contains("_guard_"))
+    {
+        sql(db.execute_batch(&format!("DROP TRIGGER {name}")))?;
+    }
+    for (_, statement) in triggers(2)
+        .into_iter()
+        .filter(|(name, _)| name.contains("_guard_"))
+    {
         sql(db.execute_batch(&statement))?;
     }
     Ok(())
@@ -87,7 +113,7 @@ fn verify_schema(db: &Connection) -> Result<()> {
             return Err(Error::Corrupt);
         }
     }
-    for (name, expected) in triggers() {
+    for (name, expected) in triggers(guard::version(db)?) {
         let actual: Option<String> = sql(db
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
@@ -105,6 +131,22 @@ pub(crate) fn owned(db: &Connection, node: &str) -> Result<bool> {
     let version: i32 = sql(db.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
     if version != 11 {
         return Ok(false);
+    }
+    if guard::version(db)? == 2 {
+        let flow: String = sql(db.query_row(
+            "SELECT flow_instance_id FROM node_instances WHERE id=?1",
+            [node],
+            |row| row.get(0),
+        ))?;
+        let valid: bool = sql(db.query_row(
+            &format!("SELECT {}", super::guard2::valid("?1")),
+            [&flow],
+            |row| row.get(0),
+        ))?;
+        if !valid {
+            return Err(Error::Corrupt);
+        }
+        return sql(db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM integration_operations o JOIN integration_catalog c ON c.workflow_id=o.workflow_id AND c.revision=o.revision WHERE o.flow_id={} AND json_extract(c.bundle,'$.profile')='interactive_v1')",super::guard2::root("?1")),[&flow],|row|row.get(0)));
     }
     sql(db.query_row("SELECT EXISTS(SELECT 1 FROM node_instances n JOIN integration_operations o ON o.flow_id=n.flow_instance_id JOIN integration_catalog c ON c.workflow_id=o.workflow_id AND c.revision=o.revision WHERE n.id=?1 AND json_extract(c.bundle,'$.profile')='interactive_v1')",[node],|r|r.get(0)))
 }

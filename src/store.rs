@@ -816,13 +816,18 @@ impl Store {
                 crate::integration::guard::check(&self.connection, id)?;
             }
         }
+        Self::maintenance_lock(&self.path, id)
+    }
+    /// Private pure-OS lock in the exact driver namespace. Maintenance callers
+    /// get no controller, mutation authority, epoch or Vault capability.
+    pub(crate) fn maintenance_lock(path: &Path, id: &str) -> Result<DriverLock> {
         if !id_valid(id) {
             return Err(Error::Transition);
         }
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let dir = parent
             .join("locks")
-            .join(event::digest(self.path.to_string_lossy().as_bytes()));
+            .join(event::digest(path.to_string_lossy().as_bytes()));
         std::fs::create_dir_all(&dir).map_err(|_| Error::Storage)?;
         let file = OpenOptions::new()
             .create(true)
