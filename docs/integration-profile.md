@@ -33,7 +33,7 @@ output omits its value. The file must not be checked into any repository.
 credential/verifier, revocation and catalog scope in an OS-read-only snapshot.
 It neither migrates/enables a DB nor creates a session. `connect` rechecks those
 facts and returns a server-created `(Integration, Caller)` session. Opening an
-existing integration DB uses no-create/read-write flags and verifies schema10
+existing integration DB uses no-create/read-write flags and verifies schema10/11 without upgrading
 on that same connection before returning; wrong/legacy DBs are not migrated.
 Missing or unsafe profiles fail closed instead of prompting/unlocking Vault.
 

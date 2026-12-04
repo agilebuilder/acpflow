@@ -14,7 +14,7 @@ pub(crate) fn preflight(connection: &Connection, writing: bool) -> Result<()> {
         return Err(Error::Corrupt);
     }
     #[cfg(feature = "integration")]
-    if version == 10 {
+    if version >= 10 {
         crate::integration::storage::preflight(connection)?;
     }
     if version == 0 {

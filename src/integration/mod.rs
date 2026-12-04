@@ -12,6 +12,8 @@ pub mod live;
 pub mod profile;
 pub mod question;
 pub mod question_record;
+pub(crate) mod question_storage;
+pub use question_storage::StoredQuestion;
 pub mod replay;
 pub mod request;
 pub(crate) mod storage;

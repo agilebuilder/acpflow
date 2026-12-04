@@ -42,6 +42,15 @@ pub(crate) fn preflight(connection: &Connection) -> Result<()> {
         super::guard::verify(connection)?;
     }
     super::admission::verify(connection)?;
+    let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+    if version == 11 {
+        super::question_storage::verify(connection)?;
+    } else {
+        let future:bool=sql(connection.query_row("SELECT EXISTS(SELECT 1 FROM event_log WHERE kind IN ('QuestionRequested','QuestionAnswered','QuestionResumed','QuestionConsumed'))",[],|r|r.get(0)))?;
+        if future {
+            return Err(Error::Corrupt);
+        }
+    }
     Ok(())
 }
 
@@ -56,6 +65,11 @@ impl Store {
         let version: i32 = sql(self
             .connection
             .query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+        if version == 11 {
+            preflight(&self.connection)?;
+            self.schema_version = 11;
+            return Ok(());
+        }
         if version != 9 && version != 10 {
             return Err(Error::Corrupt);
         }
@@ -79,6 +93,30 @@ impl Store {
         super::guard::install(&tx)?;
         sql(tx.commit())?;
         self.schema_version = 10;
+        Ok(())
+    }
+    /// Separate trusted operator opt-in. Normal integration setup remains10.
+    pub fn enable_integration_questions(&mut self) -> Result<()> {
+        if sql(self.connection.is_readonly("main"))? {
+            return Err(Error::Storage);
+        }
+        self.verify_chain()?;
+        let tx = sql(self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let version: i32 = sql(tx.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+        if !matches!(version, 10 | 11) {
+            return Err(Error::Transition);
+        }
+        preflight(&tx)?;
+        super::guard::verify(&tx)?;
+        if version == 10 {
+            sql(tx.execute_batch(super::question_storage::MIGRATION))?;
+            super::question_storage::install(&tx)?;
+        }
+        preflight(&tx)?;
+        sql(tx.commit())?;
+        self.schema_version = 11;
         Ok(())
     }
 }

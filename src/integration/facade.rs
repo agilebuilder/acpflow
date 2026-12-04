@@ -32,6 +32,8 @@ pub(crate) struct Bundle {
     pub definition: FrozenDefinition,
     pub workspace: PathBuf,
     pub(crate) profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) questions: Option<Value>,
 }
 impl Bundle {
     pub(crate) fn read(connection: &Connection, workflow: &str, revision: &str) -> Result<Self> {
@@ -43,8 +45,13 @@ impl Bundle {
         let bundle: Self = serde_json::from_str(&raw).map_err(|_| Error::Corrupt)?;
         if !matches!(
             bundle.profile.as_str(),
-            "read_only_v1" | "approval_v1" | "permission_v1"
+            "read_only_v1" | "approval_v1" | "permission_v1" | "interactive_v1"
         ) || bundle.revision()? != revision
+        {
+            return Err(Error::Corrupt);
+        }
+        if bundle.profile == "interactive_v1"
+            && sql(connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)))? != 11
         {
             return Err(Error::Corrupt);
         }
@@ -56,6 +63,15 @@ impl Bundle {
     }
     fn loaded(&self) -> Result<LoadedDefinition> {
         let loaded = LoadedDefinition::from_frozen(self.definition.clone())?;
+        match (self.profile.as_str(), &self.questions) {
+            ("interactive_v1", Some(value)) => {
+                super::question::QuestionPolicy::parse(event::encode(value)?.as_bytes())
+                    .and_then(|policy| policy.validate_nodes(&loaded))
+                    .map_err(|_| Error::Corrupt)?;
+            }
+            ("interactive_v1", None) | (_, Some(_)) => return Err(Error::Corrupt),
+            _ => {}
+        }
         if loaded.definition.loop_region.is_some()
             || loaded.definition.nodes.iter().any(|node| match node {
                 Node::Agent(a) => {
@@ -64,9 +80,10 @@ impl Bundle {
                         || matches!(a.permission, Permission::AutoApprove)
                 }
                 Node::Code(c) => !c.secrets.is_empty(),
-                Node::Approval(_) => {
-                    !matches!(self.profile.as_str(), "approval_v1" | "permission_v1")
-                }
+                Node::Approval(_) => !matches!(
+                    self.profile.as_str(),
+                    "approval_v1" | "permission_v1" | "interactive_v1"
+                ),
                 Node::Gate(_) => false,
             })
         {
@@ -349,12 +366,44 @@ impl Integration {
     ) -> Result<String> {
         self.register_profile(id, definition, workspace, "permission_v1")
     }
+    /// Trusted question policy registration after explicit schema11 opt-in.
+    pub fn register_interactive_workflow(
+        &mut self,
+        id: &str,
+        definition: &LoadedDefinition,
+        workspace: &Path,
+        questions: &super::question::QuestionPolicy,
+    ) -> Result<String> {
+        if self.store.schema_version != 11 {
+            return Err(Error::Transition);
+        }
+        questions
+            .validate_nodes(definition)
+            .map_err(|_| Error::Configuration)?;
+        self.register_profile_questions(
+            id,
+            definition,
+            workspace,
+            "interactive_v1",
+            Some(serde_json::to_value(questions).map_err(|_| Error::Configuration)?),
+        )
+    }
     fn register_profile(
         &mut self,
         id: &str,
         definition: &LoadedDefinition,
         workspace: &Path,
         profile: &str,
+    ) -> Result<String> {
+        self.register_profile_questions(id, definition, workspace, profile, None)
+    }
+    fn register_profile_questions(
+        &mut self,
+        id: &str,
+        definition: &LoadedDefinition,
+        workspace: &Path,
+        profile: &str,
+        questions: Option<Value>,
     ) -> Result<String> {
         // Reuse the exact public command's workflow syntax.
         Request::try_from(Command::Start {
@@ -367,7 +416,7 @@ impl Integration {
         .map_err(|_| Error::Transition)?;
         let mut frozen = definition.freeze();
         frozen.execution_policy = Some(ExecutionPolicy {
-            permission_policy: if profile == "permission_v1" {
+            permission_policy: if matches!(profile, "permission_v1" | "interactive_v1") {
                 crate::permission::PermissionPolicy::Host
             } else {
                 crate::permission::PermissionPolicy::Human
@@ -378,6 +427,7 @@ impl Integration {
             definition: frozen,
             workspace: workspace.canonicalize().map_err(|_| Error::Workspace)?,
             profile: profile.into(),
+            questions,
         };
         bundle.loaded()?;
         if !bundle.workspace.is_dir() {
@@ -543,7 +593,7 @@ impl Integration {
             flow: flow.clone(),
             epoch: 1,
             live: AtomicBool::new(true),
-            tool_permissions: bundle.profile == "permission_v1",
+            tool_permissions: matches!(bundle.profile.as_str(), "permission_v1" | "interactive_v1"),
             callback_gate: Mutex::new(()),
             lock: Mutex::new(Some(self.store.lock_flow(&operation)?)),
         });

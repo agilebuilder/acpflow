@@ -6,7 +6,7 @@ use crate::{
     state::{ErrorClass, FlowStatus, NodeStatus},
 };
 #[cfg(feature = "integration")]
-pub(crate) const MAX_SCHEMA_VERSION: i32 = 10;
+pub(crate) const MAX_SCHEMA_VERSION: i32 = 11;
 #[cfg(not(feature = "integration"))]
 pub(crate) const MAX_SCHEMA_VERSION: i32 = 9;
 use fs2::FileExt;
@@ -177,7 +177,7 @@ pub(crate) fn verified_events(connection: &Connection, version: i32) -> Result<V
     }
 
     #[cfg(feature = "integration")]
-    if version == 10 {
+    if version >= 10 {
         crate::integration::storage::preflight(connection)?;
     }
     if version >= 8 {
@@ -529,6 +529,17 @@ pub(crate) fn append_uncommitted(
         "IntegrationDriverDetached" | "IntegrationDriverQuiescing" => {
             &["version", "operation_id", "controller_epoch", "reason"]
         }
+        #[cfg(feature = "integration")]
+        "QuestionRequested" | "QuestionAnswered" | "QuestionResumed" | "QuestionConsumed" => &[
+            "version",
+            "request_id",
+            "request_kind",
+            "generation",
+            "controller_epoch",
+            "record_commitment",
+            "outcome",
+            "has_data",
+        ],
         "HumanRequested" => &["request_id", "request_hash", "request_kind", "generation"],
         "HumanInput" => &["request_id", "approved", "decision_hash", "has_comment"],
         "HumanResumed" | "PermissionConsumed" => &["request_id"],
@@ -633,7 +644,7 @@ impl Store {
         sql(connection
             .execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;"))?;
         let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-        if version != 10 {
+        if !matches!(version, 10 | 11) {
             return Err(Error::Transition);
         }
         crate::code::compat::preflight(&connection, true)?;
@@ -645,7 +656,7 @@ impl Store {
             path: path.canonicalize().map_err(|_| Error::Storage)?,
             read_only: false,
             read_authentication: RefCell::default(),
-            schema_version: 10,
+            schema_version: version,
             agent_privacy: Default::default(),
             integration_context,
             #[cfg(feature = "test-hooks")]
@@ -779,7 +790,7 @@ impl Store {
         #[cfg(feature = "integration")]
         {
             crate::code::compat::preflight(&self.connection, true)?;
-            if self.schema_version == 10 {
+            if self.schema_version >= 10 {
                 crate::integration::guard::check(&self.connection, id)?;
             }
         }
@@ -990,7 +1001,7 @@ impl Store {
             if version != self.schema_version {
                 return Err(Error::Corrupt);
             }
-            if version == 10 {
+            if version >= 10 {
                 crate::integration::storage::preflight(&tx)?;
             }
         }
@@ -999,7 +1010,7 @@ impl Store {
             .map(|event| crate::agent_process::privacy::prepare(&tx, event, &self.agent_privacy))
             .collect::<Result<Vec<_>>>()?;
         #[cfg(feature = "integration")]
-        if self.schema_version == 10 {
+        if self.schema_version >= 10 {
             for event in &batch {
                 crate::integration::guard::check(&tx, &event.flow_instance_id)?;
             }
@@ -1056,6 +1067,16 @@ impl Store {
                 Err(Error::Conflict)
             };
         }
+        #[cfg(feature = "integration")]
+        if self.schema_version == 11 {
+            for new in &batch {
+                if new.kind == "NodeComplete" {
+                    let node =
+                        get_node(&tx, new.node_instance_id.as_deref().ok_or(Error::Corrupt)?)?;
+                    crate::integration::question_storage::ensure_free(&tx, &node.id, node.attempt)?;
+                }
+            }
+        }
         let events = batch
             .iter()
             .map(|new| append_uncommitted(&tx, new, create_secrets.as_deref()))
@@ -1065,6 +1086,12 @@ impl Store {
             hook(&tx);
         }
         let drive = project(&tx, &events)?;
+        #[cfg(feature = "integration")]
+        if self.schema_version == 11 {
+            for event in &events {
+                crate::integration::question_storage::invalidate(&tx, event)?;
+            }
+        }
         for event in &events {
             crate::outbox::enqueue(&tx, event)?;
             sql(tx.execute("UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1", params![event.flow_instance_id,event.seq,event.hash,event.ts]))?;

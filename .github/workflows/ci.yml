@@ -52,6 +52,8 @@ jobs:
         run: cargo +stable test --locked --features integration,test-hooks --test integration_wire --test m3_wire_independent --test integration_acp --test m3_acp_independent -- --test-threads=1
       - name: Required opt-in native permission carrier
         run: cargo +stable test --locked --features integration,test-hooks --test m3_permission_wire --test m3_permission_wire_independent -- --test-threads=1
+      - name: Required explicit question storage and interaction slots
+        run: cargo +stable test --locked --features integration,test-hooks --test m3_question_storage --test m3_question_storage_independent -- --test-threads=1
       - name: Required private question commitments
         run: cargo +stable test --locked --features integration,test-hooks --test m3_question_record --test m3_question_record_independent -- --test-threads=1
       - name: Required non-secret question validation

@@ -114,3 +114,9 @@ library prerequisite, not an enabled form or interactive storage capability.
 
 Private record primitives: [question commitments](integration-question-records.md).
 This foundation does not activate database persistence or native questions.
+
+Explicit trusted Rust storage: [question persistence and slots](integration-question-storage.md).
+Native question negotiation/forms and controller recovery remain disabled.
+
+Explicit trusted Rust storage: [question persistence and slots](integration-question-storage.md).
+Native question negotiation/forms and controller recovery remain disabled.

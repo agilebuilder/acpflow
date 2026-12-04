@@ -80,7 +80,7 @@ pub(crate) fn register(connection: &Connection) -> Result<Context> {
     ))?;
     Ok(state)
 }
-fn call(flow: &str) -> String {
+pub(crate) fn call(flow: &str) -> String {
     format!(
         "COALESCE((SELECT acpflow_controller(o.principal_id,COALESCE(c.session_id,''),o.operation_id,o.flow_id,COALESCE(c.epoch,0),COALESCE(c.phase,''),COALESCE(p.enabled,0),COALESCE(s.phase,''),EXISTS(SELECT 1 FROM integration_scopes z WHERE z.principal_id=o.principal_id AND z.workflow_id=o.workflow_id AND z.revision=o.revision),(SELECT installation_id FROM integration_installation WHERE singleton=1)) FROM integration_operations o LEFT JOIN integration_controllers c ON c.operation_id=o.operation_id AND c.principal_id=o.principal_id LEFT JOIN integration_principals p ON p.principal_id=o.principal_id LEFT JOIN integration_sessions s ON s.session_id=c.session_id AND s.principal_id=o.principal_id WHERE o.flow_id={flow}),1)"
     )

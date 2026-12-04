@@ -249,6 +249,38 @@ pub(crate) fn validate(
                 node.status = NodeStatus::Running;
                 flow_status = FlowStatus::Running;
             }
+            #[cfg(feature = "integration")]
+            "QuestionRequested" => {
+                if node.status != NodeStatus::Running
+                    || flow_status != FlowStatus::Running
+                    || cursor.as_deref() != Some(id)
+                    || event.event_id
+                        != format!(
+                            "{scoped}:{}",
+                            event.payload["request_id"].as_str().ok_or(Error::Corrupt)?
+                        )
+                {
+                    return Err(Error::Corrupt);
+                }
+                node.status = NodeStatus::AwaitingHuman;
+                flow_status = FlowStatus::WaitingHuman;
+            }
+            #[cfg(feature = "integration")]
+            "QuestionAnswered" => {
+                if node.status != NodeStatus::AwaitingHuman
+                    || flow_status != FlowStatus::WaitingHuman
+                    || cursor.as_deref() != Some(id)
+                    || event.event_id
+                        != format!(
+                            "{scoped}:{}",
+                            event.payload["request_id"].as_str().ok_or(Error::Corrupt)?
+                        )
+                {
+                    return Err(Error::Corrupt);
+                }
+                node.status = NodeStatus::Running;
+                flow_status = FlowStatus::Running;
+            }
             "NodeStart" => {
                 if event.event_id != scoped
                     || node.status != NodeStatus::Pending

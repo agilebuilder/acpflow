@@ -139,6 +139,15 @@ fn project_decision(
     {
         return Err(Error::Conflict);
     }
+    #[cfg(feature = "integration")]
+    crate::integration::question_storage::phase(
+        tx,
+        &request.node_instance_id,
+        request.attempt,
+        &request.kind,
+        &request.request_id,
+        request.generation,
+    )?;
     sql(tx.execute("UPDATE human_requests SET status='decided',decision=?2,comment=?3,decision_hash=?4,decided_at=?5 WHERE request_id=?1",params![request.request_id,vote.approved,vote.comment,vote.hash,event.ts]))?;
     sql(tx.execute(
         "UPDATE node_instances SET status='running',last_event_seq=?2 WHERE id=?1",
@@ -230,6 +239,8 @@ impl Store {
             if kind=="permission" {
                 sql(tx.execute("UPDATE human_requests SET status='superseded' WHERE node_instance_id=?1 AND attempt=?2 AND kind='permission' AND status='decided'",params![node,current.attempt]))?;
             }
+            #[cfg(feature = "integration")]
+            crate::integration::question_storage::claim(tx,node,current.attempt,kind,&id,generation)?;
             sql(tx.execute("INSERT INTO human_requests(request_id,node_instance_id,attempt,kind,generation,request_json,request_hash,status,requested_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8)",params![id,node,current.attempt,kind,generation,event::encode(details)?,request_hash,event.ts]))?;
             sql(tx.execute("UPDATE node_instances SET status='awaiting_human',last_event_seq=?2 WHERE id=?1",params![node,event.seq]))?;
             sql(tx.execute("UPDATE flow_instances SET status='waiting_human' WHERE id=?1",[flow.id]))?;
@@ -384,6 +395,17 @@ impl Store {
             {
                 return Err(Error::Transition);
             }
+            #[cfg(feature = "integration")]
+            if request.kind == "approval" {
+                crate::integration::question_storage::release(
+                    tx,
+                    &request.node_instance_id,
+                    request.attempt,
+                    &request.kind,
+                    &request.request_id,
+                    request.generation,
+                )?;
+            }
             Ok(false)
         })
     }
@@ -406,6 +428,15 @@ impl Store {
             {
                 return Err(Error::Conflict);
             }
+            #[cfg(feature = "integration")]
+            crate::integration::question_storage::release(
+                tx,
+                &current.node_instance_id,
+                current.attempt,
+                &current.kind,
+                &current.request_id,
+                current.generation,
+            )?;
             sql(tx.execute(
                 "UPDATE human_requests SET status='consumed' WHERE request_id=?1",
                 [&current.request_id],
@@ -444,13 +475,13 @@ impl Store {
                 elapsed = 0.0;
                 paused = false;
             }
-            if entry.kind == "HumanRequested" {
+            if matches!(entry.kind.as_str(), "HumanRequested" | "QuestionRequested") {
                 if !paused {
                     elapsed += (seconds(&entry.ts)? - seconds(&start)?).max(0.0);
                 }
                 paused = true;
             }
-            if entry.kind == "HumanResumed" {
+            if matches!(entry.kind.as_str(), "HumanResumed" | "QuestionResumed") {
                 start = entry.ts.clone();
                 paused = false;
             }

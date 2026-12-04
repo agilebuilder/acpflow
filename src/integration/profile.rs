@@ -223,7 +223,7 @@ impl LaunchProfile {
     }
     fn validate(&self) -> Result<()> {
         Store::with_read_only_snapshot(&self.material.database, |store| {
-            if store.schema_version != 10 {
+            if !matches!(store.schema_version, 10 | 11) {
                 return Err(Error::Configuration);
             }
             super::guard::verify(&store.connection)?;
