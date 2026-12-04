@@ -6,7 +6,9 @@ A Rust workflow engine for session-level ACP agents. Deterministic control belon
 
 ## Status
 
-The M1 engine and M2 engine stages 1.1–1.4 have historical local acceptance. This is a developer preview; current native qualifications and limitations are described in [verification](docs/verification.md). The outer product has separate canvas, execution dashboard, management console, scheduler and enterprise audit implementations; they are outside this engine crate and their final M2 acceptance remains open. Remote release qualification remains open; local acceptance does not certify an Actions build or every external runtime.
+M2 is closed for its independently accepted configuration matrix; this remains a developer preview. Native qualifications and limitations are described in [verification](docs/verification.md). The outer product's canvas, execution dashboard, management console, scheduler and enterprise audit are separate from this crate. Candidate qualification does not certify every Actions run or external runtime, and package publication remains disabled.
+
+M3 is in progress. The optional `integration` feature supplies an experimental caller-scoped Rust admission facade with immutable catalogs and guarded schema10 storage. See the [integration guide](docs/integration.md) for its exact limits. The ACP adapter/demo, sidecar/SDKs, MCP and active detach/recovery are not yet complete; metadata setup or command parsing does not enable those capabilities.
 
 Implemented: DAG execution, Agent/gate/approval/code nodes, frozen inputs, SQLite event history and recovery, permission policies, tracked outbox delivery, sandboxed JavaScript, bounded fan-out/loops, node-level failure handling, workflow outputs and the local vault core. Unknown YAML fields are rejected.
 

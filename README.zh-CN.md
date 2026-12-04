@@ -6,7 +6,9 @@
 
 ## 当前状态
 
-M1 和 M2 的 1.1–1.4 引擎阶段已有历史本地验收；当前仍是开发者预览，最新原生资格与限制见[验证范围](docs/verification.md)。外层产品已另行实现画布、执行面板、管理台、调度器和企业审计功能，它们不属于本引擎 crate，最终 M2 验收仍未完成。远端发布资格仍待完成，本地验收不代表任意 Actions 构建或外部 Runtime 已获资格。
+M2 已按独立验收确认的配置矩阵关闭，当前仍是开发者预览；原生资格与限制见[验证范围](docs/verification.md)。外层画布、执行面板、管理台、调度器和企业审计独立于本 crate。候选验收不代表所有 Actions 运行或外部 Runtime 均已获资格，包发布仍保持关闭。
+
+M3 正在开发。可选的 `integration` feature 已提供实验性 Rust 入场接口、不可变流程目录和受控 schema10 存储，准确边界见[集成指南](docs/integration.md)。ACP 适配器及 demo、sidecar/SDK、MCP 和主动 detach/恢复尚未完成；元数据初始化或请求解析不会启用这些能力。
 
 已支持 DAG、Agent/gate/approval/code、冻结输入、SQLite 事件与恢复、权限、独立 outbox、JS 沙箱、有界 fan_out/loop_region、on_failure、outputs 与本地密钥库核心。未知 YAML 字段会拒绝。
 
