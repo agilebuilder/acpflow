@@ -5,6 +5,7 @@ pub mod acp;
 pub(crate) mod admission;
 pub mod bootstrap;
 pub mod control;
+pub mod conversation;
 pub mod facade;
 pub(crate) mod guard;
 pub(crate) mod inner_question;

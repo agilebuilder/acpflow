@@ -119,3 +119,20 @@ suspension/re-presentation, trusted shared answers and the explicitly negotiated
 outer native form/answer route. The first-party local browser host has scoped
 question/permission/approval and authority qualification. Full conversation/load
 replay, full profiles and active Root recovery remain separate required gates.
+
+
+## Trusted conversation-origin foundation
+
+The Rust `conversation::Conversation` is a sealed caller-bound view handle.
+`new_conversation` references the already authenticated session;
+`load_conversation` authenticates an original session's owner using the current
+new Caller, without replacing Caller.session or creating old control.
+`origin_operations` lists only that original session's authorized operation
+views in immutable admission order. Cross-principal/installation/handle reuse
+and revoked caller/scope refuse. These calls write no session, flow, event or
+usage and expose no submitted answer, key or private binding fingerprint.
+
+This foundation does not enable native session/load, complete canonical history,
+post-load alias membership/new admission, pruning/retention or active recovery.
+The opaque display ID is not a credential or a native responder. Full replay and
+controller acquisition remain separate mandatory implementation/evidence gates.
