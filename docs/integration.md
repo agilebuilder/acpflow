@@ -82,3 +82,6 @@ phase3.2 evidence. Missing closure stays busy/quarantined. The ACP adapter,
 sidecar, SDK and MCP transports are subsequent checkpoints, not advertised by
 this database/Rust foundation. Default-feature databases and legacy frozen
 history remain unchanged; schema10 setup is explicit.
+
+See [protected bootstrap and lifecycle controls](integration-profile.md) for
+owner-only launch profiles, explicit cancellation and quarantine boundaries.

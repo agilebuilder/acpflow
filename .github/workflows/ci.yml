@@ -46,6 +46,8 @@ jobs:
         run: cargo +stable test --locked --features integration --test m3_request --test m3_request_independent --test m3_schema --test m3_schema_independent -- --test-threads=1
       - name: Required guarded admission and paired Engine execution
         run: cargo +stable test --locked --features integration,test-hooks --test m3_admission --test m3_admission_independent -- --test-threads=1
+      - name: Required protected bootstrap and lifecycle controls
+        run: cargo +stable test --locked --features integration,test-hooks --test m3_bootstrap --test m3_profile_independent --test m3_control_independent -- --test-threads=1
       - name: Check integration feature
         run: cargo +stable clippy --locked --features integration --all-targets -- -D warnings
       - name: Diagnose code worker limits after a failure

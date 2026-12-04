@@ -1,0 +1,126 @@
+//! A sealed service-owned control handle, distinct from an incoming request.
+use super::{
+    facade::{Caller, Integration, OperationView},
+    guard,
+    request::{Command, Request},
+};
+use crate::{
+    Error, Result,
+    engine::Engine,
+    event::NewEvent,
+    store::{Store, sql},
+};
+use rusqlite::params;
+use serde_json::json;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak, atomic::Ordering},
+};
+
+pub(crate) type EngineBinding = Arc<Mutex<Option<Weak<Engine>>>>;
+#[derive(Clone)]
+pub struct Control {
+    pub(crate) authority: Arc<guard::Authority>,
+    pub(crate) path: PathBuf,
+    pub(crate) engine: EngineBinding,
+}
+impl Control {
+    fn store(&self) -> Result<Store> {
+        let store = Store::open_existing_integration(&self.path)?;
+        *store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)? = Some(self.authority.clone());
+        Ok(store)
+    }
+    /// Explicit durable user cancellation. Receipt status does not claim native
+    /// cleanup. Wrong caller/session/epoch never reaches the owning Engine.
+    pub fn cancel(&self, caller: &Caller, request: &Request) -> Result<OperationView> {
+        let Command::Cancel {
+            operation_id,
+            controller_epoch,
+            ..
+        } = request.command()
+        else {
+            return Err(Error::Transition);
+        };
+        if operation_id != &self.authority.operation
+            || *controller_epoch != self.authority.epoch
+            || caller.installation != self.authority.installation
+            || caller.principal != self.authority.principal
+            || caller.session != self.authority.session
+        {
+            return Err(Error::PermissionDenied);
+        }
+        // Serialize registration with pre-drive cancellation. Once installed,
+        // Engine.cancel reaches both its write transaction and live token map.
+        let binding = self.engine.lock().map_err(|_| Error::Storage)?;
+        let view = Integration::open(&self.path)?.inspect(caller, operation_id)?;
+        if view.controller_epoch != *controller_epoch {
+            return Err(Error::Conflict);
+        }
+        if view.status.terminal() {
+            return Ok(view);
+        }
+        if !self.authority.live.load(Ordering::Acquire) {
+            return Err(Error::PermissionDenied);
+        }
+        let cancelled = if let Some(engine) = binding.as_ref().and_then(Weak::upgrade) {
+            engine.cancel(&self.authority.flow)
+        } else {
+            self.store()?
+                .terminate(
+                    &self.authority.flow,
+                    crate::state::FlowStatus::Cancelled,
+                    "integration_explicit_cancel",
+                )
+                .map(|_| ())
+        };
+        let latest = Integration::open(&self.path)?.inspect(caller, operation_id)?;
+        if let Err(error) = cancelled
+            && (!latest.status.terminal() || latest.controller_epoch != *controller_epoch)
+        {
+            return Err(error);
+        }
+        Ok(latest)
+    }
+
+    /// Owner transport-lifetime revocation only. This does not cancel the flow,
+    /// prove native cleanup, publish Detached, release its lock or allow resume.
+    pub fn quarantine(&self) -> Result<()> {
+        if !self.authority.live.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let result = (|| {
+            let mut store = self.store()?;
+            let a = &self.authority;
+            store.apply(NewEvent{event_id:format!("{}:controller-quiescing:{}",a.flow,a.epoch),flow_instance_id:a.flow.clone(),node_instance_id:None,kind:"IntegrationDriverQuiescing".into(),payload:json!({"version":1,"operation_id":a.operation,"controller_epoch":a.epoch,"reason":"detach_driver"})},None,|tx,_|{
+                let updated=sql(tx.execute("UPDATE integration_controllers SET phase='quiescing' WHERE operation_id=?1 AND principal_id=?2 AND session_id=?3 AND epoch=?4 AND phase='active'",params![a.operation,a.principal,a.session,a.epoch as i64]))?;
+                if updated!=1{return Err(Error::Conflict)}
+                Ok(false)
+            })?;
+            Ok(())
+        })();
+        // Even an unavailable/corrupt DB cannot preserve callback authority.
+        self.authority.live.store(false, Ordering::Release);
+        result
+    }
+    /// Best-effort owned Runtime-pool shutdown after authority is revoked.
+    /// The driver task must also be stopped by its owner. Code/native closure
+    /// and restored authority require the separately gated recovery path.
+    pub async fn stop_runtime_after_quarantine(&self) -> Result<()> {
+        if self.authority.live.load(Ordering::Acquire) {
+            return Err(Error::Transition);
+        }
+        let engine = self
+            .engine
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(engine) = engine {
+            engine.shutdown().await;
+        }
+        Ok(())
+    }
+}

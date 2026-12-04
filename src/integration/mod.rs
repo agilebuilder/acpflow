@@ -2,7 +2,9 @@
 //!
 //! Request types alone do not enable dispatch, migration or controller recovery.
 pub(crate) mod admission;
+pub mod control;
 pub mod facade;
 pub(crate) mod guard;
+pub mod profile;
 pub mod request;
 pub(crate) mod storage;

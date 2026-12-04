@@ -120,12 +120,23 @@ pub struct OperationView {
     pub revision: String,
     pub status: FlowStatus,
     pub controller_epoch: u64,
+    pub controller_phase: ControllerPhase,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControllerPhase {
+    Fenced,
+    Active,
+    Quiescing,
+    Detached,
 }
 /// Holds the sole OS controller lock. Dropping this handle revokes subsequent
 /// callback writes; no active detach/reattach/recovery capability is advertised.
 pub struct Controller {
     authority: Arc<guard::Authority>,
     path: PathBuf,
+    engine: super::control::EngineBinding,
+    started: bool,
 }
 impl Controller {
     pub fn operation_id(&self) -> &str {
@@ -137,6 +148,13 @@ impl Controller {
     pub fn epoch(&self) -> u64 {
         self.authority.epoch
     }
+    pub fn control(&self) -> super::control::Control {
+        super::control::Control {
+            authority: self.authority.clone(),
+            path: self.path.clone(),
+            engine: self.engine.clone(),
+        }
+    }
     /// Own one real Engine turn and await its process shutdown before releasing
     /// a terminal controller. Pending/uncertain work remains fenced; this is not
     /// active detach, attach or crash recovery.
@@ -145,12 +163,18 @@ impl Controller {
         observer: crate::engine::Observer,
         worker: Option<&Path>,
     ) -> Result<crate::engine::Outcome> {
+        if self.started {
+            return Err(Error::Busy);
+        }
+        self.started = true;
         let engine = crate::engine::Engine::new(self.open_store()?, observer);
         let engine = if let Some(worker) = worker {
             engine.with_code_worker(worker)
         } else {
             engine
         };
+        let engine = Arc::new(engine);
+        *self.engine.lock().map_err(|_| Error::Storage)? = Some(Arc::downgrade(&engine));
         let outcome = engine.drive(&self.authority.flow).await;
         engine.shutdown().await;
         if outcome.as_ref().is_ok_and(|o| o.status.terminal()) {
@@ -198,7 +222,7 @@ impl Controller {
         if !self.authority.live.load(Ordering::Acquire) {
             return Err(Error::PermissionDenied);
         }
-        let store = Store::open(&self.path)?;
+        let store = Store::open_existing_integration(&self.path)?;
         let installation: String = sql(store.connection.query_row(
             "SELECT installation_id FROM integration_installation WHERE singleton=1",
             [],
@@ -236,7 +260,7 @@ impl Integration {
         Ok(Self { store })
     }
     pub fn open(path: &Path) -> Result<Self> {
-        let store = Store::open(path)?;
+        let store = Store::open_existing_integration(path)?;
         guard::verify(&store.connection)?;
         Ok(Self { store })
     }
@@ -275,6 +299,22 @@ impl Integration {
         Ok(revision)
     }
     pub fn create_principal(&mut self) -> Result<(String, Credential)> {
+        self.create_principal_with_state(true)
+    }
+    pub(crate) fn create_disabled_principal(&mut self) -> Result<(String, Credential)> {
+        self.create_principal_with_state(false)
+    }
+    pub(crate) fn activate_profile_principal(&mut self, principal: &str) -> Result<()> {
+        let changed = sql(self.store.connection.execute(
+            "UPDATE integration_principals SET enabled=1 WHERE principal_id=?1 AND enabled=0",
+            [principal],
+        ))?;
+        if changed != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    fn create_principal_with_state(&mut self, enabled: bool) -> Result<(String, Credential)> {
         let id = format!("pr_{}", uuid::Uuid::new_v4().simple());
         let mut token = Zeroizing::new([0; 32]);
         getrandom::fill(&mut *token).map_err(|_| Error::Storage)?;
@@ -283,8 +323,8 @@ impl Integration {
         let salt = event::digest(&salt);
         let verifier = credential_hash(&salt, &token);
         sql(self.store.connection.execute(
-            "INSERT INTO integration_principals VALUES(?1,?2,?3,1)",
-            params![id, salt, verifier],
+            "INSERT INTO integration_principals VALUES(?1,?2,?3,?4)",
+            params![id, salt, verifier, enabled],
         ))?;
         Ok((id, Credential(token)))
     }
@@ -312,17 +352,7 @@ impl Integration {
             .store
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let stored:Option<(String,String,i64)>=sql(tx.query_row("SELECT credential_salt,credential_verifier,enabled FROM integration_principals WHERE principal_id=?1",[principal],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional())?;
-        let (salt, verifier, enabled) = stored.ok_or(Error::PermissionDenied)?;
-        if enabled != 1
-            || !bool::from(
-                credential_hash(&salt, &credential.0)
-                    .as_bytes()
-                    .ct_eq(verifier.as_bytes()),
-            )
-        {
-            return Err(Error::PermissionDenied);
-        }
+        verify_credential(&tx, principal, credential)?;
         let installation = sql(tx.query_row(
             "SELECT installation_id FROM integration_installation WHERE singleton=1",
             [],
@@ -415,6 +445,8 @@ impl Integration {
                 controller: Some(Controller {
                     authority,
                     path: self.store.database_path().to_owned(),
+                    engine: Arc::default(),
+                    started: false,
                 }),
             }),
             Err(Error::Conflict) => self
@@ -443,6 +475,24 @@ impl Integration {
         }
     }
 }
+pub(crate) fn verify_credential(
+    connection: &Connection,
+    principal: &str,
+    credential: &Credential,
+) -> Result<()> {
+    let stored:Option<(String,String,i64)>=sql(connection.query_row("SELECT credential_salt,credential_verifier,enabled FROM integration_principals WHERE principal_id=?1",[principal],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional())?;
+    let (salt, verifier, enabled) = stored.ok_or(Error::PermissionDenied)?;
+    if enabled != 1
+        || !bool::from(
+            credential_hash(&salt, &credential.0)
+                .as_bytes()
+                .ct_eq(verifier.as_bytes()),
+        )
+    {
+        return Err(Error::PermissionDenied);
+    }
+    Ok(())
+}
 fn credential_hash(salt: &str, token: &[u8; 32]) -> String {
     let mut input = Zeroizing::new(Vec::with_capacity(salt.len() + token.len()));
     input.extend_from_slice(salt.as_bytes());
@@ -450,8 +500,9 @@ fn credential_hash(salt: &str, token: &[u8; 32]) -> String {
     event::digest(&input)
 }
 fn read_view(connection: &Connection, caller: &Caller, operation: &str) -> Result<OperationView> {
-    let row:Option<(String,String,String,String,i64)>=sql(connection.query_row("SELECT o.flow_id,o.workflow_id,o.revision,f.status,c.epoch FROM integration_operations o JOIN flow_instances f ON f.id=o.flow_id JOIN integration_controllers c ON c.operation_id=o.operation_id WHERE o.operation_id=?1 AND o.principal_id=?2",params![operation,caller.principal],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional())?;
-    let (flow_id, workflow, revision, status, controller_epoch) =
+    type ViewRow = (String, String, String, String, i64, String);
+    let row:Option<ViewRow>=sql(connection.query_row("SELECT o.flow_id,o.workflow_id,o.revision,f.status,c.epoch,c.phase FROM integration_operations o JOIN flow_instances f ON f.id=o.flow_id JOIN integration_controllers c ON c.operation_id=o.operation_id WHERE o.operation_id=?1 AND o.principal_id=?2",params![operation,caller.principal],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional())?;
+    let (flow_id, workflow, revision, status, controller_epoch, controller_phase) =
         row.ok_or(Error::PermissionDenied)?;
     Ok(OperationView {
         operation_id: operation.into(),
@@ -460,5 +511,7 @@ fn read_view(connection: &Connection, caller: &Caller, operation: &str) -> Resul
         revision,
         status: serde_json::from_value(Value::String(status)).map_err(|_| Error::Corrupt)?,
         controller_epoch: u64::try_from(controller_epoch).map_err(|_| Error::Corrupt)?,
+        controller_phase: serde_json::from_value(Value::String(controller_phase))
+            .map_err(|_| Error::Corrupt)?,
     })
 }

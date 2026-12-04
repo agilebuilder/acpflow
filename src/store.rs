@@ -526,7 +526,9 @@ pub(crate) fn append_uncommitted(
             "session_id",
         ],
         #[cfg(feature = "integration")]
-        "IntegrationDriverDetached" => &["version", "operation_id", "controller_epoch", "reason"],
+        "IntegrationDriverDetached" | "IntegrationDriverQuiescing" => {
+            &["version", "operation_id", "controller_epoch", "reason"]
+        }
         "HumanRequested" => &["request_id", "request_hash", "request_kind", "generation"],
         "HumanInput" => &["request_id", "approved", "decision_hash", "has_comment"],
         "HumanResumed" | "PermissionConsumed" => &["request_id"],
@@ -619,6 +621,38 @@ impl Store {
     }
     pub(crate) fn code_lifetime_path(&self, nonce: &str) -> Result<PathBuf> {
         crate::code::lifetime::path(&self.path, nonce)
+    }
+    /// Open only an existing integration database. No create or legacy migration.
+    #[cfg(feature = "integration")]
+    pub(crate) fn open_existing_integration(path: &Path) -> Result<Self> {
+        let connection = sql(Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        ))?;
+        sql(connection.busy_timeout(Duration::from_secs(5)))?;
+        sql(connection
+            .execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;"))?;
+        let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+        if version != 10 {
+            return Err(Error::Transition);
+        }
+        crate::code::compat::preflight(&connection, true)?;
+        crate::integration::guard::verify(&connection)?;
+        sql(connection.execute_batch("COMMIT"))?;
+        let integration_context = crate::integration::guard::register(&connection)?;
+        let store = Self {
+            connection,
+            path: path.canonicalize().map_err(|_| Error::Storage)?,
+            read_only: false,
+            read_authentication: RefCell::default(),
+            schema_version: 10,
+            agent_privacy: Default::default(),
+            integration_context,
+            #[cfg(feature = "test-hooks")]
+            before_projection: None,
+        };
+        store.verify_chain()?;
+        Ok(store)
     }
     pub fn open(path: &Path) -> Result<Self> {
         if path.exists() {
