@@ -169,3 +169,34 @@ Native profile security and running cancellation have scoped Windows local
 tests. Other platforms, actual protocol-host e2e and active native recovery
 are separate qualifications. Required CI explicitly runs these feature tests;
 no test count or successful mock is substituted for an unsupported capability.
+
+### Opt-in native permission carrier prerequisite
+
+`Wire::with_permissions()` is a separate transport constructor for the next
+permission-mapping checkpoint. The normal `Wire::new()` and current ACP serving
+entry still refuse outbound host requests. Selecting this constructor grants no
+permission and does not change any catalog or Engine execution policy.
+
+The pinned SDK may send only `session/request_permission` with one or two
+nonempty, distinct option IDs of kind AllowOnce/RejectOnce. AllowAlways,
+RejectAlways and unrelated filesystem/terminal/form methods are refused. Both
+directions share the32 outstanding-request limit. Native permission request
+bytes, including encoded framing, retain a separate aggregate1MiB charge until
+a matching reply is accepted. This is additional to the unchanged event queue's
+256-frame/1MiB budget; request body/frame limits and30s output flush deadlines
+remain unchanged. Explicit session cancellation still bypasses the SDK queue.
+
+Only one response for a currently outstanding outbound ID is routed into the
+SDK. Unknown/duplicate replies are ignored. Selected options must be from that
+request; invalid selections and peer errors become fixed machine errors with no
+peer text/data. Valid results are rebuilt without peer metadata or extra fields.
+The cancelled outcome remains cancellation, never approval. Carrier correlation
+is not the durable interaction's authority: the forthcoming controller must
+bind principal/session/op/epoch/node/attempt/request/generation and recheck them
+in the decision transaction, use fresh offered IDs and bound SDK publication
+before sending. Timeout/drop may close this carrier; they never supply a grant,
+implicit user cancellation or native cleanup proof.
+
+This prerequisite has no production permission business path enabled. Actual
+Engine request mapping, real host UI, single-consumption and late reply/cancel
+proof remain required before advertising or enabling tool-permission support.

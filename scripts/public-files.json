@@ -217,6 +217,8 @@
     "tests/m3_approval_independent.rs",
     "tests/m3_bootstrap.rs",
     "tests/m3_control_independent.rs",
+    "tests/m3_permission_wire.rs",
+    "tests/m3_permission_wire_independent.rs",
     "tests/m3_profile_independent.rs",
     "tests/m3_request.rs",
     "tests/m3_request_independent.rs",
