@@ -50,3 +50,17 @@ browser token mode. `attach` and `detach` currently return explicit unsupported;
 neither silently becomes cancel or epoch acquisition. Graceful service stop uses
 Ctrl-C (Windows also Ctrl-Break) and fences retained drivers; task join is not a
 native close receipt. Unexpected process death is not claimed graceful cleanup.
+
+For legitimate retained-history expiration, `events` throws `CursorExpiredError`
+(a subclass of `IntegrationError`) with `.view: ExpiredPage`. Its `.detail` remains
+the unchanged fixed machine error. The view contains the requested operation/
+after, retainedFloor, explicit restart cursor and current replacement snapshot.
+Present that snapshot and allow an explicit consumer choice before calling
+`events(operationId, error.view.restart)`. The SDK never restarts or performs
+another RPC by itself. Replace usage totals; do not add replayed totals.
+
+Only the fixed409 `{v,kind,error,view}` expiration container is accepted. Unknown
+or malformed nested fields, wrong operation/after/position, wrong status and an
+oversized body refuse. The opaque cursor checksum is verified by the server on
+explicit restart, not by a client lacking installation identity. The total1MiB
+HTTP cap includes the wrapper; too-large snapshots retain output_too_large.

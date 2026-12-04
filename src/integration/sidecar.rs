@@ -384,9 +384,13 @@ async fn handle(
                 Err(super::replay::ReplayError::Source(Error::PermissionDenied)) => {
                     failure(StatusCode::NOT_FOUND, "not_found")
                 }
-                Err(super::replay::ReplayError::CursorExpired(_)) => {
-                    failure(StatusCode::CONFLICT, "cursor_expired")
-                }
+                Err(super::replay::ReplayError::CursorExpired(expired)) => respond(
+                    StatusCode::CONFLICT,
+                    json!({"v":1,"kind":"cursor_expired","error":{
+                        "v":1,"code":"cursor_expired","correlationId":uuid::Uuid::new_v4().simple().to_string(),
+                        "retryable":false,"operationId":expired.operation_id
+                    },"view":expired}),
+                ),
                 Err(super::replay::ReplayError::OutputTooLarge) => {
                     failure(StatusCode::PAYLOAD_TOO_LARGE, "output_too_large")
                 }

@@ -183,3 +183,25 @@ presentation a complete history. Source IDs are stable, notifications are at
 least once, and clients deduplicate source identities and replace current totals.
 Active detach, epoch acquisition and crash recovery remain disabled until the
 required platform-native evidence and review.
+
+## Sidecar expiration and TypeScript
+
+An authenticated HTTP event read whose legitimate cursor expired returns409 with
+one fixed replay-only container: `v:1`, `kind:"cursor_expired"`, `error`, `view`.
+The nested error matches the unchanged shared error schema, with code
+cursor_expired, correlationId, retryable:false and the owned operationId. The
+view is the existing ExpiredPage: v, operationId, original after (or null),
+retainedFloor, restart and replacement snapshot. No arbitrary error details are
+introduced. The complete encoded container shares the1MiB response limit;
+wrapping a near-limit view may return413/output_too_large instead.
+
+The Node SDK throws CursorExpiredError, an IntegrationError with that typed view.
+It strictly checks the dedicated status/container, nested shapes, requested
+operation and after, and canonical floor/restart position. Its error carries no
+raw body, token, native observation or private fingerprint. The SDK cannot prove
+the cursor's opaque checksum: only the server can validate its installation/
+principal/operation binding when the consumer explicitly requests restart.
+It makes no automatic restart or extra inspection request. A replacement snapshot
+replaces output/usage authority; never add its totals or create a conversation
+message from it. Ordinary event pages and fixed machine errors retain their
+existing forms; dedicated expiration data cannot masquerade as HTTP200 success.
