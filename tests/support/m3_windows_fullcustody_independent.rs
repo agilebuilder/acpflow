@@ -35,8 +35,31 @@ const PUBLIC_VALUE: &str = "windows-independent-public-fixture";
 
 fn selected(name: &str) -> PathBuf {
     let path = PathBuf::from(std::env::var_os(name).expect("frozen path missing"));
-    assert!(path.is_absolute());
-    path.canonicalize().expect("frozen path unavailable")
+    // Keep the frozen ordinary drive namespace. Windows canonicalize returns a
+    // verbatim/device path, which PrivateFile intentionally refuses.
+    let text = path.to_str().expect("frozen path must be Unicode");
+    let bytes = text.as_bytes();
+    assert!(
+        path.is_absolute()
+            && bytes.len() > 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'),
+        "frozen ordinary drive path required"
+    );
+    assert!(
+        text[3..].split(['\\', '/']).all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.contains(':')
+                && !part.ends_with(['.', ' '])
+        }),
+        "frozen path component refused"
+    );
+    let metadata = std::fs::metadata(&path).expect("frozen path unavailable");
+    assert!(metadata.is_file() || metadata.is_dir());
+    path
 }
 fn private_directory(path: &Path) {
     PrivateFile::create_directory(path).unwrap();
