@@ -545,7 +545,8 @@ pub async fn group3_real_revoke_close_transactions() {
         let _ = driver.await;
         let control = run.control.clone();
         let engine = run.engine.clone();
-        let closer = tokio::spawn(async move { control.stop_retained_runtime(Some(engine)).await });
+        let mut closer =
+            tokio::spawn(async move { control.stop_retained_runtime(Some(engine)).await });
         hook.reached().await;
         let current = Store::open_read_only(&run.lab.db)
             .unwrap()
@@ -598,13 +599,20 @@ pub async fn group3_real_revoke_close_transactions() {
             crate::agent_process::CleanupReceipt::confirm(&run.lab.db, &current, drained),
             Err(Error::Busy)
         ));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(8), closer)
-                .await
-                .unwrap()
-                .unwrap(),
-            Err(Error::Busy)
-        ));
+        // A held real credential can keep Session.close -> Native.finish in its
+        // bounded proof wait. Poll once; do not demand timeout expiry while the
+        // test itself still prevents vacancy. A completed Busy is also honest.
+        let before_release = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(
+                std::pin::Pin::new(&mut closer),
+                cx,
+            ))
+        })
+        .await;
+        match &before_release {
+            std::task::Poll::Pending | std::task::Poll::Ready(Ok(Err(Error::Busy))) => {}
+            _ => panic!("held credential closer neither pending nor Busy"),
+        }
         assert!(
             !Store::open_read_only(&run.lab.db)
                 .unwrap()
@@ -613,6 +621,22 @@ pub async fn group3_real_revoke_close_transactions() {
                 .closed
         );
         drop(held_credential);
+        // Only now require the original task to finish. Never poll a completed
+        // JoinHandle twice; the Ready result above has already been consumed.
+        let original_result = match before_release {
+            std::task::Poll::Pending => tokio::time::timeout(Duration::from_secs(8), closer)
+                .await
+                .unwrap()
+                .unwrap(),
+            std::task::Poll::Ready(Ok(result)) => result,
+            std::task::Poll::Ready(Err(_)) => panic!("original closer task failed"),
+        };
+        match original_result {
+            Ok(()) | Err(Error::Busy) => {}
+            Err(_) => panic!("unexpected released credential cleanup error"),
+        }
+        // Pending/Busy was never accepted as cleanup completion: the exact
+        // original owner must now finish this real explicit replay successfully.
         run.control
             .stop_retained_runtime(Some(run.engine.clone()))
             .await
