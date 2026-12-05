@@ -857,10 +857,25 @@ impl Store {
         if !self.connection.is_autocommit() {
             return Err(Error::Transition);
         }
+        #[cfg(feature = "integration")]
+        let authority = self
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone();
+        #[cfg(feature = "integration")]
+        let _gate = authority
+            .as_ref()
+            .map(|authority| authority.callback_gate.lock().map_err(|_| Error::Storage))
+            .transpose()?;
         let tx = store::sql(rusqlite::Transaction::new_unchecked(
             &self.connection,
             rusqlite::TransactionBehavior::Immediate,
         ))?;
+        #[cfg(feature = "integration")]
+        if self.schema_version >= 10 {
+            crate::integration::guard::check(&tx, flow)?;
+        }
         let history = replay(&tx, flow)?;
         let record = history
             .records
@@ -928,39 +943,21 @@ impl Store {
         flow: &str,
         receipt: &super::CleanupReceipt,
     ) -> Result<()> {
+        #[cfg(all(feature = "integration", windows))]
+        {
+            let authority = self
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .clone();
+            if let Some(authority) = authority
+                && !authority.live.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return crate::integration::cleanup::close_native(self, &authority, flow, receipt);
+            }
+        }
         self.apply_events(
-            |tx| {
-                let history = replay(tx, flow)?;
-                let record = history
-                    .records
-                    .get(&receipt.origin.nonce)
-                    .ok_or(Error::Transition)?;
-                if record.origin != receipt.origin || record.ready != receipt.ready {
-                    return Err(Error::Corrupt);
-                }
-                if record.closed {
-                    return Ok(vec![]);
-                }
-                if record.origin.linux.is_some() && !record.revoked {
-                    return Err(Error::Transition);
-                }
-                let ready_hash = record
-                    .ready
-                    .as_ref()
-                    .map(|ready| {
-                        crate::event::canonical_encode(ready)
-                            .map(|text| crate::event::digest(text.as_bytes()))
-                    })
-                    .transpose()?;
-                Ok(vec![
-                    Change::Close {
-                        nonce: record.nonce.clone(),
-                        ready_hash,
-                        callbacks: receipt.callbacks.into(),
-                    }
-                    .new_event(flow, &record.birth_node_id)?,
-                ])
-            },
+            |tx| native_close_event(tx, flow, receipt),
             None,
             |_, _| Ok(false),
         )?;
@@ -1072,6 +1069,63 @@ pub(crate) fn verify_events(connection: &Connection, events: &[Event]) -> Result
 
 // Append unchanged to an isolated src/agent_process/journal.rs.
 // Real approval/Store transactions only; no secret, process, worker or VM.
+/// The sealed native receipt is the sole input to a close fact. This shared
+/// builder neither authorizes execution nor accepts events from its caller.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn native_close_event(
+    connection: &Connection,
+    flow: &str,
+    receipt: &super::CleanupReceipt,
+) -> Result<Vec<NewEvent>> {
+    let (closed, event) = native_close_fact(connection, flow, receipt)?;
+    Ok(if closed { vec![] } else { vec![event] })
+}
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn native_close_fact(
+    connection: &Connection,
+    flow: &str,
+    receipt: &super::CleanupReceipt,
+) -> Result<(bool, NewEvent)> {
+    let history = replay(connection, flow)?;
+    let record = history
+        .records
+        .get(&receipt.origin.nonce)
+        .ok_or(Error::Transition)?;
+    if record.origin != receipt.origin || record.ready != receipt.ready {
+        return Err(Error::Corrupt);
+    }
+    if !record.closed && record.origin.linux.is_some() && !record.revoked {
+        return Err(Error::Transition);
+    }
+    let ready_hash = record
+        .ready
+        .as_ref()
+        .map(|ready| {
+            crate::event::canonical_encode(ready).map(|text| crate::event::digest(text.as_bytes()))
+        })
+        .transpose()?;
+    let event = Change::Close {
+        nonce: record.nonce.clone(),
+        ready_hash,
+        callbacks: receipt.callbacks.into(),
+    }
+    .new_event(flow, &record.birth_node_id)?;
+    Ok((record.closed, event))
+}
+#[cfg(all(feature = "integration", windows))]
+pub(crate) fn verify_native_closed_receipt(
+    connection: &Connection,
+    flow: &str,
+    receipt: &super::CleanupReceipt,
+) -> Result<()> {
+    let (closed, expected) = native_close_fact(connection, flow, receipt)?;
+    let actual = store::find_event(connection, &expected.event_id)?.ok_or(Error::Busy)?;
+    if !closed || !actual.same_content(&expected) {
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod independent_approval_human_input_replay {
     use super::*;

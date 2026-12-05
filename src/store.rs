@@ -80,6 +80,16 @@ pub struct ApplyOutcome {
 }
 pub struct DriverLock {
     _file: File,
+    #[cfg(feature = "integration")]
+    path: PathBuf,
+    #[cfg(feature = "integration")]
+    id: String,
+}
+#[cfg(feature = "integration")]
+impl DriverLock {
+    pub(crate) fn proves(&self, path: &Path, id: &str) -> bool {
+        self.path == path && self.id == id
+    }
 }
 
 #[cfg(feature = "test-hooks")]
@@ -877,7 +887,13 @@ impl Store {
             .open(dir.join(format!("{}.lock", event::digest(id.as_bytes()))))
             .map_err(|_| Error::Storage)?;
         file.try_lock_exclusive().map_err(|_| Error::Busy)?;
-        Ok(DriverLock { _file: file })
+        Ok(DriverLock {
+            _file: file,
+            #[cfg(feature = "integration")]
+            path: path.to_owned(),
+            #[cfg(feature = "integration")]
+            id: id.to_owned(),
+        })
     }
     #[cfg(feature = "test-hooks")]
     pub fn before_projection(&mut self, hook: impl FnOnce(&Transaction<'_>) + Send + 'static) {
@@ -1290,7 +1306,11 @@ impl Store {
             input,
             workspace,
             Some(policy),
-            |_| Ok(()),
+            |snapshot| {
+                snapshot.agent_vm_profiles = admission.catalog.agent_vm_profiles.clone();
+                snapshot.agent_executor = admission.catalog.agent_executor.clone();
+                Ok(())
+            },
             Some(admission),
         )
     }

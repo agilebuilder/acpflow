@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 pub(crate) struct Admission<'a> {
+    pub catalog: &'a crate::definition::FrozenDefinition,
     pub caller: &'a Caller,
     pub workflow: &'a str,
     pub revision: &'a str,
@@ -122,8 +123,7 @@ pub(crate) fn verify(connection: &Connection) -> Result<()> {
         let frozen = crate::store::get_flow(connection, &flow)?;
         let bundle = Bundle::read(connection, &workflow, &revision)?;
         if fingerprint(&workflow, &bundle, &frozen.input, &principal, &key)? != protected
-            || event::canonical_encode(&frozen.definition)?
-                != event::canonical_encode(&bundle.definition)?
+            || !derived_snapshot(connection, &bundle, &frozen)?
             || frozen.workspace != bundle.workspace
         {
             return Err(Error::Corrupt);
@@ -137,7 +137,15 @@ pub(crate) fn verify(connection: &Connection) -> Result<()> {
         {
             return Err(Error::Corrupt);
         }
-        let ordered:bool=sql(connection.query_row("SELECT EXISTS(SELECT 1 FROM event_log b JOIN event_log a ON b.seq=a.seq+1 AND b.prev_hash=a.hash WHERE b.flow_instance_id=?1 AND b.kind='IntegrationOperationBound' AND a.flow_instance_id=?1 AND a.kind='Start')",[&flow],|r|r.get(0)))?;
+        let events = crate::store::events_for(connection, &flow)?;
+        let prefix = usize::from(frozen.definition.secret_bindings.is_some()) + 1;
+        let ordered = events.first().is_some_and(|event| event.kind == "Start")
+            && events.get(prefix).is_some_and(|event| {
+                event.kind == "IntegrationOperationBound" && event.event_id == id
+            })
+            && events[..=prefix.min(events.len().saturating_sub(1))]
+                .windows(2)
+                .all(|pair| pair[1].seq == pair[0].seq + 1 && pair[1].prev_hash == pair[0].hash);
         if !ordered {
             return Err(Error::Corrupt);
         }
@@ -147,4 +155,27 @@ pub(crate) fn verify(connection: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn derived_snapshot(
+    connection: &Connection,
+    bundle: &Bundle,
+    flow: &crate::store::FlowInstance,
+) -> Result<bool> {
+    if bundle.definition.secret_bindings.is_some() {
+        return Err(Error::Corrupt);
+    }
+    let mut expected = bundle.definition.clone();
+    if super::native::has_secrets(&expected) {
+        // Verify immutable historical revision/name claims, the exact frozen
+        // event and rows/pins. Never resolve current aliases during a replay.
+        crate::vault::bindings::verify(connection, flow)?;
+        expected.secret_bindings = Some(
+            flow.definition
+                .secret_bindings
+                .clone()
+                .ok_or(Error::Corrupt)?,
+        );
+    }
+    Ok(event::canonical_encode(&expected)? == event::canonical_encode(&flow.definition)?)
 }

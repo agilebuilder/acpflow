@@ -103,10 +103,14 @@ async fn main() -> Result<(), Error> {
             use std::io::Write;
             let mut file=std::fs::OpenOptions::new().create(true).append(true).open(&marker).map_err(|_|Error::internal_error())?;
             file.write_all(format!("start:{input}\n").as_bytes()).map_err(|_|Error::internal_error())?;
-            if input=="wait"||input.starts_with("slow") {
+            if input=="TEST_ENV_WAIT" {
+                let ok=std::env::var("ACPFLOW_FIXTURE_TOKEN").ok().as_deref()==Some("public-native-context-value");
+                std::fs::write(std::env::current_dir().map_err(|_|Error::internal_error())?.join("secret-env-confirmed"),if ok {b"true".as_slice()}else{b"false".as_slice()}).map_err(|_|Error::internal_error())?;
+            }
+            if input=="wait"||input=="TEST_ENV_WAIT"||input.starts_with("slow") {
                 tokio::select! {
                     _=token.cancelled()=>{writeln!(file,"cancel").map_err(|_|Error::internal_error())?;return responder.respond(PromptResponse::new(StopReason::Cancelled));},
-                    _=tokio::time::sleep(if input=="wait"{Duration::from_secs(120)}else{Duration::from_millis(200)})=>{},
+                    _=tokio::time::sleep(if input=="wait"||input=="TEST_ENV_WAIT"{Duration::from_secs(120)}else{Duration::from_millis(200)})=>{},
                 }
             }
             let reply=if input.contains("TEST_READY"){vec!["```json\n{\"verdict\":\"ready\",\"conditions_met\":true,\"reasons\":[]}\n```"]}else if input.contains("TEST_REJECT"){vec!["```json\n{\"verdict\":\"rejected\",\"conditions_met\":false,\"reasons\":[\"incomplete\"]}\n```"]}else{vec!["hello ","world"]};

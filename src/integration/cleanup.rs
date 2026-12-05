@@ -170,67 +170,88 @@ impl Scope {
         if plan.failed || plan.remaining.values().any(|left| *left != 0) {
             return Err(Error::PermissionDenied);
         }
-        // AFTER counts alone cannot prove a statement was not subsequently
-        // rolled back. Verify complete final rows as well before COMMIT.
-        let mut final_rows = BTreeMap::new();
-        for change in &plan.changes {
-            let mut query =
-                sql(connection.prepare(&format!("PRAGMA table_xinfo('{}')", change.table)))?;
-            let mut primary = sql(query.query_map([], |row| {
-                Ok((
-                    row.get::<_, u32>(0)? as usize,
-                    row.get::<_, u32>(5)? as usize,
-                ))
-            }))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| Error::Corrupt)?;
-            primary.retain(|(_, position)| *position != 0);
-            primary.sort_by_key(|(_, position)| *position);
-            if primary.is_empty() {
-                return Err(Error::Corrupt);
-            }
-            let identity = |row: &[Cell]| {
-                primary
-                    .iter()
-                    .map(|(index, _)| row[*index].clone())
-                    .collect::<Vec<_>>()
-            };
-            if let Some(old) = &change.old {
-                final_rows.insert(
-                    (change.table, identity(old)),
-                    (&change.columns, primary.clone(), None),
-                );
-            }
-            if let Some(new) = &change.new {
-                final_rows.insert(
-                    (change.table, identity(new)),
-                    (&change.columns, primary, Some(new)),
-                );
-            }
+        verify_rows(connection, &plan.changes)
+    }
+    #[cfg(windows)]
+    fn receipt(self) -> Result<Receipt> {
+        let mut state = self.0.0.lock().map_err(|_| Error::Storage)?;
+        let plan = state.take().ok_or(Error::Corrupt)?;
+        if plan.failed || plan.remaining.values().any(|left| *left != 0) {
+            return Err(Error::PermissionDenied);
         }
-        for ((table, key), (columns, primary, expected)) in final_rows {
-            let predicate = primary
-                .iter()
-                .map(|(index, _)| format!("{} IS ?", columns[*index]))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            let mut statement =
-                sql(connection.prepare(&format!("SELECT * FROM {table} WHERE {predicate}")))?;
-            let mut rows = sql(statement.query(rusqlite::params_from_iter(key.iter())))?;
-            let actual = sql(rows.next())?
-                .map(|row| {
-                    (0..columns.len())
-                        .map(|i| sql(row.get_ref(i)).map(Cell::read))
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?;
-            if actual.as_ref() != expected || sql(rows.next())?.is_some() {
-                return Err(Error::Corrupt);
-            }
-        }
-        Ok(())
+        Ok(Receipt(plan.changes))
     }
 }
+#[cfg(windows)]
+struct Receipt(Vec<Change>);
+#[cfg(windows)]
+impl Receipt {
+    fn verify(&self, connection: &Connection) -> Result<()> {
+        verify_rows(connection, &self.0)
+    }
+}
+fn verify_rows(connection: &Connection, changes: &[Change]) -> Result<()> {
+    // AFTER counts alone cannot prove a statement was not subsequently
+    // rolled back. Verify complete final rows as well before COMMIT.
+    let mut final_rows = BTreeMap::new();
+    for change in changes {
+        let mut query =
+            sql(connection.prepare(&format!("PRAGMA table_xinfo('{}')", change.table)))?;
+        let mut primary = sql(query.query_map([], |row| {
+            Ok((
+                row.get::<_, u32>(0)? as usize,
+                row.get::<_, u32>(5)? as usize,
+            ))
+        }))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| Error::Corrupt)?;
+        primary.retain(|(_, position)| *position != 0);
+        primary.sort_by_key(|(_, position)| *position);
+        if primary.is_empty() {
+            return Err(Error::Corrupt);
+        }
+        let identity = |row: &[Cell]| {
+            primary
+                .iter()
+                .map(|(index, _)| row[*index].clone())
+                .collect::<Vec<_>>()
+        };
+        if let Some(old) = &change.old {
+            final_rows.insert(
+                (change.table, identity(old)),
+                (&change.columns, primary.clone(), None),
+            );
+        }
+        if let Some(new) = &change.new {
+            final_rows.insert(
+                (change.table, identity(new)),
+                (&change.columns, primary, Some(new)),
+            );
+        }
+    }
+    for ((table, key), (columns, primary, expected)) in final_rows {
+        let predicate = primary
+            .iter()
+            .map(|(index, _)| format!("{} IS ?", columns[*index]))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let mut statement =
+            sql(connection.prepare(&format!("SELECT * FROM {table} WHERE {predicate}")))?;
+        let mut rows = sql(statement.query(rusqlite::params_from_iter(key.iter())))?;
+        let actual = sql(rows.next())?
+            .map(|row| {
+                (0..columns.len())
+                    .map(|i| sql(row.get_ref(i)).map(Cell::read))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        if actual.as_ref() != expected || sql(rows.next())?.is_some() {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(())
+}
+
 impl Drop for Scope {
     fn drop(&mut self) {
         match self.0.0.lock() {
@@ -369,7 +390,10 @@ pub(super) fn fence(store: &mut Store, authority: &Arc<Authority>) -> Result<()>
         return Err(Error::Transition);
     }
     let operation_lock = authority.lock.lock().map_err(|_| Error::Storage)?;
-    if operation_lock.is_none() {
+    if !operation_lock
+        .as_ref()
+        .is_some_and(|lock| lock.proves(store.database_path(), &authority.operation))
+    {
         return Err(Error::Busy);
     }
     let ids = family(&store.connection, &authority.flow)?;
@@ -458,6 +482,210 @@ pub(super) fn fence(store: &mut Store, authority: &Arc<Authority>) -> Result<()>
     Ok(())
 }
 
+#[cfg(windows)]
+fn native_identity(connection: &Connection, authority: &Authority, ids: &[String]) -> Result<()> {
+    super::storage::preflight(connection)?;
+    if super::guard::version(connection)? != 2 || authority.live.load(Ordering::Acquire) {
+        return Err(Error::Transition);
+    }
+    let schema: i32 = sql(connection.query_row("PRAGMA user_version", [], |row| row.get(0)))?;
+    let events = crate::store::verified_events(connection, schema)?;
+    crate::agent_process::journal::verify_events(connection, &events)?;
+    super::admission::verify(connection)?;
+    if family(connection, &authority.flow)? != ids {
+        return Err(Error::Busy);
+    }
+    let identity:Option<(String,String,String,i64,String,String)>=sql(connection.query_row(
+        "SELECT o.principal_id,c.principal_id,c.session_id,c.epoch,c.phase,o.flow_id FROM integration_operations o JOIN integration_controllers c ON c.operation_id=o.operation_id WHERE o.operation_id=?1",
+        [&authority.operation],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).optional())?;
+    let installation: String = sql(connection.query_row(
+        "SELECT installation_id FROM integration_installation WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    ))?;
+    let Some((owner, controller, session, epoch, phase, root)) = identity else {
+        return Err(Error::Corrupt);
+    };
+    if installation != authority.installation
+        || owner != authority.principal
+        || controller != owner
+        || session != authority.session
+        || epoch != authority.epoch as i64
+        || root != authority.flow
+    {
+        return Err(Error::PermissionDenied);
+    }
+    if phase != "quiescing" {
+        return Err(Error::Busy);
+    }
+    let fence = NewEvent {
+        event_id: format!(
+            "{}:controller-quiescing:{}",
+            authority.flow, authority.epoch
+        ),
+        flow_instance_id: authority.flow.clone(),
+        node_instance_id: None,
+        kind: "IntegrationDriverQuiescing".into(),
+        payload: serde_json::json!({"version":1,"operation_id":authority.operation,"controller_epoch":authority.epoch,"reason":"detach_driver"}),
+    };
+    if !crate::store::find_event(connection, &fence.event_id)?
+        .is_some_and(|event| event.same_content(&fence))
+    {
+        return Err(Error::Corrupt);
+    }
+    for id in ids {
+        let flow = crate::store::get_flow(connection, id)?;
+        if !super::native::secret_only(&flow.definition) {
+            return Err(Error::PermissionDenied);
+        }
+        crate::vault::bindings::verify(connection, &flow)?;
+        let code:bool=sql(connection.query_row("SELECT EXISTS(SELECT 1 FROM code_runs c JOIN node_instances n ON n.id=c.node_instance_id WHERE n.flow_instance_id=?1)",[id],|row|row.get(0)))?;
+        if code {
+            return Err(Error::Busy);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn native_flows(store: &Store, authority: &Arc<Authority>) -> Result<Vec<String>> {
+    let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
+    if !operation
+        .as_ref()
+        .is_some_and(|lock| lock.proves(store.database_path(), &authority.operation))
+    {
+        return Err(Error::Busy);
+    }
+    let ids = family(&store.connection, &authority.flow)?;
+    let _locks = ids
+        .iter()
+        .map(|id| Store::maintenance_lock(store.database_path(), id))
+        .collect::<Result<Vec<_>>>()?;
+    store.consistent_read(|store| native_identity(&store.connection, authority, &ids))?;
+    Ok(ids)
+}
+
+/// Existing sealed native evidence, never a wire receipt or a new launch grant.
+/// The receipt's native vacancy guard remains borrowed through durable outcome
+/// reconciliation; this routine changes event/bookkeeping rows only.
+#[cfg(windows)]
+pub(crate) fn close_native(
+    store: &mut Store,
+    authority: &Arc<Authority>,
+    flow: &str,
+    receipt: &crate::agent_process::CleanupReceipt,
+) -> Result<()> {
+    let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
+    if !operation
+        .as_ref()
+        .is_some_and(|lock| lock.proves(store.database_path(), &authority.operation))
+    {
+        return Err(Error::Busy);
+    }
+    let ids = family(&store.connection, &authority.flow)?;
+    if !ids.iter().any(|id| id == flow) {
+        return Err(Error::PermissionDenied);
+    }
+    let _locks = ids
+        .iter()
+        .map(|id| Store::maintenance_lock(store.database_path(), id))
+        .collect::<Result<Vec<_>>>()?;
+    let context = store.integration_cleanup.clone();
+    let tx = sql(store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate))?;
+    native_identity(&tx, authority, &ids)?;
+    let events = crate::agent_process::journal::native_close_event(&tx, flow, receipt)?;
+    let Some(new) = events.first() else {
+        return crate::agent_process::journal::verify_native_closed_receipt(&tx, flow, receipt);
+    };
+    if events.len() != 1 {
+        return Err(Error::Corrupt);
+    }
+    let entry = crate::store::prepare_uncommitted(&tx, new, None, None)?;
+    let scope = Scope::install(&context, event_changes(&tx, &entry)?)?;
+    crate::store::insert_prepared(&tx, &entry)?;
+    crate::outbox::enqueue(&tx, &entry)?;
+    sql(tx.execute(
+        "UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1",
+        params![flow, entry.seq, entry.hash, entry.ts],
+    ))?;
+    scope.verify(&tx)?;
+    let rows = scope.receipt()?;
+    let commit = NativeCommitReceipt {
+        operation: operation.as_ref().ok_or(Error::Busy)?,
+        proof: receipt,
+        ids,
+        flow: flow.into(),
+        entry,
+        rows,
+    };
+    if sql(tx.commit()).is_ok() {
+        return Ok(());
+    }
+    reconcile_native(store, authority, &commit)
+}
+
+#[cfg(windows)]
+struct NativeCommitReceipt<'a> {
+    operation: &'a crate::store::DriverLock,
+    proof: &'a crate::agent_process::CleanupReceipt,
+    ids: Vec<String>,
+    flow: String,
+    entry: Event,
+    rows: Receipt,
+}
+
+#[cfg(windows)]
+fn reconcile_native(
+    store: &Store,
+    authority: &Authority,
+    commit: &NativeCommitReceipt<'_>,
+) -> Result<()> {
+    if !store.connection.is_autocommit() {
+        return Err(Error::Busy);
+    }
+    if !commit
+        .operation
+        .proves(store.database_path(), &authority.operation)
+    {
+        return Err(Error::PermissionDenied);
+    }
+    let fresh = Store::open_read_only(store.database_path())?;
+    fresh.consistent_read(|reader| {
+        native_identity(&reader.connection, authority, &commit.ids)?;
+        commit.rows.verify(&reader.connection)?;
+        crate::agent_process::journal::verify_native_closed_receipt(
+            &reader.connection,
+            &commit.flow,
+            commit.proof,
+        )?;
+        let (_, expected) = crate::agent_process::journal::native_close_fact(
+            &reader.connection,
+            &commit.flow,
+            commit.proof,
+        )?;
+        let actual = crate::store::find_event(&reader.connection, &commit.entry.event_id)?
+            .ok_or(Error::Busy)?;
+        if !commit.entry.same_content(&expected)
+            || event::canonical_encode(&actual)? != event::canonical_encode(&commit.entry)?
+            || !crate::agent_process::journal::native_close_event(
+                &reader.connection,
+                &commit.flow,
+                commit.proof,
+            )?
+            .is_empty()
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 #[path = "../../tests/support/m3_cleanup_context_independent.rs"]
 mod independent;
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../tests/support/m3_secret_native_cleanup_independent.rs"]
+mod secret_native_independent;

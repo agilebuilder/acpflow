@@ -179,6 +179,12 @@ impl Control {
         }
         if let Some(engine) = engine {
             engine.stop_quarantined_driver().await?;
+            // An earlier fence may have been Busy on this driver's flow lock.
+            // Native journal cleanup requires its durable quiescing receipt.
+            self.quarantine()?;
+            #[cfg(windows)]
+            engine.cleanup_quarantined_secret(&self.authority).await?;
+            return Ok(());
         }
         // The async driver has been stopped by the owner and its blocking Code
         // joins have returned. Retry a fence that previously met its flow lock.

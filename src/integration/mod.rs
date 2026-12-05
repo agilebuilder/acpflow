@@ -18,6 +18,7 @@ mod mcp_form;
 mod mcp_json;
 mod mcp_schema;
 pub mod mcp_stdio;
+pub mod native;
 pub mod profile;
 pub mod question;
 pub mod question_record;

@@ -62,7 +62,7 @@ scope, epoch and phase. This also refuses old cached connections that lack the
 function. Same-OS owners or Rust code able to patch DBs/functions are outside
 the custody boundary, as with the existing trusted Engine API.
 
-The initial catalog admits only no-Vault-secret, protocol-read-only workflows;
+Default transport configuration admits only no-Vault-secret, protocol-read-only workflows;
 explicit auto approval, fan-out and loop regions remain unavailable. Business
 approval uses a separate explicitly selected profile described below. This policy does not OS-sandbox
 installed Runtime-native tools. Code retains its existing sandbox contract.
@@ -77,8 +77,10 @@ consumes no additional slot. Dropping a live handle revokes writes but does not
 pretend cleanup, detach, recovered allowance or reusable capacity.
 
 Normal terminal shutdown is supported; active detach, reattach, crash recovery,
-secret injection and new platform-native guarantees remain disabled pending
-phase3.2 evidence. Missing closure stays busy/quarantined. An experimental ACP
+complete secret profiles and new platform-native guarantees remain disabled pending
+phase3.2 evidence. Trusted Rust owners have a separate explicit
+[Windows secret-only configuration](integration-secret-native.md); it does not
+unlock the CLI, sidecar, MCP or ACP adapter. Missing closure stays busy/quarantined. An experimental ACP
 adapter now serves the limited profile described below; sidecar, SDK and MCP
 transports remain later checkpoints. Default-feature databases and legacy frozen
 history remain unchanged; schema10 setup is explicit.
@@ -196,3 +198,8 @@ profiles, platform-native detach/recovery, the TS client, paired sidecar and MCP
 remain separate requirements. The crate's default-feature executable refuses
 this explicit integration database; use a compatible integration build to inspect
 it. No registry publication or network service is created by running the example.
+
+Trusted Rust owners can explicitly configure the limited existing Windows
+secret-Agent backend; see [native secret ownership](integration-secret-native.md).
+This does not enable Agent profiles in transport adapters or claim complete
+native recovery, Detached or epoch attach.

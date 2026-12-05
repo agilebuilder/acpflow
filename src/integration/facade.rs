@@ -63,6 +63,12 @@ impl Bundle {
     }
     fn loaded(&self) -> Result<LoadedDefinition> {
         let loaded = LoadedDefinition::from_frozen(self.definition.clone())?;
+        if self.definition.secret_bindings.is_some()
+            || (super::native::has_secrets(&self.definition)
+                && !super::native::secret_only(&self.definition))
+        {
+            return Err(Error::PermissionDenied);
+        }
         match (self.profile.as_str(), &self.questions) {
             ("interactive_v1", Some(value)) => {
                 super::question::QuestionPolicy::parse(event::encode(value)?.as_bytes())
@@ -75,9 +81,7 @@ impl Bundle {
         if loaded.definition.loop_region.is_some()
             || loaded.definition.nodes.iter().any(|node| match node {
                 Node::Agent(a) => {
-                    !a.secrets.is_empty()
-                        || a.fan_out.is_some()
-                        || matches!(a.permission, Permission::AutoApprove)
+                    a.fan_out.is_some() || matches!(a.permission, Permission::AutoApprove)
                 }
                 Node::Code(c) => !c.secrets.is_empty(),
                 Node::Approval(_) => !matches!(
@@ -177,6 +181,7 @@ pub struct Controller {
     pub(crate) path: PathBuf,
     pub(crate) engine: super::control::EngineBinding,
     started: bool,
+    native_host: Option<Arc<super::native::SecretAgentHost>>,
 }
 impl Controller {
     pub fn operation_id(&self) -> &str {
@@ -237,6 +242,11 @@ impl Controller {
         }
         self.started = true;
         let engine = crate::engine::Engine::new(self.open_store()?, observer);
+        let engine = if let Some(host) = &self.native_host {
+            host.configure(engine)?
+        } else {
+            engine
+        };
         let engine = if self.authority.questions {
             engine.with_question_interactions()
         } else {
@@ -333,16 +343,50 @@ pub struct StartReceipt {
 /// API, not a sandbox against a malicious Rust embedder or same-OS owner.
 pub struct Integration {
     pub(crate) store: Store,
+    native_host: Option<Arc<super::native::SecretAgentHost>>,
 }
 impl Integration {
     pub fn setup(mut store: Store) -> Result<Self> {
         store.enable_integration()?;
-        Ok(Self { store })
+        Ok(Self {
+            store,
+            native_host: None,
+        })
     }
     pub fn open(path: &Path) -> Result<Self> {
         let store = Store::open_existing_integration(path)?;
         guard::verify(&store.connection)?;
-        Ok(Self { store })
+        Ok(Self {
+            store,
+            native_host: None,
+        })
+    }
+    /// Local owner capability only. Caller tokens and catalog references cannot
+    /// construct it, unlock a Vault, or select a native helper over a transport.
+    pub fn with_secret_agent_host(mut self, host: super::native::SecretAgentHost) -> Result<Self> {
+        host.matches(self.store.database_path())?;
+        if guard::version(&self.store.connection)? != 2 {
+            return Err(Error::PermissionDenied);
+        }
+        self.native_host = Some(Arc::new(host));
+        Ok(self)
+    }
+    fn native_owner(
+        &self,
+        frozen: &FrozenDefinition,
+    ) -> Result<Option<Arc<super::native::SecretAgentHost>>> {
+        if !super::native::has_secrets(frozen) {
+            return Ok(None);
+        }
+        if !super::native::secret_only(frozen)
+            || frozen.agent_executor.as_deref() != Some(crate::agent_process::PROTOCOL)
+            || guard::version(&self.store.connection)? != 2
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let owner = self.native_host.clone().ok_or(Error::PermissionDenied)?;
+        owner.matches(self.store.database_path())?;
+        Ok(Some(owner))
     }
     pub fn register_workflow(
         &mut self,
@@ -435,6 +479,7 @@ impl Integration {
             questions,
         };
         bundle.loaded()?;
+        self.native_owner(&bundle.definition)?;
         if !bundle.workspace.is_dir() {
             return Err(Error::Workspace);
         }
@@ -638,6 +683,7 @@ impl Integration {
                 controller: None,
             });
         }
+        let native_host = self.native_owner(&bundle.definition)?;
         let operation = format!("op_{}", uuid::Uuid::new_v4().simple());
         let flow = format!("f_{}", uuid::Uuid::new_v4().simple());
         let authority = Arc::new(guard::Authority {
@@ -654,6 +700,7 @@ impl Integration {
             lock: Mutex::new(Some(self.store.lock_flow(&operation)?)),
         });
         let admission = admission::Admission {
+            catalog: &bundle.definition,
             caller,
             workflow,
             revision,
@@ -692,6 +739,7 @@ impl Integration {
                     path: self.store.database_path().to_owned(),
                     engine: Arc::default(),
                     started: false,
+                    native_host,
                 }),
             }),
             Err(Error::Conflict) => self

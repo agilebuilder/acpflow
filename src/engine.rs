@@ -2064,6 +2064,37 @@ impl Engine {
         }
         Ok(())
     }
+    /// Original M2 native proof/kill/drain path, after the owner stopped its
+    /// business driver and durably fenced. This is not Detached or pin release.
+    #[cfg(all(feature = "integration", windows))]
+    pub(crate) async fn cleanup_quarantined_secret(
+        &self,
+        authority: &Arc<crate::integration::guard::Authority>,
+    ) -> Result<()> {
+        let flows = {
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            let current = store
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .clone()
+                .ok_or(Error::PermissionDenied)?;
+            if !Arc::ptr_eq(&current, authority) {
+                return Err(Error::PermissionDenied);
+            }
+            let flow = store.flow(&authority.flow)?;
+            if !crate::integration::native::has_secrets(&flow.definition) {
+                return Ok(());
+            }
+            crate::integration::cleanup::native_flows(&store, authority)?
+        };
+        // No Store/transaction/scope guard survives a native wait. Each sealed
+        // receipt is authenticated again by its own exact cleanup transaction.
+        for flow in flows {
+            self.cleanup_native_records(&flow, false).await?;
+        }
+        Ok(())
+    }
     #[cfg(target_os = "macos")]
     async fn cleanup_native_records(&self, flow: &str, keep_cached: bool) -> Result<()> {
         self.cleanup_mac_native_records(flow, keep_cached, keep_cached)
