@@ -1,0 +1,63 @@
+{
+  "acpflow_version": "1",
+  "flow": {
+    "id": "mcp-error-example",
+    "contract_version": "1",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "fail"
+      ],
+      "properties": {
+        "fail": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "outputs": [
+      {
+        "name": "value",
+        "from": "nodes.answer.output.structured.value"
+      }
+    ],
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "value"
+      ],
+      "properties": {
+        "value": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "runtimes": {},
+  "nodes": [
+    {
+      "id": "answer",
+      "type": "code",
+      "input": {
+        "source": "flow.input"
+      },
+      "code": "if (input.fail) throw new Error(\"example failure\"); return {value: 42};",
+      "limits": {
+        "timeout_ms": 5000
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "begin",
+      "from": "start",
+      "to": "answer"
+    },
+    {
+      "id": "end",
+      "from": "answer",
+      "to": "end"
+    }
+  ]
+}

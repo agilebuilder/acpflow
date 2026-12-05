@@ -1,0 +1,83 @@
+{
+  "acpflow_version": "1",
+  "flow": {
+    "id": "mcp-approval-example",
+    "contract_version": "1",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "outputs": [
+      {
+        "name": "approved",
+        "from": "nodes.answer.output.structured.approved"
+      },
+      {
+        "name": "value",
+        "from": "nodes.answer.output.structured.value"
+      }
+    ],
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "approved",
+        "value"
+      ],
+      "properties": {
+        "approved": {
+          "type": "boolean"
+        },
+        "value": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "runtimes": {},
+  "nodes": [
+    {
+      "id": "review",
+      "type": "approval",
+      "title": "Example business decision",
+      "input": {
+        "template": "Approve the example calculation?"
+      },
+      "approve_edge": "yes",
+      "reject_edge": "no"
+    },
+    {
+      "id": "answer",
+      "type": "code",
+      "input": {
+        "source": "nodes.review.output"
+      },
+      "code": "return {approved: input.structured.approved === true, value: input.structured.approved ? 42 : 0};",
+      "limits": {
+        "timeout_ms": 5000
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "begin",
+      "from": "start",
+      "to": "review"
+    },
+    {
+      "id": "yes",
+      "from": "review",
+      "to": "answer"
+    },
+    {
+      "id": "no",
+      "from": "review",
+      "to": "answer"
+    },
+    {
+      "id": "end",
+      "from": "answer",
+      "to": "end"
+    }
+  ]
+}

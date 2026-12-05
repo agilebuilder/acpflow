@@ -1,5 +1,9 @@
 # MCP stdio Code tools
 
+For a standalone Node CLI consumer with discovery, explicit form decisions,
+schema/output/error examples and call interruption, see the
+[public MCP example](../examples/mcp/README.md).
+
 Run `acpflow-mcp --profile <absolute protected launch profile>` with the
 `integration` Cargo feature. Provision the profile through the existing trusted
 `acpflow-acp init` operator command. The token remains in that protected file;
