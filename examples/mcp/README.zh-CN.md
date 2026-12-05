@@ -4,7 +4,8 @@
 不调用 Agent、模型或付费服务，也不读取受保护配置中的 token。
 完整构建和初始化参数见 [英文说明](README.md)。使用仓库外的新私有目录和独立工作目录，
 以现有 `acpflow-acp private-dir`、`init` 创建配置；审批 fixture 初始化时显式选择
-`--interaction workflow_approval`。本地 Code 不代表操作系统沙箱。
+`--interaction workflow_approval`。工作流使用现有的沙箱 JavaScript Code worker，
+不启动 Agent Runtime。
 
 ```text
 node examples/mcp/client.mjs ABS_MCP_SERVER ABS_PRIVATE_PROFILE list
@@ -29,7 +30,8 @@ MCP 没有“仅保存决定、之后再 Continue”的客户端接口。批准�
 `{"fail":"invalid"}` 在执行前被输入 schema 拒绝。JSON-RPC 错误与工具错误不同。
 
 stdout 保存完整协议和结果，stderr 是提示及服务诊断；不要将凭据作为输入。
-业务交互上限 90 秒，关闭服务 stdin 后最多等待 35 秒，再仅终止直接子进程并报失败；
-这不证明后代清理完成，也不是服务端 300 秒生产超时的验收。
+业务交互上限 90 秒，关闭服务 stdin 后最多等待 35 秒，再仅请求终止直接子进程，
+最多再等 5 秒观察 close。仍未观察到时，记录实际 PID 和未知终态，释放客户端自己的
+管道端点并报失败。这不证明后代清理完成，也不是服务端 300 秒生产超时的验收。
 退出 0 仅表示发现、成功或明确中断且服务正常退出；错误退出 1。
 此例不声明原生关闭、detach/attach、secret 或全 Runtime 支持。

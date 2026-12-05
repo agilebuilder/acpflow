@@ -125,6 +125,14 @@ function result(message) {
   }
   return message.result;
 }
+async function observeExit(milliseconds) {
+  let deadline;
+  try {
+    return await Promise.race([exited, new Promise(resolve => {
+      deadline = setTimeout(() => resolve(null), milliseconds);
+    })]);
+  } finally { clearTimeout(deadline); }
+}
 try {
   const initialized = result(await request("initialize", { protocolVersion: "2025-11-25", capabilities: { elicitation: { form: {} } }, clientInfo: { name: "acpflow-public-mcp-example", version: "1" } }).promise);
   if (initialized?.protocolVersion !== "2025-11-25") throw new Error("version_refused");
@@ -162,9 +170,19 @@ try {
   clearTimeout(timer);
   human.close();
   child.stdin.end();
-  const shutdown = setTimeout(() => { child.kill(); }, 35_000);
-  const terminal = await exited;
-  clearTimeout(shutdown);
-  display({ serverExit: terminal, interrupted, cleanupCertified: false });
-  if (terminal.code !== 0 || buffer.length) process.exitCode = 1;
+  let terminal = await observeExit(35_000);
+  let killRequested = false;
+  if (!terminal) {
+    killRequested = child.kill();
+    terminal = await observeExit(5_000);
+    // An inherited pipe can outlive the direct child. Keep its actual PID in
+    // the result, release only our pipe endpoints and do not await close again.
+    if (!terminal) {
+      child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+      child.unref();
+    }
+    process.exitCode = 1;
+  }
+  display({ serverExit: terminal, serverPid: child.pid, killRequested, interrupted, cleanupCertified: false });
+  if (!terminal || terminal.code !== 0 || buffer.length) process.exitCode = 1;
 }

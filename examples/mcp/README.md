@@ -2,7 +2,8 @@
 
 This standalone consumer uses Node built-ins and the real MCP stdio server.
 It does not import the Engine, SDK or a verifier. No Agent, model, account or
-paid service is involved. The workflows execute local Code, not an OS sandbox.
+paid service is involved. Workflows use the existing sandboxed JavaScript Code
+worker; these examples do not launch Agent runtimes.
 
 Build the normal programs with `cargo build --locked --features integration
 --bin acpflow-acp --bin acpflow-mcp --bin acpflow-code-worker`. Run trusted
@@ -60,8 +61,11 @@ general Draft-7 validator or a protocol conformance suite.
 Exit 0 means discovery, success or an explicitly acknowledged interruption
 completed with a normal server exit; tool/protocol/example failures exit 1.
 The example bounds its interaction at 90 seconds and waits up to 35 seconds
-after closing server stdin, then terminates only its direct child if necessary.
-That fallback fails the example and does not certify descendant cleanup. It
+after closing server stdin, then requests termination of only its direct child
+if necessary and waits at most another 5 seconds for `close`. If that event
+remains absent (for example, a descendant holds a pipe), it records the actual
+PID and an unknown exit, releases its own pipe endpoints and fails. That
+fallback does not certify descendant cleanup. It
 does not exercise or shorten the server's 300-second production deadline.
 Cancellation and EOF remain authority-loss paths. No detach/attach, native
 closure, secret or broader Runtime qualification is claimed.
