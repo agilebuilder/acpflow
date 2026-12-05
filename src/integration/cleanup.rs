@@ -172,7 +172,7 @@ impl Scope {
         }
         verify_rows(connection, &plan.changes)
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn receipt(self) -> Result<Receipt> {
         let mut state = self.0.0.lock().map_err(|_| Error::Storage)?;
         let plan = state.take().ok_or(Error::Corrupt)?;
@@ -182,9 +182,9 @@ impl Scope {
         Ok(Receipt(plan.changes))
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct Receipt(Vec<Change>);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Receipt {
     fn verify(&self, connection: &Connection) -> Result<()> {
         verify_rows(connection, &self.0)
@@ -482,7 +482,7 @@ pub(super) fn fence(store: &mut Store, authority: &Arc<Authority>) -> Result<()>
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn native_identity(connection: &Connection, authority: &Authority, ids: &[String]) -> Result<()> {
     super::storage::preflight(connection)?;
     if super::guard::version(connection)? != 2 || authority.live.load(Ordering::Acquire) {
@@ -547,7 +547,7 @@ fn native_identity(connection: &Connection, authority: &Authority, ids: &[String
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn native_flows(store: &Store, authority: &Arc<Authority>) -> Result<Vec<String>> {
     let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
     if !operation
@@ -568,7 +568,7 @@ pub(crate) fn native_flows(store: &Store, authority: &Arc<Authority>) -> Result<
 /// Existing sealed native evidence, never a wire receipt or a new launch grant.
 /// The receipt's native vacancy guard remains borrowed through durable outcome
 /// reconciliation; this routine changes event/bookkeeping rows only.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn close_native(
     store: &mut Store,
     authority: &Arc<Authority>,
@@ -620,13 +620,18 @@ pub(crate) fn close_native(
         entry,
         rows,
     };
-    if sql(tx.commit()).is_ok() {
+    #[cfg(target_os = "linux")]
+    crate::engine::fault_hook("integration-native-close-before-commit", flow);
+    let result = sql(tx.commit());
+    #[cfg(target_os = "linux")]
+    crate::engine::fault_hook("integration-native-close-after-commit", flow);
+    if result.is_ok() {
         return Ok(());
     }
     reconcile_native(store, authority, &commit)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct NativeCommitReceipt<'a> {
     operation: &'a crate::store::DriverLock,
     proof: &'a crate::agent_process::CleanupReceipt,
@@ -636,7 +641,7 @@ struct NativeCommitReceipt<'a> {
     rows: Receipt,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn reconcile_native(
     store: &Store,
     authority: &Authority,
@@ -682,7 +687,84 @@ fn reconcile_native(
     })
 }
 
-#[cfg(windows)]
+/// Durable revoke precedes any Linux native kill. Only this fixed event and
+/// its exact outbox/chain projection are authorized after the persistent fence.
+#[cfg(target_os = "linux")]
+pub(crate) fn revoke_native(
+    store: &mut Store,
+    authority: &Arc<Authority>,
+    flow: &str,
+    nonce: &str,
+) -> Result<()> {
+    let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
+    if !operation
+        .as_ref()
+        .is_some_and(|lock| lock.proves(store.database_path(), &authority.operation))
+    {
+        return Err(Error::Busy);
+    }
+    let ids = family(&store.connection, &authority.flow)?;
+    if !ids.iter().any(|id| id == flow) {
+        return Err(Error::PermissionDenied);
+    }
+    let _locks = ids
+        .iter()
+        .map(|id| Store::maintenance_lock(store.database_path(), id))
+        .collect::<Result<Vec<_>>>()?;
+    let context = store.integration_cleanup.clone();
+    let tx = sql(store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate))?;
+    native_identity(&tx, authority, &ids)?;
+    let (revoked, new) = crate::agent_process::journal::native_revoke_fact(&tx, flow, nonce)?;
+    if revoked {
+        return if crate::store::find_event(&tx, &new.event_id)?
+            .is_some_and(|event| event.same_content(&new))
+        {
+            Ok(())
+        } else {
+            Err(Error::Corrupt)
+        };
+    }
+    let entry = crate::store::prepare_uncommitted(&tx, &new, None, None)?;
+    let scope = Scope::install(&context, event_changes(&tx, &entry)?)?;
+    crate::store::insert_prepared(&tx, &entry)?;
+    crate::outbox::enqueue(&tx, &entry)?;
+    sql(tx.execute(
+        "UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1",
+        params![flow, entry.seq, entry.hash, entry.ts],
+    ))?;
+    scope.verify(&tx)?;
+    let rows = scope.receipt()?;
+    crate::engine::fault_hook("integration-native-revoke-before-commit", flow);
+    let result = sql(tx.commit());
+    crate::engine::fault_hook("integration-native-revoke-after-commit", flow);
+    if result.is_ok() {
+        return Ok(());
+    }
+    // Scope was removed before COMMIT. Never accept staged same-connection rows.
+    if !store.connection.is_autocommit() {
+        return Err(Error::Busy);
+    }
+    let fresh = Store::open_read_only(store.database_path())?;
+    fresh.consistent_read(|reader| {
+        native_identity(&reader.connection, authority, &ids)?;
+        rows.verify(&reader.connection)?;
+        let (revoked, expected) =
+            crate::agent_process::journal::native_revoke_fact(&reader.connection, flow, nonce)?;
+        let actual =
+            crate::store::find_event(&reader.connection, &entry.event_id)?.ok_or(Error::Busy)?;
+        if !revoked
+            || !entry.same_content(&expected)
+            || event::canonical_encode(&entry)? != event::canonical_encode(&actual)?
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    })
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn own_native(
     store: &mut Store,
     authority: &Arc<Authority>,
@@ -740,7 +822,7 @@ pub(crate) fn own_native(
     reconcile_native_own(store, authority, &commit)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct NativeOwnCommitReceipt<'a> {
     operation: &'a crate::store::DriverLock,
     proof: &'a crate::agent_process::Accepted,
@@ -750,7 +832,7 @@ struct NativeOwnCommitReceipt<'a> {
     rows: Receipt,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn reconcile_native_own(
     store: &Store,
     authority: &Authority,

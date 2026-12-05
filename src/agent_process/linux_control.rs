@@ -109,6 +109,10 @@ pub struct Control {
     stream: Option<UnixStream>,
     ready: Option<Ready>,
     authorized: bool,
+    #[cfg(feature = "integration")]
+    retired_closed: bool,
+    #[cfg(feature = "integration")]
+    sending: bool,
 }
 impl Control {
     pub(crate) fn new(nonce: &str, domain: Arc<Domain>) -> Result<Self> {
@@ -122,6 +126,10 @@ impl Control {
             stream: None,
             ready: None,
             authorized: false,
+            #[cfg(feature = "integration")]
+            retired_closed: false,
+            #[cfg(feature = "integration")]
+            sending: false,
         })
     }
     pub(crate) fn prepare(
@@ -237,12 +245,80 @@ impl Control {
         self.authorized = true;
         Ok(())
     }
+    #[cfg(feature = "integration")]
+    pub(crate) fn prepare_send(
+        &self,
+        permit: &LaunchPermit,
+        payload: &Authorization,
+    ) -> Result<()> {
+        permit.validate_payload(payload)?;
+        if self.ready.as_ref() != Some(permit.ready()) || self.authorized || self.sending {
+            return Err(Error::Conflict);
+        }
+        self.cell.verify()
+    }
+    /// Memory-only linearization under the existing final Store/Scope gates.
+    #[cfg(feature = "integration")]
+    pub(crate) fn mark_sending(&mut self) -> Result<()> {
+        if self.authorized || self.sending {
+            return Err(Error::Conflict);
+        }
+        self.sending = true;
+        Ok(())
+    }
+    #[cfg(feature = "integration")]
+    pub(crate) fn send_marked(&mut self, payload: &Authorization) -> Result<()> {
+        if !self.sending || self.authorized {
+            return Err(Error::Transition);
+        }
+        write_frame(self.stream.as_mut().ok_or(Error::Transition)?, payload)?;
+        self.authorized = true;
+        Ok(())
+    }
+    #[cfg(feature = "integration")]
+    pub(crate) fn retire_unstarted(&mut self) -> Result<()> {
+        // Only the actual pre-authorization Control may clean its own pinned
+        // empty Cell when the authenticated journal proves Started absent.
+        if self.authorized || self.sending {
+            return Err(Error::Transition);
+        }
+        if self.retired_closed {
+            return Ok(());
+        }
+        self.cell.remove_empty()?;
+        self.retired_closed = true;
+        Ok(())
+    }
+    #[cfg(feature = "integration")]
+    pub(crate) fn retire_closed(&mut self, record: &super::journal::LaunchRecord) -> Result<()> {
+        if !record.closed
+            || self.origin.as_ref() != Some(record.origin())
+            || self
+                .ready
+                .as_ref()
+                .is_some_and(|ready| record.ready.as_ref() != Some(ready))
+        {
+            return Err(Error::Corrupt);
+        }
+        // The authenticated journal fact already proved this same cell empty.
+        // Resource-only release must not kill a missing or replaced cell.
+        self.retired_closed = true;
+        Ok(())
+    }
     pub fn revoke(&self) -> Result<()> {
+        #[cfg(feature = "integration")]
+        if self.retired_closed {
+            return Ok(());
+        }
         self.cell.kill()
     }
 }
 impl Drop for Control {
     fn drop(&mut self) {
+        #[cfg(feature = "integration")]
+        if self.retired_closed {
+            return;
+        }
         let _ = self.cell.kill();
     }
 }

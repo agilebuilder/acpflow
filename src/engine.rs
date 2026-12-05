@@ -122,6 +122,8 @@ struct NativeJournal {
     node: String,
     #[cfg(target_os = "macos")]
     known: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    authority: Option<Arc<crate::integration::guard::Authority>>,
 }
 #[cfg(target_os = "macos")]
 impl crate::acp::macos_injected::Journal for NativeJournal {
@@ -195,6 +197,37 @@ impl crate::acp::macos_injected::Journal for NativeJournal {
 }
 #[cfg(any(windows, target_os = "linux"))]
 impl crate::acp::injected::Journal for NativeJournal {
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    fn controlled(&self) -> bool {
+        self.authority.is_some()
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    fn send(
+        &self,
+        scope: &crate::acp::callback_scope::Scope,
+        control: &mut crate::agent_process::Control,
+        permit: crate::agent_process::LaunchPermit,
+        payload: &crate::agent_process::Authorization,
+    ) -> Result<()> {
+        control.prepare_send(&permit, payload)?;
+        fault_hook("agent-native-before-send-mark", &self.flow);
+        self.state
+            .store
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .with_agent_send_authority(&self.flow, &self.node, &permit, || {
+                scope.while_open(|| control.mark_sending())
+            })?;
+        // Only a known committed Sending transition can perform actual IPC.
+        // The producer Lease and actual Control remain owned across this IO.
+        control.send_marked(payload)
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    fn fence_local(&self) {
+        if let Some(authority) = &self.authority {
+            authority.live.store(false, Ordering::Release);
+        }
+    }
     fn start(&self, origin: &crate::agent_process::LaunchOrigin) -> Result<()> {
         self.state
             .write(|store| store.start_agent_launch(&self.node, origin))?;
@@ -1993,18 +2026,36 @@ impl Engine {
         let database = self.state.store.lock().unwrap().database_path().to_owned();
         let records = self.state.store.lock().unwrap().agent_launches(flow)?;
         for record in records {
+            if keep_cached && self.pool.has_native(&record.nonce).await {
+                continue;
+            }
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            if let Some(scope) = crate::acp::callback_scope::Scope::registered(&record.nonce)? {
+                // Wrap every saved responsibility before the first await. A
+                // cancelled retry returns all uncompleted entries to the scope.
+                if let Some(custody) = crate::acp::linux_retained::Custody::take(scope)? {
+                    custody.finish().await?;
+                }
+            }
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            let record = self
+                .state
+                .store
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .agent_launches(flow)?
+                .into_iter()
+                .find(|current| current.nonce == record.nonce)
+                .ok_or(Error::Corrupt)?;
             if record.closed {
                 #[cfg(target_os = "linux")]
                 let _ = crate::agent_process::cleanup_closed_record(&record);
                 continue;
             }
-            if keep_cached && self.pool.has_native(&record.nonce).await {
-                continue;
-            }
             if let Some(scope) = crate::acp::callback_scope::Scope::registered(&record.nonce)? {
                 scope.seal()?;
             }
-            #[cfg(all(windows, feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             let retirement_scope = crate::acp::callback_scope::Scope::registered(&record.nonce)?;
             #[cfg(target_os = "linux")]
             self.state
@@ -2034,9 +2085,9 @@ impl Engine {
                 if current.closed {
                     break;
                 }
-                #[cfg(all(windows, feature = "integration"))]
+                #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
                 let callback_scope = retirement_scope.clone();
-                #[cfg(not(all(windows, feature = "integration")))]
+                #[cfg(not(all(any(windows, target_os = "linux"), feature = "integration")))]
                 let callback_scope = crate::acp::callback_scope::Scope::registered(&record.nonce)?;
                 let proof = if let Some(scope) = callback_scope.as_ref() {
                     tokio::time::timeout_at(deadline, scope.drain())
@@ -2045,7 +2096,7 @@ impl Engine {
                 } else {
                     crate::acp::callback_scope::Drained::parent_exited(&current)
                 };
-                #[cfg(all(windows, feature = "integration"))]
+                #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
                 let _retirement = match callback_scope.as_ref() {
                     Some(scope) => Some(
                         tokio::time::timeout_at(deadline, scope.retire())
@@ -2054,7 +2105,7 @@ impl Engine {
                     ),
                     None => None,
                 };
-                #[cfg(all(windows, feature = "integration"))]
+                #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
                 let current = self
                     .state
                     .store
@@ -2064,11 +2115,11 @@ impl Engine {
                     .into_iter()
                     .find(|current| current.nonce == record.nonce)
                     .ok_or(Error::Corrupt)?;
-                #[cfg(all(windows, feature = "integration"))]
+                #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
                 if current.closed {
                     break;
                 }
-                #[cfg(all(windows, feature = "integration"))]
+                #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
                 let current = if proof.is_ok() && current.ready.is_none() {
                     if let Some(scope) = callback_scope.as_ref()
                         && let Some(accepted) = scope.accepted()?
@@ -2114,7 +2165,7 @@ impl Engine {
     }
     /// Original M2 native proof/kill/drain path, after the owner stopped its
     /// business driver and durably fenced. This is not Detached or pin release.
-    #[cfg(all(feature = "integration", windows))]
+    #[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
     pub(crate) async fn cleanup_quarantined_secret(
         &self,
         authority: &Arc<crate::integration::guard::Authority>,
@@ -2138,6 +2189,18 @@ impl Engine {
         };
         // No Store/transaction/scope guard survives a native wait. Each sealed
         // receipt is authenticated again by its own exact cleanup transaction.
+        #[cfg(target_os = "linux")]
+        for scope in crate::acp::callback_scope::Scope::retained_scopes(authority)? {
+            if let Some(custody) = crate::acp::linux_retained::Custody::take(scope.clone())? {
+                custody.finish().await?;
+            } else {
+                scope.seal()?;
+                tokio::time::timeout(Duration::from_secs(30), scope.drain())
+                    .await
+                    .map_err(|_| Error::Busy)??;
+                scope.unregister()?;
+            }
+        }
         for flow in flows {
             self.cleanup_native_records(&flow, false).await?;
         }
@@ -2478,6 +2541,19 @@ impl Engine {
                 uuid::Uuid::from_bytes(crate::vault::crypto::salt().map_err(|_| Error::Storage)?)
                     .to_string();
             let scope = crate::acp::callback_scope::Scope::new(nonce.clone())?;
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            let journal_authority = {
+                let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+                store
+                    .integration_context
+                    .lock()
+                    .map_err(|_| Error::Storage)?
+                    .clone()
+            };
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            if let Some(authority) = journal_authority.as_ref() {
+                scope.bind_native_owner(authority.clone())?;
+            }
             Some(Arc::new(crate::acp::injected::Context {
                 flow_id: node.flow_instance_id.clone(),
                 #[cfg(target_os = "linux")]
@@ -2497,6 +2573,8 @@ impl Engine {
                 values,
                 #[cfg(any(windows, target_os = "linux"))]
                 journal: Arc::new(NativeJournal {
+                    #[cfg(all(target_os = "linux", feature = "integration"))]
+                    authority: journal_authority,
                     state: self.state.clone(),
                     flow: node.flow_instance_id.clone(),
                     node: node.id.clone(),

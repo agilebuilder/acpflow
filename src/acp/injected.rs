@@ -34,6 +34,22 @@ pub(crate) trait Journal: Send + Sync {
     fn closed(&self, receipt: &CleanupReceipt) -> Result<()>;
     #[cfg(target_os = "linux")]
     fn revoke(&self, nonce: &str) -> Result<()>;
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    fn controlled(&self) -> bool {
+        false
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    fn send(
+        &self,
+        _scope: &Scope,
+        _control: &mut agent_process::Control,
+        _permit: LaunchPermit,
+        _payload: &Authorization,
+    ) -> Result<()> {
+        Err(Error::PermissionDenied)
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    fn fence_local(&self) {}
 }
 pub(crate) struct Context {
     #[cfg(target_os = "macos")]
@@ -181,6 +197,21 @@ impl Native {
         self.child.as_mut().ok_or(Error::Transition)
     }
     pub(crate) async fn finish(mut self) -> Result<()> {
+        #[cfg(all(target_os = "linux", feature = "integration"))]
+        if self.context.journal.controlled() {
+            let custody = super::linux_retained::Custody::new(
+                self.context.scope.clone(),
+                self.context.journal.clone(),
+                self.context.database.clone(),
+                self.context.nonce.clone(),
+                self.child.take(),
+                self.control.take(),
+                self.credential.take(),
+            );
+            self.armed = false;
+            self.context.scope.native_leave();
+            return custody.finish().await;
+        }
         self.armed = false;
         self.context
             .cleanup(
@@ -195,6 +226,26 @@ impl Native {
 impl Drop for Native {
     fn drop(&mut self) {
         if !self.armed {
+            return;
+        }
+        #[cfg(all(target_os = "linux", feature = "integration"))]
+        if self.context.journal.controlled() {
+            let custody = super::linux_retained::Custody::new(
+                self.context.scope.clone(),
+                self.context.journal.clone(),
+                self.context.database.clone(),
+                self.context.nonce.clone(),
+                self.child.take(),
+                self.control.take(),
+                self.credential.take(),
+            );
+            self.context.scope.native_leave();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = custody.finish().await;
+                });
+            }
+            // Without a Runtime, dropping custody parks the actual resources.
             return;
         }
         let context = self.context.clone();
@@ -212,8 +263,143 @@ impl Drop for Native {
         }
     }
 }
+/// Controlled Linux keeps producer outputs in the actual Scope before their
+/// leases end. Ordinary M2 and other platforms retain the existing path below.
+#[cfg(all(target_os = "linux", feature = "integration"))]
+async fn spawn_controlled_linux(context: Arc<Context>) -> Result<Native> {
+    use super::linux_retained::{ControlCarrier, ControlProducer, publish_credential};
+    let mut native = Native {
+        context: context.clone(),
+        child: None,
+        control: None,
+        credential: None,
+        armed: true,
+    };
+    context.scope.native_enter();
+    let _factory = context.scope.enter()?;
+    let creation = context.scope.enter()?;
+    let factory_context = context.clone();
+    tokio::task::spawn_blocking(move || {
+        let result =
+            agent_process::credential::create(&factory_context.database, &factory_context.nonce);
+        let result = result.map(|credential| {
+            crate::engine::fault_hook("agent-native-credential-created", &factory_context.flow_id);
+            publish_credential(&factory_context, credential)
+        });
+        drop(creation);
+        crate::engine::fault_hook(
+            "agent-native-credential-published",
+            &factory_context.flow_id,
+        );
+        drop(factory_context);
+        result
+    })
+    .await
+    .map_err(|_| Error::Storage)??;
+    native.credential = Some(context.scope.receive_native_credential()?);
+    let control = agent_process::Control::new(&context.nonce, context.cgroup.clone())?;
+    let mut carrier = ControlCarrier::new(context.clone(), control);
+    let origin = Arc::new(
+        carrier
+            .control()?
+            .prepare(native.credential.as_ref().ok_or(Error::Storage)?)?,
+    );
+    context.scope.bind(origin.clone())?;
+    crate::engine::fault_hook("agent-native-pre-started", &context.flow_id);
+    context.journal.start(&origin)?;
+    native.control = Some(carrier.receive()?);
+    let mut command = Command::new(&context.launcher);
+    command
+        .args([
+            "--nonce",
+            &context.nonce,
+            "--parent",
+            &std::process::id().to_string(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::from(
+            native
+                .credential
+                .as_ref()
+                .ok_or(Error::Storage)?
+                .file
+                .try_clone()
+                .map_err(|_| Error::Storage)?,
+        ))
+        .kill_on_drop(false);
+    native
+        .control
+        .as_ref()
+        .ok_or(Error::Storage)?
+        .configure(&mut command)?;
+    let child = command.spawn().map_err(|_| Error::Agent)?;
+    let pid = child.id().ok_or(Error::Storage)?;
+    native.child = Some(child);
+    let credential = native
+        .credential
+        .as_ref()
+        .ok_or(Error::Storage)?
+        .file
+        .try_clone()
+        .map_err(|_| Error::Storage)?;
+    let acceptance = context.scope.enter()?;
+    let carrier = ControlCarrier::new(
+        context.clone(),
+        native.control.take().ok_or(Error::Storage)?,
+    );
+    let mut producer = ControlProducer::new(carrier, acceptance);
+    let accepted_flow = context.flow_id.clone();
+    let accepted = tokio::task::spawn_blocking(move || {
+        let accepted = producer.control()?.accept_verified(pid, &credential)?;
+        crate::engine::fault_hook("agent-native-accepted", &accepted_flow);
+        let accepted = producer.retain(accepted)?;
+        producer.publish()?;
+        Ok::<_, Error>(accepted)
+    })
+    .await
+    .map_err(|_| Error::Storage)??;
+    native.control = Some(context.scope.receive_native_control()?);
+    context.journal.own(&accepted)?;
+    let permit = context
+        .journal
+        .authorize(&context.nonce)?
+        .ok_or(Error::AgentCancelled)?;
+    let payload = Authorization {
+        protocol: agent_process::current_protocol().into(),
+        nonce: context.nonce.clone(),
+        runtime: context.runtime.clone(),
+        workspace: context.workspace.clone(),
+        references: context.references.clone(),
+        values: context.values.clone(),
+    };
+    let authorization = context.scope.enter()?;
+    let carrier = ControlCarrier::new(
+        context.clone(),
+        native.control.take().ok_or(Error::Storage)?,
+    );
+    let mut producer = ControlProducer::new(carrier, authorization);
+    let sending_context = context.clone();
+    tokio::task::spawn_blocking(move || {
+        sending_context.journal.send(
+            &sending_context.scope,
+            producer.control()?,
+            permit,
+            &payload,
+        )?;
+        producer.publish()
+    })
+    .await
+    .map_err(|_| Error::Storage)??;
+    native.control = Some(context.scope.receive_native_control()?);
+    Ok(native)
+}
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) async fn spawn(context: Arc<Context>) -> Result<Native> {
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    if context.journal.controlled() {
+        return spawn_controlled_linux(context).await;
+    }
     let mut native = Native {
         context: context.clone(),
         child: None,

@@ -1,4 +1,4 @@
-# Trusted Windows secret-Agent owner
+# Trusted secret-Agent owners
 
 This Rust embedding configuration is a limited Windows checkpoint. It uses the existing native secret-Agent protocol and an explicitly unlocked Vault; it does not enable Agent workflows in MCP, the sidecar, or ACP transport configuration.
 
@@ -14,4 +14,6 @@ Success of this limited native close keeps the nonterminal business state, opera
 
 The Windows path also retains a genuine Accepted from an already-entered native handshake before releasing that producer's callback Lease. Dropping the async parent cannot discard this identity. After actual kill/wait, credential release and callback drain, same-origin retirement serializes late Own/readback/Close bookkeeping. Own does not grant a Runtime authorization or sending permit. Concurrent cleanup re-reads the committed record instead of applying a stale Own after Close.
 
-Linux revocation, Mac cleanup, their platform-specific late ownership, complete family recovery, cold/double-death, final Detached and epoch attach require their remaining implementation and platform evidence. New plain no-Vault custody has a separate approval boundary.
+The Linux candidate adds the explicit `SecretAgentHost::linux(vault, absolute_launcher_path, delegated_cgroup_root)` constructor for the existing Linux v2 backend. It requires a real ordinary-user, administrator-delegated cgroup domain with the driver already placed inside it. The constructor does not perform delegation or unlock a Vault. This candidate is not yet Linux native-qualified and does not enable Linux recovery. Its controlled producers retain actual resources before releasing callback leases; fixed Revoke bookkeeping precedes native kill, and a current-authority/Scope Sending transition must commit before actual IPC. Interrupted pre-Started setup removes only its original identity-checked empty Cell, without synthetic lifecycle events.
+
+Linux native qualification, Mac cleanup, their platform-specific late ownership, complete family recovery, cold/double-death, final Detached and epoch attach require their remaining implementation and platform evidence. New plain no-Vault custody has a separate approval boundary.

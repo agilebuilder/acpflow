@@ -754,7 +754,7 @@ impl Store {
     /// after cancellation: recording an already-born helper is cleanup evidence,
     /// never permission to execute the third-party runtime.
     pub fn own_agent_launch(&mut self, flow: &str, accepted: &Accepted) -> Result<()> {
-        #[cfg(all(feature = "integration", windows))]
+        #[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
         {
             let authority = self
                 .integration_context
@@ -890,22 +890,28 @@ impl Store {
     /// never changes historical Windows v1 records or issues execution permits.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn revoke_agent_launch(&mut self, flow: &str, nonce: &str) -> Result<()> {
+        #[cfg(all(feature = "integration", target_os = "linux"))]
+        {
+            let authority = self
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .clone();
+            if let Some(authority) = authority
+                && !authority.live.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return crate::integration::cleanup::revoke_native(self, &authority, flow, nonce);
+            }
+        }
         self.apply_events(
             |tx| {
                 let history = replay(tx, flow)?;
                 let record = history.records.get(nonce).ok_or(Error::Transition)?;
-                if (record.origin.linux.is_none() && record.origin.macos.is_none())
-                    || record.revoked
-                    || record.closed
-                {
+                if record.origin.linux.is_none() && record.origin.macos.is_none() {
                     return Ok(vec![]);
                 }
-                Ok(vec![
-                    Change::Revoke {
-                        nonce: nonce.into(),
-                    }
-                    .new_event(flow, &record.birth_node_id)?,
-                ])
+                let (revoked, event) = native_revoke_fact(tx, flow, nonce)?;
+                Ok(if revoked { vec![] } else { vec![event] })
             },
             None,
             |_, _| Ok(false),
@@ -922,7 +928,7 @@ impl Store {
         flow: &str,
         receipt: &super::CleanupReceipt,
     ) -> Result<()> {
-        #[cfg(all(feature = "integration", windows))]
+        #[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
         {
             let authority = self
                 .integration_context
@@ -1091,7 +1097,7 @@ pub(crate) fn native_close_fact(
     .new_event(flow, &record.birth_node_id)?;
     Ok((record.closed, event))
 }
-#[cfg(all(feature = "integration", windows))]
+#[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
 pub(crate) fn verify_native_closed_receipt(
     connection: &Connection,
     flow: &str,
@@ -1149,7 +1155,7 @@ pub(crate) fn native_own_event(
     let (owned, event) = native_own_fact(connection, flow, accepted)?;
     Ok(if owned { vec![] } else { vec![event] })
 }
-#[cfg(all(feature = "integration", windows))]
+#[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
 pub(crate) fn verify_native_owned_receipt(
     connection: &Connection,
     flow: &str,
@@ -1163,6 +1169,27 @@ pub(crate) fn verify_native_owned_receipt(
         return Err(Error::Busy);
     }
     Ok(())
+}
+
+/// Exact incurred Linux/Mac revocation; never grants execution permission.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn native_revoke_fact(
+    connection: &Connection,
+    flow: &str,
+    nonce: &str,
+) -> Result<(bool, NewEvent)> {
+    let history = replay(connection, flow)?;
+    let record = history.records.get(nonce).ok_or(Error::Transition)?;
+    if record.origin.linux.is_none() && record.origin.macos.is_none() {
+        return Err(Error::Transition);
+    }
+    Ok((
+        record.revoked || record.closed,
+        Change::Revoke {
+            nonce: nonce.into(),
+        }
+        .new_event(flow, &record.birth_node_id)?,
+    ))
 }
 
 #[cfg(test)]

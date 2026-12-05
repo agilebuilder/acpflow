@@ -378,13 +378,13 @@ impl Integration {
         if !super::native::has_secrets(frozen) {
             return Ok(None);
         }
-        if !super::native::secret_only(frozen)
-            || frozen.agent_executor.as_deref() != Some(crate::agent_process::PROTOCOL)
-            || guard::version(&self.store.connection)? != 2
-        {
+        if !super::native::secret_only(frozen) || guard::version(&self.store.connection)? != 2 {
             return Err(Error::PermissionDenied);
         }
         let owner = self.native_host.clone().ok_or(Error::PermissionDenied)?;
+        if frozen.agent_executor.as_deref() != Some(owner.protocol()) {
+            return Err(Error::PermissionDenied);
+        }
         owner.matches(self.store.database_path())?;
         Ok(Some(owner))
     }

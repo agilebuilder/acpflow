@@ -13,10 +13,11 @@ use std::{
 pub struct SecretAgentHost {
     vault: Arc<UnlockedVault>,
     launcher: PathBuf,
+    cgroup: Option<PathBuf>,
 }
 impl SecretAgentHost {
-    /// This first integration checkpoint enables the existing Windows secret
-    /// backend only. Other native platforms retain their separate gates.
+    /// Explicit existing Windows v1 secret backend. Linux has a separate
+    /// deployment constructor and per-platform qualification gate.
     pub fn windows(vault: Arc<UnlockedVault>, launcher: &Path) -> Result<Self> {
         if !cfg!(windows) || !launcher.is_absolute() || !launcher.is_file() {
             return Err(Error::Configuration);
@@ -24,18 +25,50 @@ impl SecretAgentHost {
         Ok(Self {
             vault,
             launcher: dunce::canonicalize(launcher).map_err(|_| Error::Configuration)?,
+            cgroup: None,
         })
     }
+    /// Explicit existing Linux v2 host. This is not cgroup delegation or a Vault
+    /// unlock grant; the existing native preflight must pass before secret read.
+    pub fn linux(vault: Arc<UnlockedVault>, launcher: &Path, cgroup: &Path) -> Result<Self> {
+        if !cfg!(target_os = "linux")
+            || !launcher.is_absolute()
+            || !launcher.is_file()
+            || !cgroup.is_absolute()
+            || !cgroup.is_dir()
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(Self {
+            vault,
+            launcher: dunce::canonicalize(launcher).map_err(|_| Error::Configuration)?,
+            cgroup: Some(dunce::canonicalize(cgroup).map_err(|_| Error::Configuration)?),
+        })
+    }
+    pub(crate) fn protocol(&self) -> &'static str {
+        if self.cgroup.is_some() {
+            crate::agent_process::LINUX_PROTOCOL
+        } else {
+            crate::agent_process::PROTOCOL
+        }
+    }
     pub(crate) fn matches(&self, database: &Path) -> Result<()> {
-        if !cfg!(windows) {
+        if !(cfg!(windows) && self.cgroup.is_none()
+            || cfg!(target_os = "linux") && self.cgroup.is_some())
+        {
             return Err(Error::Configuration);
         }
         self.vault.matches_database(database)
     }
     pub(crate) fn configure(&self, engine: Engine) -> Result<Engine> {
-        Ok(engine
+        let engine = engine
             .with_vault(self.vault.clone())?
-            .with_agent_launcher(&self.launcher))
+            .with_agent_launcher(&self.launcher);
+        #[cfg(target_os = "linux")]
+        if let Some(root) = &self.cgroup {
+            return Ok(engine.with_agent_cgroup_root(root));
+        }
+        Ok(engine)
     }
 }
 

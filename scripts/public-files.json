@@ -96,6 +96,7 @@
     "src/acp/diagnostic.rs",
     "src/acp/diagnostic_independent_tests.rs",
     "src/acp/injected.rs",
+    "src/acp/linux_retained.rs",
     "src/acp/macos_injected.rs",
     "src/acp/macos_send.rs",
     "src/acp/mod.rs",

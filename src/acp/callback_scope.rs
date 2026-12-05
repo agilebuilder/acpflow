@@ -19,10 +19,16 @@ pub(crate) struct Scope {
     changed: watch::Sender<usize>,
     nonce: String,
     origin: Mutex<Option<Arc<crate::agent_process::LaunchOrigin>>>,
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     accepted: Mutex<Option<Arc<crate::agent_process::Accepted>>>,
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     retirement: tokio::sync::Mutex<()>,
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    native_retained: Mutex<Vec<super::linux_retained::Retained>>,
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    native_owner: Mutex<Option<Arc<crate::integration::guard::Authority>>>,
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    native_inflight: std::sync::atomic::AtomicUsize,
     cancel: Option<CancellationToken>,
 }
 pub(crate) struct Lease(Arc<Scope>);
@@ -63,10 +69,16 @@ impl Scope {
             changed,
             nonce: nonce.clone(),
             origin: Mutex::new(None),
-            #[cfg(all(windows, feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             accepted: Mutex::new(None),
-            #[cfg(all(windows, feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             retirement: tokio::sync::Mutex::new(()),
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            native_retained: Mutex::new(Vec::new()),
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            native_owner: Mutex::new(None),
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            native_inflight: std::sync::atomic::AtomicUsize::new(0),
             cancel,
         });
         let mut registry = registry().lock().map_err(|_| Error::Storage)?;
@@ -79,6 +91,16 @@ impl Scope {
     pub(crate) fn discard_unbound(&self) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| Error::Storage)?;
         if state.active == 0 && self.origin.lock().map_err(|_| Error::Storage)?.is_none() {
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            if self.native_busy()
+                || !self
+                    .native_retained
+                    .lock()
+                    .map_err(|_| Error::Storage)?
+                    .is_empty()
+            {
+                return Err(Error::Busy);
+            }
             if let Some(cancel) = &self.cancel {
                 cancel.cancel();
             }
@@ -98,18 +120,135 @@ impl Scope {
             .get(nonce)
             .cloned())
     }
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn accepted(&self) -> Result<Option<Arc<crate::agent_process::Accepted>>> {
         Ok(self.accepted.lock().map_err(|_| Error::Storage)?.clone())
     }
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) async fn retire(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.retirement.lock().await
     }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    pub(crate) fn bind_native_owner(
+        &self,
+        authority: Arc<crate::integration::guard::Authority>,
+    ) -> Result<()> {
+        let mut owner = self.native_owner.lock().map_err(|_| Error::Storage)?;
+        if owner
+            .as_ref()
+            .is_some_and(|old| !Arc::ptr_eq(old, &authority))
+        {
+            return Err(Error::Conflict);
+        }
+        *owner = Some(authority);
+        Ok(())
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    pub(crate) fn native_enter(&self) {
+        self.native_inflight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    pub(crate) fn native_leave(&self) {
+        self.native_inflight
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    pub(crate) fn native_busy(&self) -> bool {
+        self.native_inflight
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    pub(crate) fn park_native(&self, entry: super::linux_retained::Retained) {
+        // Recover only to preserve custody. Poison never authorizes cleanup.
+        self.native_retained
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(entry);
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    pub(crate) fn take_native(&self) -> Result<Vec<super::linux_retained::Retained>> {
+        Ok(std::mem::take(
+            &mut *self.native_retained.lock().map_err(|_| Error::Storage)?,
+        ))
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    pub(crate) fn receive_native_control(&self) -> Result<crate::agent_process::Control> {
+        self.while_open(|| {
+            let mut entries = self.native_retained.lock().map_err(|_| Error::Storage)?;
+            let index = entries
+                .iter()
+                .position(super::linux_retained::Retained::produced_control)
+                .ok_or(Error::Transition)?;
+            entries.remove(index).into_control()
+        })
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    pub(crate) fn receive_native_credential(
+        &self,
+    ) -> Result<crate::agent_process::credential::Guard> {
+        self.while_open(|| {
+            let mut entries = self.native_retained.lock().map_err(|_| Error::Storage)?;
+            let index = entries
+                .iter()
+                .position(super::linux_retained::Retained::produced_credential)
+                .ok_or(Error::Transition)?;
+            entries.remove(index).into_credential()
+        })
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    pub(crate) fn retained_scopes(
+        authority: &Arc<crate::integration::guard::Authority>,
+    ) -> Result<Vec<Arc<Self>>> {
+        let scopes = registry()
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut found = Vec::new();
+        for scope in scopes {
+            if scope
+                .native_owner
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .as_ref()
+                .is_some_and(|owner| Arc::ptr_eq(owner, authority))
+            {
+                found.push(scope);
+            }
+        }
+        Ok(found)
+    }
     pub(crate) fn unregister(&self) -> Result<()> {
+        self.unregister_inner(0)
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    pub(crate) fn unregister_custody(&self) -> Result<()> {
+        self.unregister_inner(1)
+    }
+    fn unregister_inner(&self, _owned_custody: usize) -> Result<()> {
         let state = self.state.lock().map_err(|_| Error::Storage)?;
         if !state.closed || state.active != 0 {
             return Err(Error::Transition);
+        }
+        #[cfg(all(target_os = "linux", feature = "integration"))]
+        if self
+            .native_inflight
+            .load(std::sync::atomic::Ordering::Acquire)
+            > _owned_custody
+        {
+            return Err(Error::Busy);
+        }
+        #[cfg(all(target_os = "linux", feature = "integration"))]
+        if !self
+            .native_retained
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .is_empty()
+        {
+            return Err(Error::Busy);
         }
         registry()
             .lock()
@@ -184,7 +323,11 @@ impl Scope {
     }
     /// Invoked only while holding the send gate and the final Store transaction.
     /// No IO/await occurs while the state lock serializes seal with markSending.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(
+        target_os = "macos",
+        test,
+        all(target_os = "linux", feature = "integration")
+    ))]
     pub(crate) fn while_open<T>(&self, mark: impl FnOnce() -> Result<T>) -> Result<T> {
         let state = self.state.lock().map_err(|_| Error::Storage)?;
         if state.closed
@@ -222,7 +365,7 @@ impl Drop for Lease {
         }
     }
 }
-#[cfg(all(windows, feature = "integration"))]
+#[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
 impl Lease {
     pub(crate) fn retain_accepted(
         &self,

@@ -182,7 +182,7 @@ impl Control {
             // An earlier fence may have been Busy on this driver's flow lock.
             // Native journal cleanup requires its durable quiescing receipt.
             self.quarantine()?;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             engine.cleanup_quarantined_secret(&self.authority).await?;
             return Ok(());
         }
