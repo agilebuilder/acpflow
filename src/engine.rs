@@ -211,13 +211,19 @@ impl crate::acp::injected::Journal for NativeJournal {
     ) -> Result<()> {
         control.prepare_send(&permit, payload)?;
         fault_hook("agent-native-before-send-mark", &self.flow);
-        self.state
-            .store
-            .lock()
-            .map_err(|_| Error::Storage)?
-            .with_agent_send_authority(&self.flow, &self.node, &permit, || {
+        let gate_result = {
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            store.with_agent_send_authority(&self.flow, &self.node, &permit, || {
                 scope.while_open(|| control.mark_sending())
-            })?;
+            })
+        };
+        #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+        if matches!(gate_result, Err(Error::PermissionDenied)) {
+            // Fixed test boundary only after every Store/transaction/gate guard
+            // has dropped. Native kill cannot substitute for this refusal.
+            fault_hook("agent-native-send-gate-refused", &self.flow);
+        }
+        gate_result?;
         // Only a known committed Sending transition can perform actual IPC.
         // The producer Lease and actual Control remain owned across this IO.
         control.send_marked(payload)

@@ -16,6 +16,7 @@ include = [
     "/src/**/*.rs", "/tests/**/*.rs",
     "/tests/support/verify_m2_fan_out_peer.py",
     "/tests/support/verify_m2_loop_region_peer.py",
+    "/tests/support/m3_linux_native_peer.py",
     "/tests/support/fixtures/*.json", "/tests/support/fixtures/README.md",
     "/examples/acp_probe.rs", "/examples/integration_embed.rs", "/examples/scenario-a/flow.yaml",
     "/sdk/typescript/package.json", "/sdk/typescript/package-lock.json", "/sdk/typescript/tsconfig.json",

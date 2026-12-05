@@ -329,6 +329,8 @@
     "tests/support/m1_fixture.rs",
     "tests/support/m2_protocol_peer.rs",
     "tests/support/m3_cleanup_context_independent.rs",
+    "tests/support/m3_linux_native_independent.rs",
+    "tests/support/m3_linux_native_peer.py",
     "tests/support/m3_secret_native_cleanup_independent.rs",
     "tests/support/m3_secret_native_own_independent.rs",
     "tests/support/mac_worker_process.rs",

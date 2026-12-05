@@ -575,6 +575,8 @@ pub(crate) fn close_native(
     flow: &str,
     receipt: &crate::agent_process::CleanupReceipt,
 ) -> Result<()> {
+    #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+    linux_independent::inspect_close_proof_for_case(store, authority, flow, receipt)?;
     let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
     if !operation
         .as_ref()
@@ -889,3 +891,7 @@ mod secret_native_independent;
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../tests/support/m3_secret_native_own_independent.rs"]
 mod native_own_independent;
+
+#[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+#[path = "../../tests/support/m3_linux_native_independent.rs"]
+mod linux_independent;
