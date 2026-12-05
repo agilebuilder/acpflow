@@ -1,10 +1,9 @@
-// node examples/run.mjs <absolute-private-credential-file> <workflow> <revision>
+// node examples/run.mjs <absolute-private-credential-file> <workflow> <revision> <reusable-key>
 import { Client } from "../dist/client.js";
-import { randomUUID } from "node:crypto";
-const [file, workflow, revision] = process.argv.slice(2);
-if (!file || !workflow || !revision) throw new Error("usage: credential-file workflow revision");
+const [file, workflow, revision, key, ...extra] = process.argv.slice(2);
+if (!file || !workflow || !revision || !/^[!-~]{1,128}$/.test(key ?? "") || extra.length) throw new Error("usage: credential-file workflow revision reusable-key");
 const client = await Client.fromCredentialFile(file);
-const started = await client.start({ v: 1, action: "start", workflow, revision, input: {}, idempotencyKey: randomUUID() });
+const started = await client.start({ v: 1, action: "start", workflow, revision, input: {}, idempotencyKey: key });
 const operation = started.operation.operationId;
 let cursor;
 for (;;) {

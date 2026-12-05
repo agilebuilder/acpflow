@@ -20,7 +20,7 @@ include = [
     "/tests/support/fixtures/*.json", "/tests/support/fixtures/README.md",
     "/examples/acp_probe.rs", "/examples/integration_embed.rs", "/examples/scenario-a/flow.yaml",
     "/sdk/typescript/package.json", "/sdk/typescript/package-lock.json", "/sdk/typescript/tsconfig.json",
-    "/sdk/typescript/build.mjs", "/sdk/typescript/src/*.ts", "/sdk/typescript/examples/*.mjs",
+    "/sdk/typescript/build.mjs", "/sdk/typescript/src/*.ts", "/sdk/typescript/examples/*.mjs", "/sdk/typescript/examples/*.json",
     "/sdk/typescript/README.md", "/sdk/typescript/README.zh-CN.md",
     "/examples/scenario-a/runtimes.yaml", "/examples/scenario-a/input.json",
     "/examples/scenario-a/input-ready.json", "/examples/scenario-a/input-reject.json",
