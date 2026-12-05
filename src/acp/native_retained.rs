@@ -1,4 +1,4 @@
-//! Actual Linux resources remain owned before every fallible/cancellable edge.
+//! Actual native resources remain owned before every fallible/cancellable edge.
 use super::{
     callback_scope::Scope,
     injected::{Context, Journal},
@@ -124,10 +124,50 @@ fn entry(
         produced,
     }
 }
-pub(crate) fn publish_credential(context: &Context, credential: agent_process::credential::Guard) {
-    context
-        .scope
-        .park_native(entry(context, None, None, Some(credential), true));
+/// The actual created Guard is retained before the creation Lease can leave,
+/// including a panic after creation and before ordinary publication.
+pub(crate) struct CredentialProducer {
+    context: Arc<Context>,
+    credential: Option<agent_process::credential::Guard>,
+    lease: Option<super::callback_scope::Lease>,
+}
+impl CredentialProducer {
+    pub(crate) fn new(context: Arc<Context>, lease: super::callback_scope::Lease) -> Self {
+        Self {
+            context,
+            credential: None,
+            lease: Some(lease),
+        }
+    }
+    pub(crate) fn create(&mut self) -> Result<()> {
+        self.credential = Some(agent_process::credential::create(
+            &self.context.database,
+            &self.context.nonce,
+        )?);
+        Ok(())
+    }
+    pub(crate) fn publish(&mut self) -> Result<()> {
+        let credential = self.credential.take().ok_or(Error::Corrupt)?;
+        self.context
+            .scope
+            .park_native(entry(&self.context, None, None, Some(credential), true));
+        Ok(())
+    }
+}
+impl Drop for CredentialProducer {
+    fn drop(&mut self) {
+        if let Some(credential) = self.credential.take() {
+            self.context.journal.fence_local();
+            self.context.scope.park_native(entry(
+                &self.context,
+                None,
+                None,
+                Some(credential),
+                false,
+            ));
+        }
+        drop(self.lease.take());
+    }
 }
 pub(crate) struct Custody {
     scope: Arc<Scope>,
@@ -186,6 +226,7 @@ impl Custody {
         for entry in &mut self.entries {
             if let Some(control) = entry.control.as_mut() {
                 let current = entry.journal.record(&entry.nonce)?;
+                #[cfg(target_os = "linux")]
                 if let Some(record) = current.as_ref().filter(|record| record.closed) {
                     control.retire_closed(record)?;
                 } else if let Err(error) = control.revoke() {
@@ -200,6 +241,10 @@ impl Custody {
                     } else {
                         return Err(error);
                     }
+                }
+                #[cfg(windows)]
+                if !current.as_ref().is_some_and(|record| record.closed) {
+                    control.revoke()?;
                 }
             }
             if let Some(child) = entry.child.as_mut() {
@@ -223,12 +268,16 @@ impl Custody {
         let entry = self.entries.first().ok_or(Error::Corrupt)?;
         let journal = entry.journal.clone();
         let nonce = entry.nonce.clone();
+        #[cfg(target_os = "linux")]
         let first = journal.record(&nonce)?;
+        #[cfg(target_os = "linux")]
         let closed = first.as_ref().is_some_and(|record| record.closed);
+        #[cfg(target_os = "linux")]
         if first.is_some() && !closed {
             journal.revoke(&nonce)?;
         }
-        // No kill (including Control::Drop) occurs before durable Revoked.
+        // Linux requires durable Revoked first. Windows keeps its v1 journal
+        // semantics and revokes the actual held native pipe during release.
         crate::engine::fault_hook("agent-native-before-kill", &nonce);
         self.release_resources().await?;
         let _drained = tokio::time::timeout(Duration::from_secs(30), self.scope.drain())
@@ -273,7 +322,9 @@ impl Custody {
             }
         }
         match journal.record(&nonce)? {
-            Some(record) if record.closed => {
+            Some(record) if record.closed =>
+            {
+                #[cfg(target_os = "linux")]
                 for entry in &mut self.entries {
                     if let Some(control) = entry.control.as_mut() {
                         control.retire_closed(&record)?;
@@ -281,11 +332,16 @@ impl Custody {
                 }
             }
             None => {
+                #[cfg(target_os = "linux")]
                 for entry in &mut self.entries {
                     if let Some(control) = entry.control.as_mut() {
                         control.retire_unstarted()?;
                     }
                 }
+                // Windows has no Cell and no process can have been spawned
+                // before Started commits. All entered producers have drained
+                // and their actual pipe/child/credential resources were handled
+                // above; missing journal rows alone are never the proof.
             }
             Some(_) => return Err(Error::Busy),
         }

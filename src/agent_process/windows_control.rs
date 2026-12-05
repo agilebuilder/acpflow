@@ -125,6 +125,8 @@ pub struct Control {
     nonce: String,
     ready: bool,
     authorized: bool,
+    #[cfg(feature = "integration")]
+    sending: bool,
     identity: Option<Ready>,
 }
 impl Control {
@@ -156,6 +158,8 @@ impl Control {
             nonce: nonce.into(),
             ready: false,
             authorized: false,
+            #[cfg(feature = "integration")]
+            sending: false,
             identity: None,
         })
     }
@@ -301,6 +305,40 @@ impl Control {
             return Err(Error::Conflict);
         }
         self.authorize(payload)
+    }
+    #[cfg(feature = "integration")]
+    pub(crate) fn prepare_send(
+        &self,
+        permit: &LaunchPermit,
+        payload: &Authorization,
+    ) -> Result<()> {
+        permit.validate_payload(payload)?;
+        if !self.ready
+            || self.identity.as_ref() != Some(permit.ready())
+            || self.authorized
+            || self.sending
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    /// Memory-only linearization under the final current Store/Scope gates.
+    #[cfg(feature = "integration")]
+    pub(crate) fn mark_sending(&mut self) -> Result<()> {
+        if !self.ready || self.authorized || self.sending {
+            return Err(Error::Conflict);
+        }
+        self.sending = true;
+        Ok(())
+    }
+    #[cfg(feature = "integration")]
+    pub(crate) fn send_marked(&mut self, payload: &Authorization) -> Result<()> {
+        if !self.sending || self.authorized {
+            return Err(Error::Transition);
+        }
+        write_frame(&mut self.pipe, payload)?;
+        self.authorized = true;
+        Ok(())
     }
     /// The caller MUST commit the verified identity/authorization before this
     /// call. This transport primitive does not itself perform a SQLite commit.

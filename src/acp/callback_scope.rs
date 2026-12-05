@@ -23,11 +23,11 @@ pub(crate) struct Scope {
     accepted: Mutex<Option<Arc<crate::agent_process::Accepted>>>,
     #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     retirement: tokio::sync::Mutex<()>,
-    #[cfg(all(target_os = "linux", feature = "integration"))]
-    native_retained: Mutex<Vec<super::linux_retained::Retained>>,
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+    native_retained: Mutex<Vec<super::native_retained::Retained>>,
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     native_owner: Mutex<Option<Arc<crate::integration::guard::Authority>>>,
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     native_inflight: std::sync::atomic::AtomicUsize,
     cancel: Option<CancellationToken>,
 }
@@ -73,11 +73,11 @@ impl Scope {
             accepted: Mutex::new(None),
             #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             retirement: tokio::sync::Mutex::new(()),
-            #[cfg(all(target_os = "linux", feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             native_retained: Mutex::new(Vec::new()),
-            #[cfg(all(target_os = "linux", feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             native_owner: Mutex::new(None),
-            #[cfg(all(target_os = "linux", feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             native_inflight: std::sync::atomic::AtomicUsize::new(0),
             cancel,
         });
@@ -91,7 +91,7 @@ impl Scope {
     pub(crate) fn discard_unbound(&self) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| Error::Storage)?;
         if state.active == 0 && self.origin.lock().map_err(|_| Error::Storage)?.is_none() {
-            #[cfg(all(target_os = "linux", feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             if self.native_busy()
                 || !self
                     .native_retained
@@ -128,7 +128,7 @@ impl Scope {
     pub(crate) async fn retire(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.retirement.lock().await
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn bind_native_owner(
         &self,
         authority: Arc<crate::integration::guard::Authority>,
@@ -143,48 +143,48 @@ impl Scope {
         *owner = Some(authority);
         Ok(())
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn native_enter(&self) {
         self.native_inflight
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn native_leave(&self) {
         self.native_inflight
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn native_busy(&self) -> bool {
         self.native_inflight
             .load(std::sync::atomic::Ordering::Acquire)
             != 0
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
-    pub(crate) fn park_native(&self, entry: super::linux_retained::Retained) {
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+    pub(crate) fn park_native(&self, entry: super::native_retained::Retained) {
         // Recover only to preserve custody. Poison never authorizes cleanup.
         self.native_retained
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(entry);
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
-    pub(crate) fn take_native(&self) -> Result<Vec<super::linux_retained::Retained>> {
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+    pub(crate) fn take_native(&self) -> Result<Vec<super::native_retained::Retained>> {
         Ok(std::mem::take(
             &mut *self.native_retained.lock().map_err(|_| Error::Storage)?,
         ))
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn receive_native_control(&self) -> Result<crate::agent_process::Control> {
         self.while_open(|| {
             let mut entries = self.native_retained.lock().map_err(|_| Error::Storage)?;
             let index = entries
                 .iter()
-                .position(super::linux_retained::Retained::produced_control)
+                .position(super::native_retained::Retained::produced_control)
                 .ok_or(Error::Transition)?;
             entries.remove(index).into_control()
         })
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn receive_native_credential(
         &self,
     ) -> Result<crate::agent_process::credential::Guard> {
@@ -192,12 +192,12 @@ impl Scope {
             let mut entries = self.native_retained.lock().map_err(|_| Error::Storage)?;
             let index = entries
                 .iter()
-                .position(super::linux_retained::Retained::produced_credential)
+                .position(super::native_retained::Retained::produced_credential)
                 .ok_or(Error::Transition)?;
             entries.remove(index).into_credential()
         })
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn retained_scopes(
         authority: &Arc<crate::integration::guard::Authority>,
     ) -> Result<Vec<Arc<Self>>> {
@@ -224,7 +224,7 @@ impl Scope {
     pub(crate) fn unregister(&self) -> Result<()> {
         self.unregister_inner(0)
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn unregister_custody(&self) -> Result<()> {
         self.unregister_inner(1)
     }
@@ -233,7 +233,7 @@ impl Scope {
         if !state.closed || state.active != 0 {
             return Err(Error::Transition);
         }
-        #[cfg(all(target_os = "linux", feature = "integration"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
         if self
             .native_inflight
             .load(std::sync::atomic::Ordering::Acquire)
@@ -241,7 +241,7 @@ impl Scope {
         {
             return Err(Error::Busy);
         }
-        #[cfg(all(target_os = "linux", feature = "integration"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
         if !self
             .native_retained
             .lock()
@@ -326,7 +326,7 @@ impl Scope {
     #[cfg(any(
         target_os = "macos",
         test,
-        all(target_os = "linux", feature = "integration")
+        all(any(windows, target_os = "linux"), feature = "integration")
     ))]
     pub(crate) fn while_open<T>(&self, mark: impl FnOnce() -> Result<T>) -> Result<T> {
         let state = self.state.lock().map_err(|_| Error::Storage)?;

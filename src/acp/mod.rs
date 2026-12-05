@@ -3,12 +3,12 @@ pub(crate) mod callback_scope;
 mod client;
 pub(crate) mod diagnostic;
 pub(crate) mod injected;
-#[cfg(all(target_os = "linux", feature = "integration"))]
-pub(crate) mod linux_retained;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_injected;
 #[cfg(any(target_os = "macos", test))]
 pub mod macos_send;
+#[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+pub(crate) mod native_retained;
 pub mod pool;
 pub mod session;
 pub mod usage;

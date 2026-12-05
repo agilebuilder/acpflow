@@ -34,11 +34,11 @@ pub(crate) trait Journal: Send + Sync {
     fn closed(&self, receipt: &CleanupReceipt) -> Result<()>;
     #[cfg(target_os = "linux")]
     fn revoke(&self, nonce: &str) -> Result<()>;
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     fn controlled(&self) -> bool {
         false
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     fn send(
         &self,
         _scope: &Scope,
@@ -48,7 +48,7 @@ pub(crate) trait Journal: Send + Sync {
     ) -> Result<()> {
         Err(Error::PermissionDenied)
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     fn fence_local(&self) {}
 }
 pub(crate) struct Context {
@@ -197,9 +197,9 @@ impl Native {
         self.child.as_mut().ok_or(Error::Transition)
     }
     pub(crate) async fn finish(mut self) -> Result<()> {
-        #[cfg(all(target_os = "linux", feature = "integration"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
         if self.context.journal.controlled() {
-            let custody = super::linux_retained::Custody::new(
+            let custody = super::native_retained::Custody::new(
                 self.context.scope.clone(),
                 self.context.journal.clone(),
                 self.context.database.clone(),
@@ -228,9 +228,9 @@ impl Drop for Native {
         if !self.armed {
             return;
         }
-        #[cfg(all(target_os = "linux", feature = "integration"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
         if self.context.journal.controlled() {
-            let custody = super::linux_retained::Custody::new(
+            let custody = super::native_retained::Custody::new(
                 self.context.scope.clone(),
                 self.context.journal.clone(),
                 self.context.database.clone(),
@@ -263,11 +263,11 @@ impl Drop for Native {
         }
     }
 }
-/// Controlled Linux keeps producer outputs in the actual Scope before their
-/// leases end. Ordinary M2 and other platforms retain the existing path below.
-#[cfg(all(target_os = "linux", feature = "integration"))]
-async fn spawn_controlled_linux(context: Arc<Context>) -> Result<Native> {
-    use super::linux_retained::{ControlCarrier, ControlProducer, publish_credential};
+/// Controlled native producers publish actual resources before their leases
+/// end. Ordinary M2 retains the existing path below.
+#[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+async fn spawn_controlled(context: Arc<Context>) -> Result<Native> {
+    use super::native_retained::{ControlCarrier, ControlProducer, CredentialProducer};
     let mut native = Native {
         context: context.clone(),
         child: None,
@@ -280,30 +280,32 @@ async fn spawn_controlled_linux(context: Arc<Context>) -> Result<Native> {
     let creation = context.scope.enter()?;
     let factory_context = context.clone();
     tokio::task::spawn_blocking(move || {
-        let result =
-            agent_process::credential::create(&factory_context.database, &factory_context.nonce);
-        let result = result.map(|credential| {
-            crate::engine::fault_hook("agent-native-credential-created", &factory_context.flow_id);
-            publish_credential(&factory_context, credential)
-        });
-        drop(creation);
+        let mut producer = CredentialProducer::new(factory_context.clone(), creation);
+        producer.create()?;
+        crate::engine::fault_hook("agent-native-credential-created", &factory_context.flow_id);
+        producer.publish()?;
+        drop(producer);
         crate::engine::fault_hook(
             "agent-native-credential-published",
             &factory_context.flow_id,
         );
         drop(factory_context);
-        result
+        Ok::<_, Error>(())
     })
     .await
     .map_err(|_| Error::Storage)??;
     native.credential = Some(context.scope.receive_native_credential()?);
+    #[cfg(target_os = "linux")]
     let control = agent_process::Control::new(&context.nonce, context.cgroup.clone())?;
+    #[cfg(windows)]
+    let control = agent_process::Control::new(&context.nonce)?;
     let mut carrier = ControlCarrier::new(context.clone(), control);
-    let origin = Arc::new(
-        carrier
-            .control()?
-            .prepare(native.credential.as_ref().ok_or(Error::Storage)?)?,
-    );
+    let origin = Arc::new(carrier.control()?.prepare(
+        #[cfg(target_os = "linux")]
+        native.credential.as_ref().ok_or(Error::Storage)?,
+        #[cfg(windows)]
+        &native.credential.as_ref().ok_or(Error::Storage)?.file,
+    )?);
     context.scope.bind(origin.clone())?;
     crate::engine::fault_hook("agent-native-pre-started", &context.flow_id);
     context.journal.start(&origin)?;
@@ -328,11 +330,14 @@ async fn spawn_controlled_linux(context: Arc<Context>) -> Result<Native> {
                 .map_err(|_| Error::Storage)?,
         ))
         .kill_on_drop(false);
+    #[cfg(target_os = "linux")]
     native
         .control
         .as_ref()
         .ok_or(Error::Storage)?
         .configure(&mut command)?;
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
     let child = command.spawn().map_err(|_| Error::Agent)?;
     let pid = child.id().ok_or(Error::Storage)?;
     native.child = Some(child);
@@ -396,9 +401,9 @@ async fn spawn_controlled_linux(context: Arc<Context>) -> Result<Native> {
 }
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) async fn spawn(context: Arc<Context>) -> Result<Native> {
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     if context.journal.controlled() {
-        return spawn_controlled_linux(context).await;
+        return spawn_controlled(context).await;
     }
     let mut native = Native {
         context: context.clone(),

@@ -122,7 +122,7 @@ struct NativeJournal {
     node: String,
     #[cfg(target_os = "macos")]
     known: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     authority: Option<Arc<crate::integration::guard::Authority>>,
 }
 #[cfg(target_os = "macos")]
@@ -197,11 +197,11 @@ impl crate::acp::macos_injected::Journal for NativeJournal {
 }
 #[cfg(any(windows, target_os = "linux"))]
 impl crate::acp::injected::Journal for NativeJournal {
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     fn controlled(&self) -> bool {
         self.authority.is_some()
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     fn send(
         &self,
         scope: &crate::acp::callback_scope::Scope,
@@ -217,18 +217,27 @@ impl crate::acp::injected::Journal for NativeJournal {
                 scope.while_open(|| control.mark_sending())
             })
         };
-        #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+        #[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
         if matches!(gate_result, Err(Error::PermissionDenied)) {
             // Fixed test boundary only after every Store/transaction/gate guard
             // has dropped. Native kill cannot substitute for this refusal.
             fault_hook("agent-native-send-gate-refused", &self.flow);
         }
+        #[cfg(all(test, windows, feature = "test-hooks"))]
+        if matches!(gate_result, Err(Error::AgentCancelled)) {
+            // Separate the actual closed-Scope/current-state result from the
+            // Authority PermissionDenied observation. Both precede any cleanup.
+            fault_hook("agent-native-send-scope-refused", &self.flow);
+            pause_scope_send_refusal(&self.flow);
+        }
         gate_result?;
+        #[cfg(all(test, windows, feature = "test-hooks"))]
+        fault_hook("agent-native-before-send-ipc", &self.flow);
         // Only a known committed Sending transition can perform actual IPC.
         // The producer Lease and actual Control remain owned across this IO.
         control.send_marked(payload)
     }
-    #[cfg(all(target_os = "linux", feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     fn fence_local(&self) {
         if let Some(authority) = &self.authority {
             authority.live.store(false, Ordering::Release);
@@ -2035,15 +2044,15 @@ impl Engine {
             if keep_cached && self.pool.has_native(&record.nonce).await {
                 continue;
             }
-            #[cfg(all(target_os = "linux", feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             if let Some(scope) = crate::acp::callback_scope::Scope::registered(&record.nonce)? {
                 // Wrap every saved responsibility before the first await. A
                 // cancelled retry returns all uncompleted entries to the scope.
-                if let Some(custody) = crate::acp::linux_retained::Custody::take(scope)? {
+                if let Some(custody) = crate::acp::native_retained::Custody::take(scope)? {
                     custody.finish().await?;
                 }
             }
-            #[cfg(all(target_os = "linux", feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             let record = self
                 .state
                 .store
@@ -2195,9 +2204,8 @@ impl Engine {
         };
         // No Store/transaction/scope guard survives a native wait. Each sealed
         // receipt is authenticated again by its own exact cleanup transaction.
-        #[cfg(target_os = "linux")]
         for scope in crate::acp::callback_scope::Scope::retained_scopes(authority)? {
-            if let Some(custody) = crate::acp::linux_retained::Custody::take(scope.clone())? {
+            if let Some(custody) = crate::acp::native_retained::Custody::take(scope.clone())? {
                 custody.finish().await?;
             } else {
                 scope.seal()?;
@@ -2547,7 +2555,7 @@ impl Engine {
                 uuid::Uuid::from_bytes(crate::vault::crypto::salt().map_err(|_| Error::Storage)?)
                     .to_string();
             let scope = crate::acp::callback_scope::Scope::new(nonce.clone())?;
-            #[cfg(all(target_os = "linux", feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             let journal_authority = {
                 let store = self.state.store.lock().map_err(|_| Error::Storage)?;
                 store
@@ -2556,7 +2564,7 @@ impl Engine {
                     .map_err(|_| Error::Storage)?
                     .clone()
             };
-            #[cfg(all(target_os = "linux", feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             if let Some(authority) = journal_authority.as_ref() {
                 scope.bind_native_owner(authority.clone())?;
             }
@@ -2579,7 +2587,7 @@ impl Engine {
                 values,
                 #[cfg(any(windows, target_os = "linux"))]
                 journal: Arc::new(NativeJournal {
-                    #[cfg(all(target_os = "linux", feature = "integration"))]
+                    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
                     authority: journal_authority,
                     state: self.state.clone(),
                     flow: node.flow_instance_id.clone(),
@@ -3170,6 +3178,32 @@ pub(crate) fn fault_hook(boundary: &str, node: &str) {
         }
     }
     let _ = (boundary, node);
+}
+
+/// Fixed test-only result barrier: the original before-mark release must not
+/// also release an observed Scope refusal before its caller can quarantine.
+#[cfg(all(test, windows, feature = "test-hooks"))]
+fn pause_scope_send_refusal(flow: &str) {
+    if std::env::var("ACPFLOW_TEST_SCOPE_SEND_REFUSAL_FLOW")
+        .ok()
+        .as_deref()
+        != Some(flow)
+    {
+        return;
+    }
+    let marker = std::env::var_os("ACPFLOW_TEST_SCOPE_SEND_REFUSAL_MARKER")
+        .expect("scope-refusal test marker required");
+    let release = std::env::var_os("ACPFLOW_TEST_SCOPE_SEND_REFUSAL_RELEASE")
+        .expect("scope-refusal test release required");
+    std::fs::write(marker, b"AgentCancelled").expect("scope-refusal test marker write");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !Path::new(&release).exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "scope-refusal test release deadline"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[cfg(test)]
