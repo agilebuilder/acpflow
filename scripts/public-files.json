@@ -178,6 +178,7 @@
     "src/integration/interaction.rs",
     "src/integration/live.rs",
     "src/integration/mcp.rs",
+    "src/integration/mcp_form.rs",
     "src/integration/mcp_json.rs",
     "src/integration/mcp_schema.rs",
     "src/integration/mcp_stdio.rs",

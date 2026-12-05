@@ -82,6 +82,10 @@ fn identity(
     Ok(view)
 }
 impl LiveController {
+    /// Keep the runtime alive independently before its owning driver is spawned.
+    pub(crate) fn retained_engine(&self) -> Arc<Engine> {
+        self.engine.clone()
+    }
     pub(crate) fn paused(&self) -> bool {
         self.controller
             .engine

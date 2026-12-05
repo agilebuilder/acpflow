@@ -568,6 +568,37 @@ impl Integration {
     pub fn start(&mut self, caller: &Caller, request: &Request) -> Result<StartReceipt> {
         self.start_common(caller, request, None)
     }
+    /// Read-only replay under the original frozen fingerprint. Capacity-limited
+    /// adapters may observe an existing key without admitting another driver.
+    pub(crate) fn replay_start(
+        &self,
+        caller: &Caller,
+        request: &Request,
+    ) -> Result<Option<OperationView>> {
+        let Command::Start {
+            workflow,
+            revision,
+            input,
+            idempotency_key,
+            ..
+        } = request.command()
+        else {
+            return Err(Error::Transition);
+        };
+        self.store.consistent_read(|store| {
+            caller.check(&store.connection, Some((workflow, revision)))?;
+            let bundle = Bundle::read(&store.connection, workflow, revision)?;
+            bundle.loaded()?.validate_input(input)?;
+            let fingerprint = admission::fingerprint(
+                workflow,
+                &bundle,
+                input,
+                &caller.principal,
+                idempotency_key,
+            )?;
+            self.replay(caller, idempotency_key, &fingerprint)
+        })
+    }
     /// Explicit conversation admission. Idempotency remains principal/key based;
     /// an existing operation is read, never rebound to this conversation.
     pub fn start_in_conversation(

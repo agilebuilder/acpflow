@@ -14,6 +14,7 @@ pub(crate) mod inner_question;
 pub mod interaction;
 pub mod live;
 pub mod mcp;
+mod mcp_form;
 mod mcp_json;
 mod mcp_schema;
 pub mod mcp_stdio;
