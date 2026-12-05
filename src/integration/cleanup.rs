@@ -895,3 +895,7 @@ mod native_own_independent;
 #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
 #[path = "../../tests/support/m3_linux_native_independent.rs"]
 mod linux_independent;
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../tests/support/m3_windows_fullcustody_independent.rs"]
+mod windows_independent;

@@ -333,6 +333,8 @@
     "tests/support/m3_linux_native_peer.py",
     "tests/support/m3_secret_native_cleanup_independent.rs",
     "tests/support/m3_secret_native_own_independent.rs",
+    "tests/support/m3_windows_fullcustody_independent.rs",
+    "tests/support/m3_windows_fullcustody_queries.rs",
     "tests/support/mac_worker_process.rs",
     "tests/support/terminal_decision_audit.rs",
     "tests/support/verify_m2_fan_out_peer.py",
