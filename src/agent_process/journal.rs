@@ -754,42 +754,21 @@ impl Store {
     /// after cancellation: recording an already-born helper is cleanup evidence,
     /// never permission to execute the third-party runtime.
     pub fn own_agent_launch(&mut self, flow: &str, accepted: &Accepted) -> Result<()> {
-        let ready = accepted.ready();
-        ready_shape(ready)?;
+        #[cfg(all(feature = "integration", windows))]
+        {
+            let authority = self
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .clone();
+            if let Some(authority) = authority
+                && !authority.live.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return crate::integration::cleanup::own_native(self, &authority, flow, accepted);
+            }
+        }
         self.apply_events(
-            |tx| {
-                let history = replay(tx, flow)?;
-                let records = &history.records;
-                let record = records.get(&ready.nonce).ok_or(Error::Transition)?;
-                if record.closed {
-                    return Err(Error::Transition);
-                }
-                if accepted.controller_pid != record.origin.parent_pid
-                    || accepted.controller_creation != record.origin.parent_creation
-                {
-                    return Err(Error::Corrupt);
-                }
-                if let Some(old) = &record.ready {
-                    return if old == ready {
-                        Ok(vec![])
-                    } else {
-                        Err(Error::Conflict)
-                    };
-                }
-                if ready.credential != record.origin.credential
-                    || ready.pid == record.origin.parent_pid
-                    || !origin_ready_matches(&record.origin, ready)
-                {
-                    return Err(Error::Corrupt);
-                }
-                Ok(vec![
-                    Change::Own {
-                        nonce: ready.nonce.clone(),
-                        ready: Box::new(ready.clone()),
-                    }
-                    .new_event(flow, &record.birth_node_id)?,
-                ])
-            },
+            |tx| native_own_event(tx, flow, accepted),
             None,
             |_, _| Ok(false),
         )?;
@@ -1121,6 +1100,66 @@ pub(crate) fn verify_native_closed_receipt(
     let (closed, expected) = native_close_fact(connection, flow, receipt)?;
     let actual = store::find_event(connection, &expected.event_id)?.ok_or(Error::Busy)?;
     if !closed || !actual.same_content(&expected) {
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+
+pub(crate) fn native_own_fact(
+    connection: &Connection,
+    flow: &str,
+    accepted: &Accepted,
+) -> Result<(bool, NewEvent)> {
+    let ready = accepted.ready();
+    ready_shape(ready)?;
+    let history = replay(connection, flow)?;
+    let record = history.records.get(&ready.nonce).ok_or(Error::Transition)?;
+    if record.closed {
+        return Err(Error::Transition);
+    }
+    if accepted.controller_pid != record.origin.parent_pid
+        || accepted.controller_creation != record.origin.parent_creation
+    {
+        return Err(Error::Corrupt);
+    }
+    if let Some(old) = &record.ready {
+        if old != ready {
+            return Err(Error::Conflict);
+        }
+    } else if ready.credential != record.origin.credential
+        || ready.pid == record.origin.parent_pid
+        || !origin_ready_matches(&record.origin, ready)
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok((
+        record.ready.is_some(),
+        Change::Own {
+            nonce: ready.nonce.clone(),
+            ready: Box::new(ready.clone()),
+        }
+        .new_event(flow, &record.birth_node_id)?,
+    ))
+}
+pub(crate) fn native_own_event(
+    connection: &Connection,
+    flow: &str,
+    accepted: &Accepted,
+) -> Result<Vec<NewEvent>> {
+    let (owned, event) = native_own_fact(connection, flow, accepted)?;
+    Ok(if owned { vec![] } else { vec![event] })
+}
+#[cfg(all(feature = "integration", windows))]
+pub(crate) fn verify_native_owned_receipt(
+    connection: &Connection,
+    flow: &str,
+    accepted: &Accepted,
+) -> Result<()> {
+    let (owned, expected) = native_own_fact(connection, flow, accepted)?;
+    if !owned
+        || !store::find_event(connection, &expected.event_id)?
+            .is_some_and(|actual| actual.same_content(&expected))
+    {
         return Err(Error::Busy);
     }
     Ok(())

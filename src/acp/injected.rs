@@ -122,6 +122,21 @@ impl Context {
         let drained = tokio::time::timeout(Duration::from_secs(30), self.scope.drain())
             .await
             .map_err(|_| Error::Busy)??;
+        // A retirement waiter must not retain the credential needed by the
+        // winner's vacancy proof. Native kill/wait/drop and drain come first.
+        #[cfg(all(windows, feature = "integration"))]
+        let _retirement = tokio::time::timeout(Duration::from_secs(30), self.scope.retire())
+            .await
+            .map_err(|_| Error::Busy)?;
+        #[cfg(all(windows, feature = "integration"))]
+        if let Some(accepted) = self.scope.accepted()?
+            && self
+                .journal
+                .record(&self.nonce)?
+                .is_some_and(|record| !record.closed && record.ready.is_none())
+        {
+            self.journal.own(&accepted)?;
+        }
         // A failure before Started COMMIT has no external execution authority.
         let Some(record) = self.journal.record(&self.nonce)? else {
             self.scope.unregister()?;
@@ -269,9 +284,15 @@ pub(crate) async fn spawn(context: Arc<Context>) -> Result<Native> {
         .try_clone()
         .map_err(|_| Error::Storage)?;
     let acceptance = context.scope.enter()?;
+    #[cfg(all(windows, feature = "integration"))]
+    let accepted_flow = context.flow_id.clone();
     let (control, accepted) = tokio::task::spawn_blocking(move || {
-        let _acceptance = acceptance;
         let accepted = control.accept_verified(pid, &credential)?;
+        #[cfg(all(windows, feature = "integration"))]
+        crate::engine::fault_hook("agent-native-accepted", &accepted_flow);
+        #[cfg(all(windows, feature = "integration"))]
+        let accepted = acceptance.retain_accepted(accepted)?;
+        drop(acceptance);
         Ok::<_, Error>((control, accepted))
     })
     .await

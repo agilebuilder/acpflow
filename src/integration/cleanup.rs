@@ -682,6 +682,120 @@ fn reconcile_native(
     })
 }
 
+#[cfg(windows)]
+pub(crate) fn own_native(
+    store: &mut Store,
+    authority: &Arc<Authority>,
+    flow: &str,
+    receipt: &crate::agent_process::Accepted,
+) -> Result<()> {
+    let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
+    if !operation
+        .as_ref()
+        .is_some_and(|lock| lock.proves(store.database_path(), &authority.operation))
+    {
+        return Err(Error::Busy);
+    }
+    let ids = family(&store.connection, &authority.flow)?;
+    if !ids.iter().any(|id| id == flow) {
+        return Err(Error::PermissionDenied);
+    }
+    let _locks = ids
+        .iter()
+        .map(|id| Store::maintenance_lock(store.database_path(), id))
+        .collect::<Result<Vec<_>>>()?;
+    let context = store.integration_cleanup.clone();
+    let tx = sql(store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate))?;
+    native_identity(&tx, authority, &ids)?;
+    let events = crate::agent_process::journal::native_own_event(&tx, flow, receipt)?;
+    let Some(new) = events.first() else {
+        return crate::agent_process::journal::verify_native_owned_receipt(&tx, flow, receipt);
+    };
+    if events.len() != 1 {
+        return Err(Error::Corrupt);
+    }
+    let entry = crate::store::prepare_uncommitted(&tx, new, None, None)?;
+    let scope = Scope::install(&context, event_changes(&tx, &entry)?)?;
+    crate::store::insert_prepared(&tx, &entry)?;
+    crate::outbox::enqueue(&tx, &entry)?;
+    sql(tx.execute(
+        "UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1",
+        params![flow, entry.seq, entry.hash, entry.ts],
+    ))?;
+    scope.verify(&tx)?;
+    let rows = scope.receipt()?;
+    let commit = NativeOwnCommitReceipt {
+        operation: operation.as_ref().ok_or(Error::Busy)?,
+        proof: receipt,
+        ids,
+        flow: flow.into(),
+        entry,
+        rows,
+    };
+    if sql(tx.commit()).is_ok() {
+        return Ok(());
+    }
+    reconcile_native_own(store, authority, &commit)
+}
+
+#[cfg(windows)]
+struct NativeOwnCommitReceipt<'a> {
+    operation: &'a crate::store::DriverLock,
+    proof: &'a crate::agent_process::Accepted,
+    ids: Vec<String>,
+    flow: String,
+    entry: Event,
+    rows: Receipt,
+}
+
+#[cfg(windows)]
+fn reconcile_native_own(
+    store: &Store,
+    authority: &Authority,
+    commit: &NativeOwnCommitReceipt<'_>,
+) -> Result<()> {
+    if !store.connection.is_autocommit() {
+        return Err(Error::Busy);
+    }
+    if !commit
+        .operation
+        .proves(store.database_path(), &authority.operation)
+    {
+        return Err(Error::PermissionDenied);
+    }
+    let fresh = Store::open_read_only(store.database_path())?;
+    fresh.consistent_read(|reader| {
+        native_identity(&reader.connection, authority, &commit.ids)?;
+        commit.rows.verify(&reader.connection)?;
+        crate::agent_process::journal::verify_native_owned_receipt(
+            &reader.connection,
+            &commit.flow,
+            commit.proof,
+        )?;
+        let (_, expected) = crate::agent_process::journal::native_own_fact(
+            &reader.connection,
+            &commit.flow,
+            commit.proof,
+        )?;
+        let actual = crate::store::find_event(&reader.connection, &commit.entry.event_id)?
+            .ok_or(Error::Busy)?;
+        if !commit.entry.same_content(&expected)
+            || event::canonical_encode(&actual)? != event::canonical_encode(&commit.entry)?
+            || !crate::agent_process::journal::native_own_event(
+                &reader.connection,
+                &commit.flow,
+                commit.proof,
+            )?
+            .is_empty()
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 #[path = "../../tests/support/m3_cleanup_context_independent.rs"]
 mod independent;
@@ -689,3 +803,7 @@ mod independent;
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../tests/support/m3_secret_native_cleanup_independent.rs"]
 mod secret_native_independent;
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../tests/support/m3_secret_native_own_independent.rs"]
+mod native_own_independent;

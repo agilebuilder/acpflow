@@ -19,6 +19,10 @@ pub(crate) struct Scope {
     changed: watch::Sender<usize>,
     nonce: String,
     origin: Mutex<Option<Arc<crate::agent_process::LaunchOrigin>>>,
+    #[cfg(all(windows, feature = "integration"))]
+    accepted: Mutex<Option<Arc<crate::agent_process::Accepted>>>,
+    #[cfg(all(windows, feature = "integration"))]
+    retirement: tokio::sync::Mutex<()>,
     cancel: Option<CancellationToken>,
 }
 pub(crate) struct Lease(Arc<Scope>);
@@ -59,6 +63,10 @@ impl Scope {
             changed,
             nonce: nonce.clone(),
             origin: Mutex::new(None),
+            #[cfg(all(windows, feature = "integration"))]
+            accepted: Mutex::new(None),
+            #[cfg(all(windows, feature = "integration"))]
+            retirement: tokio::sync::Mutex::new(()),
             cancel,
         });
         let mut registry = registry().lock().map_err(|_| Error::Storage)?;
@@ -89,6 +97,14 @@ impl Scope {
             .map_err(|_| Error::Storage)?
             .get(nonce)
             .cloned())
+    }
+    #[cfg(all(windows, feature = "integration"))]
+    pub(crate) fn accepted(&self) -> Result<Option<Arc<crate::agent_process::Accepted>>> {
+        Ok(self.accepted.lock().map_err(|_| Error::Storage)?.clone())
+    }
+    #[cfg(all(windows, feature = "integration"))]
+    pub(crate) async fn retire(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.retirement.lock().await
     }
     pub(crate) fn unregister(&self) -> Result<()> {
         let state = self.state.lock().map_err(|_| Error::Storage)?;
@@ -204,6 +220,24 @@ impl Drop for Lease {
             state.active -= 1;
             self.0.changed.send_replace(state.active);
         }
+    }
+}
+#[cfg(all(windows, feature = "integration"))]
+impl Lease {
+    pub(crate) fn retain_accepted(
+        &self,
+        accepted: crate::agent_process::Accepted,
+    ) -> Result<Arc<crate::agent_process::Accepted>> {
+        if accepted.ready().nonce != self.0.nonce {
+            return Err(Error::Corrupt);
+        }
+        let mut slot = self.0.accepted.lock().map_err(|_| Error::Storage)?;
+        if slot.is_some() {
+            return Err(Error::Conflict);
+        }
+        let accepted = Arc::new(accepted);
+        *slot = Some(accepted.clone());
+        Ok(accepted)
     }
 }
 #[cfg(target_os = "macos")]

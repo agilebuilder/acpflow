@@ -2004,6 +2004,8 @@ impl Engine {
             if let Some(scope) = crate::acp::callback_scope::Scope::registered(&record.nonce)? {
                 scope.seal()?;
             }
+            #[cfg(all(windows, feature = "integration"))]
+            let retirement_scope = crate::acp::callback_scope::Scope::registered(&record.nonce)?;
             #[cfg(target_os = "linux")]
             self.state
                 .write(|store| store.revoke_agent_launch(flow, &record.nonce))?;
@@ -2032,14 +2034,60 @@ impl Engine {
                 if current.closed {
                     break;
                 }
-                let proof = if let Some(scope) =
-                    crate::acp::callback_scope::Scope::registered(&record.nonce)?
-                {
+                #[cfg(all(windows, feature = "integration"))]
+                let callback_scope = retirement_scope.clone();
+                #[cfg(not(all(windows, feature = "integration")))]
+                let callback_scope = crate::acp::callback_scope::Scope::registered(&record.nonce)?;
+                let proof = if let Some(scope) = callback_scope.as_ref() {
                     tokio::time::timeout_at(deadline, scope.drain())
                         .await
                         .map_err(|_| Error::Busy)?
                 } else {
                     crate::acp::callback_scope::Drained::parent_exited(&current)
+                };
+                #[cfg(all(windows, feature = "integration"))]
+                let _retirement = match callback_scope.as_ref() {
+                    Some(scope) => Some(
+                        tokio::time::timeout_at(deadline, scope.retire())
+                            .await
+                            .map_err(|_| Error::Busy)?,
+                    ),
+                    None => None,
+                };
+                #[cfg(all(windows, feature = "integration"))]
+                let current = self
+                    .state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .agent_launches(flow)?
+                    .into_iter()
+                    .find(|current| current.nonce == record.nonce)
+                    .ok_or(Error::Corrupt)?;
+                #[cfg(all(windows, feature = "integration"))]
+                if current.closed {
+                    break;
+                }
+                #[cfg(all(windows, feature = "integration"))]
+                let current = if proof.is_ok() && current.ready.is_none() {
+                    if let Some(scope) = callback_scope.as_ref()
+                        && let Some(accepted) = scope.accepted()?
+                    {
+                        self.state
+                            .write(|store| store.own_agent_launch(flow, &accepted))?;
+                        self.state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .agent_launches(flow)?
+                            .into_iter()
+                            .find(|record| record.nonce == current.nonce)
+                            .ok_or(Error::Corrupt)?
+                    } else {
+                        current
+                    }
+                } else {
+                    current
                 };
                 match proof.and_then(|proof| {
                     crate::agent_process::CleanupReceipt::confirm(&database, &current, proof)
