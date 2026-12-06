@@ -55,6 +55,7 @@ pub mod macos_recovery;
 #[cfg(any(target_os = "macos", test))]
 mod macos_startup;
 pub mod macos_wire;
+pub mod plain_model;
 pub mod privacy;
 
 #[cfg(windows)]
