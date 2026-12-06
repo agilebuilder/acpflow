@@ -1,0 +1,74 @@
+//! Separate, pre-spawn plain ownership. No secret Context, helper, payload or
+//! native Accepted/Authorized identity is manufactured by this staging API.
+use super::{Control, LaunchOrigin, credential, plain_protocol::PlainAuthorization};
+use crate::{Error, Result, integration::plain_metadata::PlainRequestMetadata};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+/// Actual private endpoint and continuously held empty lifetime credential.
+/// The endpoint cannot receive a helper or authorize a payload through this API.
+/// Preparing resources is distinct from committing responsibility for them.
+pub struct PlainPrepared {
+    pub(super) origin: LaunchOrigin,
+    pub(super) request: PlainAuthorization,
+    pub(super) database: PathBuf,
+    pub(super) attempted: bool,
+    pub(super) token: Arc<()>,
+    _control: Control,
+    _credential: credential::Guard,
+}
+impl PlainPrepared {
+    /// Windows pre-spawn resources only. Asset pinning, helper spawn, actual
+    /// native acceptance and send authority remain separate qualified stages.
+    pub fn prepare(database: &Path, metadata: &PlainRequestMetadata) -> Result<Self> {
+        let request = metadata.wire_metadata().clone();
+        request.validate()?;
+        if request.protocol != super::plain_protocol::WINDOWS_PROTOCOL {
+            return Err(Error::Configuration);
+        }
+        let database = dunce::canonicalize(database).map_err(|_| Error::Storage)?;
+        let control = Control::new(&request.nonce)?;
+        let credential = credential::create(&database, &request.nonce)?;
+        let mut origin = control.prepare(&credential.file)?;
+        origin.0.purpose = Some(request.origin.clone());
+        Ok(Self {
+            origin,
+            request,
+            database,
+            attempted: false,
+            token: Arc::new(()),
+            _control: control,
+            _credential: credential,
+        })
+    }
+}
+
+/// A fresh known-success Started commit, never a helper/send permit. Private
+/// construction and owner token prevent parsing or cloning a second authority.
+pub struct PlainStartedCommitted {
+    pub(super) _owner: Arc<()>,
+    pub(super) nonce: String,
+    pub(super) request_hash: String,
+}
+impl PlainStartedCommitted {
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+    pub fn request_hash(&self) -> &str {
+        &self.request_hash
+    }
+}
+
+impl crate::integration::facade::Integration {
+    /// Trusted Rust staging only. Requires this connection's real active driver
+    /// Authority. It does not admit a public marked workflow or launch a helper.
+    pub fn commit_plain_prepared(
+        &mut self,
+        caller: &crate::integration::facade::Caller,
+        prepared: &mut PlainPrepared,
+    ) -> Result<Option<PlainStartedCommitted>> {
+        self.store.start_plain_prepared(caller, prepared)
+    }
+}

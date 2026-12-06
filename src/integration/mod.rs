@@ -19,6 +19,7 @@ mod mcp_json;
 mod mcp_schema;
 pub mod mcp_stdio;
 pub mod native;
+pub(crate) mod plain_history;
 pub mod plain_metadata;
 pub mod profile;
 pub mod question;

@@ -13,6 +13,34 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 
+#[cfg(all(feature = "integration", windows))]
+#[path = "plain_started.rs"]
+mod plain_started;
+#[cfg(all(feature = "integration", windows, test))]
+pub(crate) use plain_started::lose_next_commit_observation;
+
+#[cfg(feature = "integration")]
+fn validate_plain_origin(
+    origin: &Origin,
+    request: &super::plain_protocol::PlainAuthorization,
+) -> Result<()> {
+    if origin.purpose.as_ref() != Some(&request.origin)
+        || origin.nonce != request.nonce
+        || origin.macos.is_some()
+    {
+        return Err(Error::Corrupt);
+    }
+    // Shape-only legacy projection, not Accepted, a send permit or an admitted
+    // legacy origin. Every original secret entry still rejects purpose presence.
+    let mut native = origin.clone();
+    native.purpose = None;
+    native.validate()?;
+    if origin.protocol() != request.protocol {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_frozen(frozen: &FrozenDefinition) -> Result<()> {
     if let Some(protocol) = &frozen.agent_executor
         && (!super::known_protocol(protocol)
@@ -735,10 +763,51 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
         match change {
             Change::Start { record } => {
                 let record = *record;
-                if record.purpose.is_some() || record.purpose != record.origin.purpose {
+                if record.purpose != record.origin.purpose {
                     return Err(Error::Corrupt);
                 }
-                record.origin.validate()?;
+                let expected_hash = if let Some(purpose) = &record.purpose {
+                    #[cfg(feature = "integration")]
+                    {
+                        if purpose.physical_node_id != node_id
+                            || purpose.birth_flow_id != flow
+                            || purpose.attempt != record.birth_attempt
+                        {
+                            return Err(Error::Corrupt);
+                        }
+                        let request = crate::integration::plain_history::request(
+                            connection,
+                            purpose,
+                            &record.nonce,
+                        )?;
+                        validate_plain_origin(&record.origin, &request)?;
+                        let bound = store::find_event(
+                            connection,
+                            &format!("{}:integration-bound", purpose.root_flow_id),
+                        )?
+                        .ok_or(Error::Corrupt)?;
+                        if bound.seq >= event.seq {
+                            return Err(Error::Corrupt);
+                        }
+                        request.request_hash
+                    }
+                    #[cfg(not(feature = "integration"))]
+                    {
+                        let _ = purpose;
+                        return Err(Error::Corrupt);
+                    }
+                } else {
+                    record.origin.validate()?;
+                    if store::get_flow(connection, flow)?
+                        .definition
+                        .agent_executor
+                        .as_deref()
+                        != Some(record.origin.protocol())
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    spec(connection, flow, node_id, &record.origin)?
+                };
                 let node = store::get_node(connection, node_id)?;
                 if record.birth_node_id != node_id
                     || record.birth_attempt == 0
@@ -751,12 +820,7 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
                     || !running
                     || nodes.get(node_id) != Some(&(record.birth_attempt, NodeStatus::Running))
                     || event.payload["_engine_audit_only"] == true
-                    || record.request_hash != spec(connection, flow, node_id, &record.origin)?
-                    || store::get_flow(connection, flow)?
-                        .definition
-                        .agent_executor
-                        .as_deref()
-                        != Some(record.origin.protocol())
+                    || record.request_hash != expected_hash
                     || records.contains_key(&record.nonce)
                 {
                     return Err(Error::Corrupt);
@@ -767,7 +831,8 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
                 let ready = ready.legacy()?.clone();
                 ready_shape(&ready)?;
                 let record = records.get_mut(&nonce).ok_or(Error::Corrupt)?;
-                if record.birth_node_id != node_id
+                if record.purpose.is_some()
+                    || record.birth_node_id != node_id
                     || record.ready.is_some()
                     || record.closed
                     || ready.nonce != nonce
@@ -781,7 +846,8 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
             }
             Change::Authorize { nonce } => {
                 let record = records.get_mut(&nonce).ok_or(Error::Corrupt)?;
-                if record.birth_node_id != node_id
+                if record.purpose.is_some()
+                    || record.birth_node_id != node_id
                     || record.ready.is_none()
                     || record.authorized
                     || record.revoked
@@ -796,7 +862,8 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
             }
             Change::Revoke { nonce } => {
                 let record = records.get_mut(&nonce).ok_or(Error::Corrupt)?;
-                if record.birth_node_id != node_id
+                if record.purpose.is_some()
+                    || record.birth_node_id != node_id
                     || record.revoked
                     || record.closed
                     || (record.origin.linux.is_none() && record.origin.macos.is_none())
@@ -816,7 +883,8 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
                     .as_ref()
                     .map(super::plain_protocol::StoredReady::close_hash)
                     .transpose()?;
-                if record.birth_node_id != node_id
+                if record.purpose.is_some()
+                    || record.birth_node_id != node_id
                     || record.closed
                     || ((record.origin.linux.is_some() || record.origin.macos.is_some())
                         && !record.revoked)

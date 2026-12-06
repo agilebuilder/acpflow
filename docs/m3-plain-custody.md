@@ -75,7 +75,7 @@ workflows keep their existing execution and serialization behavior.
 
 ## Durable purpose preview
 
-Native Origin and launch records now recognize an optional presence-only plain purpose binding. Old unmarked encodings omit it. Both copies, nonce and physical node/attempt must agree; explicit null is invalid. Until the tagged plain Ready and genuine native journal are implemented, only consistent Pending metadata can be decoded. All existing helper, Start, replay and authorization routes continue to refuse a purpose-bearing origin. This preview does not enable native execution, cleanup proofs or recovery.
+Native Origin and launch records now recognize an optional presence-only plain purpose binding. Old unmarked encodings omit it. Both copies, nonce and physical node/attempt must agree; explicit null is invalid. Only consistent Pending records are currently admitted. Integration history can validate the separate plain Started binding described below, while original Secret entry points and every helper/authorization path still refuse purpose-bearing input. Reading Pending does not enable native execution, cleanup proofs or recovery.
 
 ## Purpose-separated stored Ready
 
@@ -99,3 +99,30 @@ native identity, Started receipt, Accepted object, spawn or send permission.
 The initial-epoch limitation is deliberate until authenticated attach history is
 implemented. Public marked Start and core dispatch remain refused. Reading valid
 metadata does not qualify a helper, native cleanup, family recovery or macOS.
+## Windows pre-spawn staging
+
+With `integration` on Windows, `agent_process::plain_custody::PlainPrepared`
+prepares an actual private controller endpoint and continuously held empty
+lifetime credential from checked request metadata. It does not open a Runtime,
+start a helper, read authentication or pin a launcher asset. Actual asset
+pinning remains mandatory before the later, still-disabled helper spawn.
+
+A trusted Rust host with the real connection-private driver Authority may call
+`Integration::commit_plain_prepared`. This is a staging API, not a runnable
+workflow example or a transport request. Under the current callback gate and
+an immediate transaction it rechecks the actual installation, principal,
+creation/current session, scope, operation, initial epoch, driver lock,
+Running node/attempt, exact frozen raw snapshot and complete request hashes.
+Only a fresh known-success Started commit returns `PlainStartedCommitted`.
+Duplicates, failed writes and uncertain observations cannot reconstruct it.
+Retain the Prepared resources; the receipt is neither native Accepted nor
+permission to spawn or send and has no serialization or cloning interface.
+
+Plain Pending history is verified separately from current authorization. It
+remains readable after principal/session revocation, quiescing or cancellation;
+revoking permission does not erase an incurred responsibility. Dropping Prepared
+or observing Ready absence does not close the record. Plain Own, Authorized,
+Revoked and Closed transitions remain refused until their complete native proof
+stages are qualified. Public marked Start/dispatch, Detached and attach stay
+closed. Linux resource preparation, macOS authentication, real helper/native
+retirement and whole-family recovery require their separate actual evidence.

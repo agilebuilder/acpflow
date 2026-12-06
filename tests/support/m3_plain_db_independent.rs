@@ -1,4 +1,7 @@
 //! C1 independent real guarded-admission DB metadata checks. No Agent is driven.
+#[cfg(windows)]
+#[path = "m3_plain_c2_independent.rs"]
+mod c2;
 use super::*;
 use crate::{
     agent_process::plain_model::{Asset, Deployment},

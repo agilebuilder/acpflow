@@ -56,6 +56,8 @@ pub mod macos_recovery;
 mod macos_startup;
 pub mod macos_wire;
 pub(crate) mod plain_bindings;
+#[cfg(all(feature = "integration", windows))]
+pub mod plain_custody;
 pub mod plain_model;
 pub mod plain_protocol;
 pub mod privacy;
