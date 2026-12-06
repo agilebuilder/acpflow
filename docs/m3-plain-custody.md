@@ -68,3 +68,7 @@ inspected, but a fresh Start is refused before allocating an operation or flow.
 The core Engine also refuses a marked flow before business execution, including
 derived entry paths. It cannot fall back to the ordinary host pool. Unmarked
 workflows keep their existing execution and serialization behavior.
+
+## Plain wire metadata preview
+
+`agent_process::plain_protocol` exposes separate closed origin, Ready and authorization codecs for the approved Windows/Linux plain protocols. They enforce bounded integer JSON, metadata limits, namespace and platform consistency, exact request and Close fingerprints. Parsing, hashing and framing establish metadata integrity only. They neither authenticate native objects nor create a launch permit. The Engine and integration dispatch guards remain closed until actual native custody and durable send/recovery gates are independently qualified. Old secret authorization and Mac codecs are unchanged.

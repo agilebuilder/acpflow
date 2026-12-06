@@ -57,6 +57,7 @@ mod macos_startup;
 pub mod macos_wire;
 pub(crate) mod plain_bindings;
 pub mod plain_model;
+pub mod plain_protocol;
 pub mod privacy;
 
 #[cfg(windows)]
