@@ -14,8 +14,13 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 #[cfg(all(feature = "integration", windows))]
+#[path = "plain_lifecycle.rs"]
+mod plain_lifecycle;
+#[cfg(all(feature = "integration", windows))]
 #[path = "plain_started.rs"]
 mod plain_started;
+#[cfg(all(feature = "integration", windows))]
+pub(crate) use plain_lifecycle::PlainFact;
 #[cfg(all(feature = "integration", windows, test))]
 pub(crate) use plain_started::lose_next_commit_observation;
 
@@ -36,6 +41,25 @@ fn validate_plain_origin(
     native.purpose = None;
     native.validate()?;
     if origin.protocol() != request.protocol {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+fn validate_plain_ready(
+    record: &LaunchRecord,
+    ready: &super::plain_protocol::PlainReady,
+) -> Result<()> {
+    ready.validate()?;
+    if record.purpose.as_ref() != Some(&ready.purpose)
+        || record.origin.purpose != record.purpose
+        || ready.protocol != super::plain_protocol::WINDOWS_PROTOCOL
+        || record.origin.linux.is_some()
+        || record.origin.macos.is_some()
+        || ready.nonce != record.nonce
+        || ready.native.credential != record.origin.credential
+        || ready.native.pid == record.origin.parent_pid
+    {
         return Err(Error::Corrupt);
     }
     Ok(())
@@ -261,13 +285,17 @@ impl TryFrom<LaunchRecordFields> for LaunchRecord {
                     || purpose.attempt != value.birth_attempt
                     || value.nonce != value.origin.nonce
                     || value.origin.macos.is_some()
-                    // This checkpoint recognizes only plain Pending metadata.
-                    // Tagged Ready/lifecycle admission is not implemented yet;
-                    // never interpret a legacy Ready as plain native evidence.
-                    || value.ready.is_some()
+                    // Windows custody may carry its exact tagged identity and
+                    // closure. Metadata decoding never creates native proof.
+                    || value.ready.as_ref().is_some_and(|ready| match ready.plain() {
+                        Ok(ready) => ready.purpose != *purpose || ready.nonce != value.nonce
+                            || ready.native.credential != value.origin.credential || value.origin.linux.is_some()
+                            || ready.protocol != super::plain_protocol::WINDOWS_PROTOCOL || ready.native.pid == value.origin.parent_pid,
+                        Err(_) => true,
+                    })
                     || value.authorized
                     || value.revoked
-                    || value.closed
+                    || (value.closed && (value.origin.linux.is_some() || value.origin.macos.is_some()))
             })
         {
             return Err("inconsistent launch purpose");
@@ -828,6 +856,19 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
                 records.insert(record.nonce.clone(), record);
             }
             Change::Own { nonce, ready } => {
+                if records
+                    .get(&nonce)
+                    .is_some_and(|record| record.purpose.is_some())
+                {
+                    let plain = ready.plain()?;
+                    let record = records.get_mut(&nonce).ok_or(Error::Corrupt)?;
+                    validate_plain_ready(record, plain)?;
+                    if record.birth_node_id != node_id || record.ready.is_some() || record.closed {
+                        return Err(Error::Corrupt);
+                    }
+                    record.ready = Some(*ready);
+                    continue;
+                }
                 let ready = ready.legacy()?.clone();
                 ready_shape(&ready)?;
                 let record = records.get_mut(&nonce).ok_or(Error::Corrupt)?;
@@ -883,7 +924,8 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
                     .as_ref()
                     .map(super::plain_protocol::StoredReady::close_hash)
                     .transpose()?;
-                if record.purpose.is_some()
+                if (record.purpose.is_some()
+                    && (record.origin.linux.is_some() || record.origin.macos.is_some()))
                     || record.birth_node_id != node_id
                     || record.closed
                     || ((record.origin.linux.is_some() || record.origin.macos.is_some())

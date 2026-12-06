@@ -11,6 +11,56 @@ pub const WINDOWS_PROTOCOL: &str = "agent-plain-v1/windows-job-v1";
 pub const LINUX_PROTOCOL: &str = "agent-plain-v1/linux-cgroup-v1";
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+/// Internal closed Prepare metadata. Parsing does not prove Started, a native
+/// peer or a permission. The controller can send it only from actual custody.
+#[cfg(all(feature = "integration", windows))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlainPrepare {
+    pub(super) v: u32,
+    pub(super) protocol: String,
+    pub(super) nonce: String,
+    #[serde(deserialize_with = "metadata")]
+    pub(super) origin: super::Origin,
+}
+#[cfg(all(feature = "integration", windows))]
+impl PlainPrepare {
+    pub(super) fn new(origin: &super::LaunchOrigin) -> Result<Self> {
+        let value = Self {
+            v: 1,
+            protocol: origin.0.protocol().into(),
+            nonce: origin.0.nonce.clone(),
+            origin: origin.0.clone(),
+        };
+        value.validate()?;
+        Ok(value)
+    }
+    pub(super) fn validate(&self) -> Result<()> {
+        bounded(&self.origin)?;
+        let purpose = self.origin.purpose.as_ref().ok_or(Error::Corrupt)?;
+        purpose.validate()?;
+        let mut native = self.origin.clone();
+        native.purpose = None;
+        native.validate()?;
+        require(
+            self.v == 1
+                && protocol(&self.protocol)
+                && self.origin.macos.is_none()
+                && self.origin.protocol() == self.protocol
+                && self.nonce == self.origin.nonce,
+        )
+    }
+    pub(super) fn read_frame(reader: &mut impl Read) -> Result<Self> {
+        let value: Self = macos_model::parse_integer_json(&frame(reader)?, MAX_FRAME_BYTES)?;
+        value.validate()?;
+        Ok(value)
+    }
+    pub(super) fn write_frame(&self, writer: &mut impl Write) -> Result<()> {
+        self.validate()?;
+        super::write_frame(writer, self)
+    }
+}
+
 fn require(ok: bool) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::Corrupt) }
 }

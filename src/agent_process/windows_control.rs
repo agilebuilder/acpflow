@@ -128,6 +128,8 @@ pub struct Control {
     #[cfg(feature = "integration")]
     sending: bool,
     identity: Option<Ready>,
+    #[cfg(feature = "integration")]
+    plain: bool,
 }
 impl Control {
     pub fn new(nonce: &str) -> Result<Self> {
@@ -161,12 +163,14 @@ impl Control {
             #[cfg(feature = "integration")]
             sending: false,
             identity: None,
+            #[cfg(feature = "integration")]
+            plain: false,
         })
     }
     /// Sample metadata before helper creation. The trusted caller must supply
     /// the protected, kernel-readonly credential guard (never a business file).
     pub fn prepare(&self, credential: &File) -> Result<LaunchOrigin> {
-        if self.ready || self.authorized {
+        if !self.legacy_allowed() || self.ready || self.authorized {
             return Err(Error::Transition);
         }
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
@@ -222,7 +226,7 @@ impl Control {
     /// Call outside Store locks. A pipe alone cannot authenticate a PID; its
     /// native birth and membership are independently checked before returning.
     pub fn accept(&mut self, expected_pid: u32, credential: &File) -> Result<Ready> {
-        if self.ready || self.authorized || expected_pid == 0 {
+        if !self.legacy_allowed() || self.ready || self.authorized || expected_pid == 0 {
             return Err(Error::Transition);
         }
         self.pipe
@@ -314,7 +318,8 @@ impl Control {
         payload: &Authorization,
     ) -> Result<()> {
         permit.validate_payload(payload)?;
-        if !self.ready
+        if !self.legacy_allowed()
+            || !self.ready
             || self.identity.as_ref() != Some(permit.ready())
             || self.authorized
             || self.sending
@@ -326,7 +331,7 @@ impl Control {
     /// Memory-only linearization under the final current Store/Scope gates.
     #[cfg(feature = "integration")]
     pub(crate) fn mark_sending(&mut self) -> Result<()> {
-        if !self.ready || self.authorized || self.sending {
+        if !self.legacy_allowed() || !self.ready || self.authorized || self.sending {
             return Err(Error::Conflict);
         }
         self.sending = true;
@@ -334,7 +339,7 @@ impl Control {
     }
     #[cfg(feature = "integration")]
     pub(crate) fn send_marked(&mut self, payload: &Authorization) -> Result<()> {
-        if !self.sending || self.authorized {
+        if !self.legacy_allowed() || !self.sending || self.authorized {
             return Err(Error::Transition);
         }
         write_frame(&mut self.pipe, payload)?;
@@ -344,7 +349,7 @@ impl Control {
     /// The caller MUST commit the verified identity/authorization before this
     /// call. This transport primitive does not itself perform a SQLite commit.
     pub fn authorize(&mut self, payload: &Authorization) -> Result<()> {
-        if !self.ready || self.authorized {
+        if !self.legacy_allowed() || !self.ready || self.authorized {
             return Err(Error::Transition);
         }
         payload.validate(&self.nonce)?;
@@ -360,6 +365,150 @@ impl Control {
             Err(Error::Storage)
         }
     }
+    fn legacy_allowed(&self) -> bool {
+        #[cfg(feature = "integration")]
+        {
+            !self.plain
+        }
+        #[cfg(not(feature = "integration"))]
+        {
+            true
+        }
+    }
+}
+
+#[cfg(feature = "integration")]
+pub(super) struct CheckedPlainReady {
+    pub(super) ready: plain_protocol::PlainReady,
+    pub(super) controller_pid: u32,
+    pub(super) controller_creation: String,
+    _process: OwnedHandle,
+}
+#[cfg(feature = "integration")]
+impl Control {
+    pub(super) fn accept_plain(
+        &mut self,
+        expected_pid: u32,
+        credential: &File,
+        origin: &LaunchOrigin,
+    ) -> Result<CheckedPlainReady> {
+        if self.plain
+            || self.ready
+            || self.authorized
+            || expected_pid == 0
+            || expected_pid == origin.0.parent_pid
+        {
+            return Err(Error::Transition);
+        }
+        let prepare = plain_protocol::PlainPrepare::new(origin)?;
+        if prepare.protocol != plain_protocol::WINDOWS_PROTOCOL
+            || prepare.nonce != self.nonce
+            || credential_identity(credential)? != origin.0.credential
+            || origin.0.parent_pid != unsafe { GetCurrentProcessId() }
+            || origin.0.parent_creation != process_creation(unsafe { GetCurrentProcess() })?
+        {
+            return Err(Error::Corrupt);
+        }
+        self.plain = true;
+        self.pipe
+            .operation(ptr::null_mut(), 0, false, true)
+            .map_err(|_| Error::Storage)?;
+        let mut actual = 0;
+        if unsafe { GetNamedPipeClientProcessId(self.pipe.0.as_raw_handle(), &mut actual) } == 0
+            || actual != expected_pid
+        {
+            return Err(Error::Corrupt);
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, actual) };
+        if handle.is_null() {
+            return Err(Error::Storage);
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+        prepare.write_frame(&mut self.pipe)?;
+        let ready = plain_protocol::PlainReady::read_frame(&mut self.pipe)?;
+        if ready.protocol != plain_protocol::WINDOWS_PROTOCOL
+            || ready.nonce != self.nonce
+            || ready.purpose != *origin.0.purpose.as_ref().ok_or(Error::Corrupt)?
+            || ready.native.credential != origin.0.credential
+            || ready.native.pid != actual
+            || ready.native.creation != process_creation(process.as_raw_handle())?
+        {
+            return Err(Error::Corrupt);
+        }
+        let job = named_job(&self.nonce)?.ok_or(Error::Corrupt)?;
+        let mut member = 0;
+        if unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut member) } == 0
+            || member == 0
+        {
+            return Err(Error::Corrupt);
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        if unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(Error::Storage);
+        }
+        let flags = limits.BasicLimitInformation.LimitFlags;
+        if flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0
+            || flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(CheckedPlainReady {
+            ready,
+            controller_pid: unsafe { GetCurrentProcessId() },
+            controller_creation: process_creation(unsafe { GetCurrentProcess() })?,
+            _process: process,
+        })
+    }
+}
+
+#[cfg(feature = "integration")]
+pub(super) fn plain_parent_birth(pid: u32) -> Result<String> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return Err(Error::Storage);
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    process_creation(process.as_raw_handle())
+}
+
+#[cfg(feature = "integration")]
+pub(super) fn confirm_plain_exit(
+    origin: &LaunchOrigin,
+    ready: Option<&plain_protocol::PlainReady>,
+) -> Result<bool> {
+    plain_protocol::PlainPrepare::new(origin)?.validate()?;
+    if origin.0.linux.is_some() || origin.0.macos.is_some() {
+        return Err(Error::Corrupt);
+    }
+    let mut native_origin = origin.0.clone();
+    native_origin.purpose = None;
+    let native_ready = ready
+        .map(|ready| {
+            ready.validate()?;
+            if ready.protocol != plain_protocol::WINDOWS_PROTOCOL
+                || Some(&ready.purpose) != origin.0.purpose.as_ref()
+                || ready.nonce != origin.0.nonce
+                || ready.native.credential != origin.0.credential
+            {
+                return Err(Error::Corrupt);
+            }
+            let mut native = ready.native.clone();
+            // Shape projection for read-only OS queries only. No legacy Accepted,
+            // journal entry, payload or permission is constructed by this adapter.
+            native.protocol = PROTOCOL.into();
+            Ok(native)
+        })
+        .transpose()?;
+    confirm_origin_exit(&native_origin, native_ready.as_ref())
 }
 fn open_job(ready: &Ready) -> Result<Option<OwnedHandle>> {
     let birth = ready.creation.strip_prefix("windows:");

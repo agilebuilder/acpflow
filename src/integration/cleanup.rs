@@ -435,7 +435,7 @@ fn authenticate(connection: &Connection, authority: &Authority, ids: &[String]) 
 
 /// Only the sealed current operation owner can finish this incurred fence.
 /// Revocation of principal/session/scope never restores business authority.
-pub(super) fn fence(store: &mut Store, authority: &Arc<Authority>) -> Result<()> {
+pub(crate) fn fence(store: &mut Store, authority: &Arc<Authority>) -> Result<()> {
     if authority.live.load(Ordering::Acquire) {
         return Err(Error::Transition);
     }
@@ -492,6 +492,99 @@ pub(super) fn fence(store: &mut Store, authority: &Arc<Authority>) -> Result<()>
     sql(tx.commit())?;
     drop(scope);
     Ok(())
+}
+
+/// Only already-incurred plain ownership/closure facts. The sealed proof remains
+/// borrowed through the exact private row plan and uncertain-outcome readback.
+#[cfg(windows)]
+pub(crate) fn plain_fact(
+    store: &mut Store,
+    authority: &Arc<Authority>,
+    flow: &str,
+    proof: &crate::agent_process::journal::PlainFact<'_>,
+) -> Result<()> {
+    if authority.live.load(Ordering::Acquire) {
+        return Err(Error::Transition);
+    }
+    let binding = proof.binding()?;
+    if binding.operation_id != authority.operation
+        || binding.root_flow_id != authority.flow
+        || binding.controller_epoch != authority.epoch
+        || binding.birth_flow_id != flow
+    {
+        return Err(Error::PermissionDenied);
+    }
+    let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
+    if !operation
+        .as_ref()
+        .is_some_and(|lock| lock.proves(store.database_path(), &authority.operation))
+    {
+        return Err(Error::Busy);
+    }
+    let ids = family(&store.connection, &authority.flow)?;
+    if !ids.iter().any(|id| id == flow) {
+        return Err(Error::PermissionDenied);
+    }
+    let _locks = ids
+        .iter()
+        .map(|id| Store::maintenance_lock(store.database_path(), id))
+        .collect::<Result<Vec<_>>>()?;
+    let context = store.integration_cleanup.clone();
+    let tx = sql(store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate))?;
+    if authenticate(&tx, authority, &ids)? != "quiescing" {
+        return Err(Error::Busy);
+    }
+    let (already, new) = proof.event(&tx, flow)?;
+    if already {
+        let previous = crate::store::find_event(&tx, &new.event_id)?.ok_or(Error::Corrupt)?;
+        return if previous.same_content(&new) {
+            Ok(())
+        } else {
+            Err(Error::Corrupt)
+        };
+    }
+    if !matches!(new.kind.as_str(), "AgentLaunchOwned" | "AgentLaunchClosed")
+        || new.flow_instance_id != flow
+    {
+        return Err(Error::Corrupt);
+    }
+    let entry = crate::store::prepare_uncommitted(&tx, &new, None, None)?;
+    let scope = Scope::install(&context, event_changes(&tx, &entry)?)?;
+    crate::store::insert_prepared(&tx, &entry)?;
+    crate::outbox::enqueue(&tx, &entry)?;
+    sql(tx.execute(
+        "UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1",
+        params![flow, entry.seq, entry.hash, entry.ts],
+    ))?;
+    scope.verify(&tx)?;
+    let rows = scope.receipt()?;
+    if sql(tx.commit()).is_ok() {
+        return Ok(());
+    }
+    // Do not reconstruct a capability. The original proof is still borrowed;
+    // reconcile only the identical already-incurred fact on another connection.
+    if !store.connection.is_autocommit() {
+        return Err(Error::Busy);
+    }
+    let confirmed = Store::open_read_only(store.database_path())?;
+    confirmed.consistent_read(|reader| {
+        if authenticate(&reader.connection, authority, &ids)? != "quiescing" {
+            return Err(Error::Busy);
+        }
+        rows.verify(&reader.connection)?;
+        let (done, expected) = proof.event(&reader.connection, flow)?;
+        let actual =
+            crate::store::find_event(&reader.connection, &entry.event_id)?.ok_or(Error::Busy)?;
+        if !done
+            || !entry.same_content(&expected)
+            || event::encode(&actual)? != event::encode(&entry)?
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    })
 }
 
 fn code_changes(

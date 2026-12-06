@@ -75,11 +75,11 @@ workflows keep their existing execution and serialization behavior.
 
 ## Durable purpose preview
 
-Native Origin and launch records now recognize an optional presence-only plain purpose binding. Old unmarked encodings omit it. Both copies, nonce and physical node/attempt must agree; explicit null is invalid. Only consistent Pending records are currently admitted. Integration history can validate the separate plain Started binding described below, while original Secret entry points and every helper/authorization path still refuse purpose-bearing input. Reading Pending does not enable native execution, cleanup proofs or recovery.
+Native Origin and launch records now recognize an optional presence-only plain purpose binding. Old unmarked encodings omit it. Both copies, nonce and physical node/attempt must agree; explicit null is invalid. Windows history recognizes consistent Pending, tagged Owned and Closed records through its separate typed staging path. Linux recognizes Pending only. Original Secret entry points still refuse purpose-bearing input. Parsing or reading a record creates no native proof, launch token or authorization.
 
 ## Purpose-separated stored Ready
 
-The durable Ready representation now distinguishes an unchanged legacy object from the closed `{plain_v1: PlainReady}` branch. Legacy consumers use explicit fallible extraction; a plain value is an error, never an absent Pending identity. Close hashes use the appropriate inner object, preserving old legacy hashes and excluding the new stored wrapper for plain identities. Current records still admit only plain Pending metadata; genuine plain ownership, send permits and native dispatch remain unavailable until their separate gates pass.
+The durable Ready representation now distinguishes an unchanged legacy object from the closed `{plain_v1: PlainReady}` branch. Legacy consumers use explicit fallible extraction; a plain value is an error, never an absent Pending identity. Close hashes use the appropriate inner object, preserving old legacy hashes and excluding the new stored wrapper for plain identities. Windows has a separate helper ownership/retirement staging path described below. Plain authorization and send permits remain unavailable; other platforms still require their separate native implementation and qualification.
 
 ## Database-bound request preview
 
@@ -115,14 +115,46 @@ creation/current session, scope, operation, initial epoch, driver lock,
 Running node/attempt, exact frozen raw snapshot and complete request hashes.
 Only a fresh known-success Started commit returns `PlainStartedCommitted`.
 Duplicates, failed writes and uncertain observations cannot reconstruct it.
-Retain the Prepared resources; the receipt is neither native Accepted nor
-permission to spawn or send and has no serialization or cloning interface.
+Retain the Prepared resources; the receipt alone is neither native Accepted nor
+a send permission and has no
+serialization or cloning interface. The matching prepared resources and current
+driver are required by the separate helper owner below.
 
 Plain Pending history is verified separately from current authorization. It
 remains readable after principal/session revocation, quiescing or cancellation;
 revoking permission does not erase an incurred responsibility. Dropping Prepared
-or observing Ready absence does not close the record. Plain Own, Authorized,
-Revoked and Closed transitions remain refused until their complete native proof
-stages are qualified. Public marked Start/dispatch, Detached and attach stay
+or observing Ready absence does not close the record. Windows Owned/Closed
+writes use the sealed native proof path below; Plain
+Authorized/send and durable Revoke remain refused. Public marked Start/dispatch, Detached and attach stay
 closed. Linux resource preparation, macOS authentication, real helper/native
 retirement and whole-family recovery require their separate actual evidence.
+
+## Windows helper ownership and retirement staging
+
+This Rust-only lifecycle covers helper ownership and retirement. It does not
+enable public marked-workflow execution or a completed recovery backend.
+`PlainOwner::adopt` consumes the matching Prepared and fresh Started receipt.
+The owner retains the actual endpoint, credential and callback scope independently
+of the old Secret Context. Before `start`, it checks the actual current driver,
+operation lock, scoped database identity and original frozen deployment. The
+explicit `.exe` is hashed through its opened handle and kept pinned with its
+non-reparse ancestor handles through creation. Aliases, mismatches and replaced
+assets refuse creation; no shell or PATH lookup chooses the launcher.
+
+The distinct `--plain` helper mode runs inside its kill-on-close Job, exchanges
+closed Prepare/PlainReady frames and is authenticated by kernel peer, birth,
+credential, purpose and Job membership/limits. Only that path creates sealed
+`PlainAccepted`; `record_owned` persists custody without granting execution.
+This helper stage cannot launch a Runtime or consume an authorization payload.
+Original secret helpers and transports keep their separate protocol and types.
+
+`retire` seals callbacks and fences the driver, retires the exact owned helper,
+and requires actual Job exit, exclusive empty-credential vacancy and callback
+drain before writing Closed. Its proof stays held across the exact cleanup
+transaction and uncertain-outcome readback. Callback drain has a30-second bound;
+a timeout retains the owner and outstanding responsibility. Dropping the caller
+handle does not publish Closed: a process-private registry retains incurred
+resources until confirmed retirement. No registry/cache/child-join observation
+can substitute for the native proof. Actual business callbacks, Runtime/send,
+Linux/Mac, family cleanup, active attach and cold/double-death recovery remain
+separate implementation and qualification gates.

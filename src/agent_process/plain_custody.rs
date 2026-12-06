@@ -7,6 +7,11 @@ use std::{
     sync::Arc,
 };
 
+#[path = "plain_windows_owner.rs"]
+mod owner;
+pub(crate) use owner::PlainCleanupReceipt;
+pub use owner::{PlainAccepted, PlainOwner};
+
 /// Actual private endpoint and continuously held empty lifetime credential.
 /// The endpoint cannot receive a helper or authorize a payload through this API.
 /// Preparing resources is distinct from committing responsibility for them.

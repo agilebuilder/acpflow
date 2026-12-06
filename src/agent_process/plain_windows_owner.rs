@@ -1,0 +1,380 @@
+//! Resource ownership for the separate plain helper. Registry entries retain
+//! incurred obligations; neither registry emptiness nor Drop is a Close proof.
+use super::{PlainPrepared, PlainStartedCommitted};
+use crate::{
+    Error, Result,
+    acp::callback_scope::{Drained, Scope},
+    agent_process::{
+        self, LaunchOrigin, credential, plain_protocol, plain_windows_asset::PinnedLauncher,
+        windows_control,
+    },
+    integration::{
+        facade::{Caller, Integration},
+        guard::Authority,
+    },
+};
+use std::{
+    collections::BTreeMap,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, OnceLock, atomic::Ordering},
+};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+struct Resources {
+    control: agent_process::Control,
+    credential: Option<credential::Guard>,
+    child: Option<Child>,
+    launcher: Option<PinnedLauncher>,
+    spawn_attempted: bool,
+    retiring: bool,
+    closed: bool,
+    proof: Option<PlainCleanupReceipt>,
+}
+struct Core {
+    origin: Arc<LaunchOrigin>,
+    request: plain_protocol::PlainAuthorization,
+    database: PathBuf,
+    authority: Arc<Authority>,
+    scope: Arc<Scope>,
+    resources: Arc<Mutex<Resources>>,
+    accepted: Mutex<Option<Arc<PlainAccepted>>>,
+    retirement: tokio::sync::Mutex<()>,
+}
+fn registry() -> &'static Mutex<BTreeMap<String, Arc<Core>>> {
+    static VALUE: OnceLock<Mutex<BTreeMap<String, Arc<Core>>>> = OnceLock::new();
+    VALUE.get_or_init(Mutex::default)
+}
+/// A live kernel-checked plain identity. No parser, Clone or public constructor.
+/// Its resource reference is independent of the old secret Context lifetime.
+pub struct PlainAccepted {
+    checked: windows_control::CheckedPlainReady,
+    _resources: Arc<Mutex<Resources>>,
+}
+impl PlainAccepted {
+    pub fn ready(&self) -> &plain_protocol::PlainReady {
+        &self.checked.ready
+    }
+    pub(in crate::agent_process) fn controller(&self) -> (u32, &str) {
+        (
+            self.checked.controller_pid,
+            &self.checked.controller_creation,
+        )
+    }
+}
+pub(crate) struct PlainCleanupReceipt {
+    origin: agent_process::Origin,
+    ready: Option<plain_protocol::PlainReady>,
+    _vacancy: credential::Guard,
+    _drained: Drained,
+}
+impl PlainCleanupReceipt {
+    pub(in crate::agent_process) fn origin(&self) -> &agent_process::Origin {
+        &self.origin
+    }
+    pub(in crate::agent_process) fn ready(&self) -> Option<&plain_protocol::PlainReady> {
+        self.ready.as_ref()
+    }
+    pub(in crate::agent_process) fn callbacks(&self) -> &'static str {
+        self._drained.kind()
+    }
+}
+/// Explicit trusted Rust helper lifecycle. This stage has no Runtime/send API.
+pub struct PlainOwner(Arc<Core>);
+impl PlainOwner {
+    pub fn adopt(
+        integration: &Integration,
+        caller: &Caller,
+        prepared: PlainPrepared,
+        committed: PlainStartedCommitted,
+    ) -> Result<Self> {
+        if !Arc::ptr_eq(&prepared.token, &committed._owner)
+            || prepared.request.nonce != committed.nonce
+            || prepared.request.request_hash != committed.request_hash
+            || !prepared.attempted
+            || dunce::canonicalize(integration.store.database_path()).map_err(|_| Error::Storage)?
+                != prepared.database
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let authority = integration
+            .store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone()
+            .ok_or(Error::PermissionDenied)?;
+        let purpose = &prepared.request.origin;
+        if authority.installation != caller.installation
+            || authority.principal != caller.principal
+            || authority.session != caller.session
+            || authority.operation != purpose.operation_id
+            || authority.flow != purpose.root_flow_id
+            || authority.epoch != purpose.controller_epoch
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let record = integration
+            .store
+            .agent_launches(&purpose.birth_flow_id)?
+            .into_iter()
+            .find(|record| record.nonce == committed.nonce)
+            .ok_or(Error::Transition)?;
+        if record.origin() != &prepared.origin.0
+            || record.request_hash != committed.request_hash
+            || record.ready.is_some()
+            || record.closed
+            || record.authorized
+            || record.revoked
+        {
+            return Err(Error::Conflict);
+        }
+        // Reserve the owner registry before creating/binding a callback Scope;
+        // a failed reservation must not strand a newly bound Scope.
+        let mut owners = registry().lock().map_err(|_| Error::Storage)?;
+        if owners.contains_key(&prepared.request.nonce) {
+            return Err(Error::Conflict);
+        }
+        let origin = Arc::new(prepared.origin);
+        let scope = Scope::new(prepared.request.nonce.clone())?;
+        if let Err(error) = scope.bind(origin.clone()) {
+            let _ = scope.discard_unbound();
+            return Err(error);
+        }
+        let core = Arc::new(Core {
+            origin,
+            request: prepared.request,
+            database: prepared.database,
+            authority,
+            scope,
+            resources: Arc::new(Mutex::new(Resources {
+                control: prepared._control,
+                credential: Some(prepared._credential),
+                child: None,
+                launcher: None,
+                spawn_attempted: false,
+                retiring: false,
+                closed: false,
+                proof: None,
+            })),
+            accepted: Mutex::default(),
+            retirement: tokio::sync::Mutex::new(()),
+        });
+        owners.insert(core.request.nonce.clone(), core.clone());
+        Ok(Self(core))
+    }
+    /// Create only the pinned trusted helper; no payload or third-party Runtime.
+    /// Failure retains the owner and any child for explicit typed retirement.
+    pub fn start(&self, integration: &Integration, caller: &Caller) -> Result<Arc<PlainAccepted>> {
+        self.database(integration)?;
+        let pinned = PinnedLauncher::open(self.0.request.deployment.launcher())?;
+        let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
+        if resources.spawn_attempted || resources.retiring || resources.closed {
+            return Err(Error::Transition);
+        }
+        {
+            let _gate = self
+                .0
+                .authority
+                .callback_gate
+                .lock()
+                .map_err(|_| Error::Storage)?;
+            if !self.0.authority.live.load(Ordering::Acquire) {
+                return Err(Error::PermissionDenied);
+            }
+            let operation = self.0.authority.lock.lock().map_err(|_| Error::Storage)?;
+            if !operation.as_ref().is_some_and(|lock| {
+                lock.proves(
+                    integration.store.database_path(),
+                    &self.0.authority.operation,
+                )
+            }) {
+                return Err(Error::PermissionDenied);
+            }
+            integration.store.consistent_read(|store| {
+                crate::integration::plain_history::current(
+                    &store.connection,
+                    caller,
+                    &self.0.request.origin,
+                )?;
+                let authority = store
+                    .integration_context
+                    .lock()
+                    .map_err(|_| Error::Storage)?;
+                if !authority
+                    .as_ref()
+                    .is_some_and(|authority| Arc::ptr_eq(authority, &self.0.authority))
+                {
+                    return Err(Error::PermissionDenied);
+                }
+                Ok(())
+            })?;
+            self.0.scope.while_open(|| Ok(()))?;
+            let mut command = Command::new(pinned.path());
+            command
+                .args([
+                    "--plain",
+                    "--nonce",
+                    &self.0.request.nonce,
+                    "--parent",
+                    &std::process::id().to_string(),
+                ])
+                .current_dir(&self.0.request.execution_workspace)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(
+                    resources
+                        .credential
+                        .as_ref()
+                        .ok_or(Error::Transition)?
+                        .file
+                        .try_clone()
+                        .map_err(|_| Error::Storage)?,
+                ))
+                .creation_flags(CREATE_NO_WINDOW);
+            resources.spawn_attempted = true;
+            resources.launcher = Some(pinned);
+            let child = command.spawn().map_err(|_| Error::Storage)?;
+            drop(command);
+            resources.child = Some(child);
+        }
+        let pid = resources.child.as_ref().ok_or(Error::Transition)?.id();
+        let Resources {
+            control,
+            credential,
+            ..
+        } = &mut *resources;
+        let checked = control.accept_plain(
+            pid,
+            &credential.as_ref().ok_or(Error::Transition)?.file,
+            &self.0.origin,
+        )?;
+        let accepted = Arc::new(PlainAccepted {
+            checked,
+            _resources: self.0.resources.clone(),
+        });
+        *self.0.accepted.lock().map_err(|_| Error::Storage)? = Some(accepted.clone());
+        Ok(accepted)
+    }
+    pub fn record_owned(&self, integration: &mut Integration) -> Result<()> {
+        self.database(integration)?;
+        let accepted = self
+            .0
+            .accepted
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone()
+            .ok_or(Error::Transition)?;
+        integration.store.own_plain_launch(
+            &self.0.authority,
+            &self.0.request.origin.birth_flow_id,
+            &accepted,
+        )
+    }
+    /// Fence admission, retire the exact child/tree and persist only typed
+    /// cleanup. A failed/unknown write keeps its proof in the retained owner.
+    pub async fn retire(&self, integration: &mut Integration) -> Result<()> {
+        self.database(integration)?;
+        let _retirement = self.0.retirement.lock().await;
+        {
+            let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
+            if resources.closed {
+                return Ok(());
+            }
+            resources.retiring = true;
+        }
+        self.0.scope.seal()?;
+        {
+            let _gate = self
+                .0
+                .authority
+                .callback_gate
+                .lock()
+                .map_err(|_| Error::Storage)?;
+            self.0.authority.live.store(false, Ordering::Release);
+            crate::integration::cleanup::fence(&mut integration.store, &self.0.authority)?;
+        }
+        let accepted = self.0.accepted.lock().map_err(|_| Error::Storage)?.clone();
+        let already_closed = integration
+            .store
+            .agent_launches(&self.0.request.origin.birth_flow_id)?
+            .into_iter()
+            .find(|record| record.nonce == self.0.request.nonce)
+            .ok_or(Error::Transition)?
+            .closed;
+        if accepted.is_some() && !already_closed {
+            self.record_owned(integration)?;
+        }
+        let drained =
+            tokio::time::timeout(std::time::Duration::from_secs(30), self.0.scope.drain())
+                .await
+                .map_err(|_| Error::Busy)??;
+        let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
+        resources.control.revoke()?;
+        if let Some(child) = &mut resources.child {
+            // The authenticated private endpoint has been revoked. This exact
+            // owned child handle may be killed too; a reused PID/name is never
+            // accepted as process-kill authority.
+            if child.try_wait().map_err(|_| Error::Storage)?.is_none()
+                && child.kill().is_err()
+                && child.try_wait().map_err(|_| Error::Storage)?.is_none()
+            {
+                return Err(Error::Storage);
+            }
+            child.wait().map_err(|_| Error::Storage)?;
+        }
+        drop(resources.credential.take());
+        if resources.proof.is_none() {
+            let record = integration
+                .store
+                .agent_launches(&self.0.request.origin.birth_flow_id)?
+                .into_iter()
+                .find(|record| record.nonce == self.0.request.nonce)
+                .ok_or(Error::Transition)?;
+            if record.origin() != &self.0.origin.0 || drained.origin()?.0 != self.0.origin.0 {
+                return Err(Error::Corrupt);
+            }
+            let ready = record
+                .ready
+                .as_ref()
+                .map(plain_protocol::StoredReady::plain)
+                .transpose()?
+                .cloned();
+            let vacancy = credential::vacant(&self.0.database, &self.0.request.nonce)?;
+            if windows_control::credential_identity(&vacancy.file)? != self.0.origin.0.credential
+                || !windows_control::confirm_plain_exit(&self.0.origin, ready.as_ref())?
+            {
+                return Err(Error::Busy);
+            }
+            resources.proof = Some(PlainCleanupReceipt {
+                origin: self.0.origin.0.clone(),
+                ready,
+                _vacancy: vacancy,
+                _drained: drained,
+            });
+        }
+        integration.store.close_plain_launch(
+            &self.0.authority,
+            &self.0.request.origin.birth_flow_id,
+            resources.proof.as_ref().ok_or(Error::Transition)?,
+        )?;
+        self.0.scope.unregister()?;
+        resources.closed = true;
+        drop(resources.launcher.take());
+        drop(resources.proof.take());
+        registry()
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .remove(&self.0.request.nonce);
+        Ok(())
+    }
+    fn database(&self, integration: &Integration) -> Result<()> {
+        if dunce::canonicalize(integration.store.database_path()).map_err(|_| Error::Storage)?
+            != self.0.database
+        {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(())
+    }
+}

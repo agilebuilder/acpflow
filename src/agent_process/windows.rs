@@ -188,3 +188,54 @@ pub(super) fn run(nonce: &str, parent: u32) -> Result<()> {
     // which outlive the main Agent. No memory/process-count quota is imposed.
     job.terminate()
 }
+
+/// Plain pre-authorization stage. Every path retains the inherited credential
+/// and kill-on-close Job. This stage deliberately cannot launch any Runtime.
+#[cfg(feature = "integration")]
+pub(super) fn run_plain(nonce: &str, parent: u32) -> Result<()> {
+    let (_credential, volume, index) = credential()?;
+    let _job = Job::enter(nonce)?;
+    let endpoint = format!("\\\\.\\pipe\\acpflow-agent-{nonce}");
+    let mut control = io(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+        .open(endpoint))?;
+    let mut server = 0;
+    if unsafe { GetNamedPipeServerProcessId(control.as_raw_handle(), &mut server) } == 0
+        || server != parent
+    {
+        return Err(Error::Corrupt);
+    }
+    let prepare = plain_protocol::PlainPrepare::read_frame(&mut control)?;
+    if prepare.protocol != plain_protocol::WINDOWS_PROTOCOL
+        || prepare.nonce != nonce
+        || prepare.origin.parent_pid != parent
+        || prepare.origin.parent_creation != super::windows_control::plain_parent_birth(parent)?
+        || prepare.origin.credential != (Credential::Windows { volume, index })
+    {
+        return Err(Error::Corrupt);
+    }
+    let ready = plain_protocol::PlainReady {
+        v: 1,
+        protocol: plain_protocol::WINDOWS_PROTOCOL.into(),
+        nonce: nonce.into(),
+        purpose: prepare.origin.purpose.ok_or(Error::Corrupt)?,
+        native: Ready {
+            protocol: plain_protocol::WINDOWS_PROTOCOL.into(),
+            nonce: nonce.into(),
+            pid: unsafe { GetCurrentProcessId() },
+            creation: birth()?,
+            container: Container::WindowsJob {
+                name: format!("Global\\acpflow-agent-{nonce}"),
+            },
+            credential: Credential::Windows { volume, index },
+        },
+    };
+    ready.write_frame(&mut control)?;
+    // No plain Authorized/send stage exists yet. EOF or any attempted grant
+    // exits this trusted helper and drops its last kill-on-close Job handle.
+    let mut byte = [0u8; 1];
+    let _ = control.read(&mut byte);
+    Err(Error::Transition)
+}

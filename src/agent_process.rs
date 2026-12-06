@@ -60,6 +60,8 @@ pub(crate) mod plain_bindings;
 pub mod plain_custody;
 pub mod plain_model;
 pub mod plain_protocol;
+#[cfg(all(feature = "integration", windows))]
+mod plain_windows_asset;
 pub mod privacy;
 
 #[cfg(windows)]
@@ -532,7 +534,10 @@ pub fn launcher_main() -> std::process::ExitCode {
 pub fn launcher_main() -> std::process::ExitCode {
     let mut args = std::env::args_os().skip(1);
     let parsed = (|| {
-        if args.next()?.to_str()? != "--nonce" {
+        let first = args.next()?;
+        let plain = first.to_str()? == "--plain";
+        let nonce_flag = if plain { args.next()? } else { first };
+        if nonce_flag.to_str()? != "--nonce" {
             return None;
         }
         let nonce = args.next()?.into_string().ok()?;
@@ -543,18 +548,33 @@ pub fn launcher_main() -> std::process::ExitCode {
         if args.next().is_some() || !valid_nonce(&nonce) || parent == 0 {
             return None;
         }
-        Some((nonce, parent))
+        Some((nonce, parent, plain))
     })();
-    let Some((nonce, parent)) = parsed else {
+    let Some((nonce, parent, plain)) = parsed else {
         return std::process::ExitCode::FAILURE;
     };
     #[cfg(windows)]
-    let result = windows::run(&nonce, parent);
+    let result = if plain {
+        #[cfg(feature = "integration")]
+        {
+            windows::run_plain(&nonce, parent)
+        }
+        #[cfg(not(feature = "integration"))]
+        {
+            Err(Error::Configuration)
+        }
+    } else {
+        windows::run(&nonce, parent)
+    };
     #[cfg(target_os = "linux")]
-    let result = linux::run(&nonce, parent);
+    let result = if plain {
+        Err(Error::Configuration)
+    } else {
+        linux::run(&nonce, parent)
+    };
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let result: Result<()> = {
-        let _ = (nonce, parent);
+        let _ = (nonce, parent, plain);
         Err(Error::Configuration)
     };
     match result {

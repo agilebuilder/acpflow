@@ -253,13 +253,23 @@ fn independent_b2a_new_purpose_only_matching_pending_shape() {
         let mut mismatch = value.clone();
         mismatch["purpose"]["controller_epoch"] = json!(8);
         assert!(serde_json::from_value::<LaunchRecord>(mismatch).is_err());
-        for flag in ["authorized", "revoked", "closed"] {
+        for flag in ["authorized", "revoked"] {
             let mut bad = value.clone();
             bad[flag] = json!(true);
             assert!(
                 serde_json::from_value::<LaunchRecord>(bad).is_err(),
                 "new purpose flag {flag}"
             );
+        }
+        // C3 adds Windows proven-empty Pending Close. A parsed historical
+        // record is syntax only, never a native CleanupReceipt.
+        let mut closed = value.clone();
+        closed["closed"] = json!(true);
+        if value["origin"].get("linux").is_some() {
+            assert!(serde_json::from_value::<LaunchRecord>(closed).is_err());
+        } else {
+            let parsed: LaunchRecord = serde_json::from_value(closed).unwrap();
+            assert!(parsed.closed && parsed.ready.is_none());
         }
         let mut bad = value.clone();
         bad["ready"] = serde_json::to_value(old_ready()).unwrap();

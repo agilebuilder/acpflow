@@ -388,7 +388,7 @@ fn projected(new: NewEvent, previous: &Event) -> Event {
 }
 
 #[test]
-fn independent_c2_plain_own_authorize_revoke_close_remain_rejected_by_replay() {
+fn independent_c2_plain_foreign_own_authorize_revoke_wrong_close_rejected_by_replay() {
     let mut lab = fixture(true);
     let mut prepared = prepare(&lab, NONCE);
     let _receipt = lab
@@ -405,11 +405,16 @@ fn independent_c2_plain_own_authorize_revoke_close_remain_rejected_by_replay() {
           "container":{"platform":"windows_job","name":format!("Global\\acpflow-agent-{NONCE}")},
           "credential":record["origin"]["credential"]}});
     plain_protocol::PlainReady::parse(&serde_json::to_vec(&ready).unwrap()).unwrap();
+    // C3 permits correctly bound Own/Close history. Keep this a negative
+    // metadata oracle; synthetic replay never proves native acceptance.
+    let mut foreign_ready = ready.clone();
+    foreign_ready["purpose"]["controller_epoch"] = json!(2);
+    plain_protocol::PlainReady::parse(&serde_json::to_vec(&foreign_ready).unwrap()).unwrap();
     let before = table_snapshot(&lab.api.store.connection);
     for (kind, action) in [
         (
             "AgentLaunchOwned",
-            json!({"action":"own","nonce":NONCE,"ready":{"plain_v1":ready}}),
+            json!({"action":"own","nonce":NONCE,"ready":{"plain_v1":foreign_ready}}),
         ),
         (
             "AgentLaunchAuthorized",
@@ -421,7 +426,7 @@ fn independent_c2_plain_own_authorize_revoke_close_remain_rejected_by_replay() {
         ),
         (
             "AgentLaunchClosed",
-            json!({"action":"close","nonce":NONCE,"ready_hash":null,"callbacks":"scope"}),
+            json!({"action":"close","nonce":NONCE,"ready_hash":"0".repeat(64),"callbacks":"scope"}),
         ),
     ] {
         let mut forged = original.clone();

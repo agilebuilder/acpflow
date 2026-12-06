@@ -2,6 +2,9 @@
 #[cfg(windows)]
 #[path = "m3_plain_c2_independent.rs"]
 mod c2;
+#[cfg(windows)]
+#[path = "m3_plain_c3_independent.rs"]
+mod c3;
 use super::*;
 use crate::{
     agent_process::plain_model::{Asset, Deployment},
@@ -33,17 +36,27 @@ struct Lab {
     root: String,
     node: String,
     input: Value,
-    _temp: tempfile::TempDir,
+    _temp: Option<tempfile::TempDir>,
 }
 fn fixture(marked: bool) -> Lab {
-    let temp = tempfile::tempdir().unwrap();
-    let base = dunce::canonicalize(temp.path()).unwrap();
+    fixture_config(marked, None, None, None)
+}
+// Reviewer-owned shared admission setup. Original C1/C2 defaults are unchanged;
+// C3 supplies a retained task directory and real frozen test-only executables.
+fn fixture_config(
+    marked: bool,
+    launcher: Option<Asset>,
+    runtime: Option<Value>,
+    base: Option<std::path::PathBuf>,
+) -> Lab {
+    let temp = base.is_none().then(|| tempfile::tempdir().unwrap());
+    let base = base.unwrap_or_else(|| dunce::canonicalize(temp.as_ref().unwrap().path()).unwrap());
     let workspace = base.join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let path = base.join("flow.json");
     std::fs::write(&path, serde_json::to_vec(&json!({
         "acpflow_version":"1","flow":{"id":"plain_db_definition","contract_version":"1"},
-        "runtimes":{"peer":{"command":"synthetic-never-executed","args":["--metadata-only"],"idle_ttl":"17s"}},
+        "runtimes":{"peer":runtime.unwrap_or_else(|| json!({"command":"synthetic-never-executed","args":["--metadata-only"],"idle_ttl":"17s"}))},
         "nodes":[{"id":"worker","type":"agent","runtime":"peer","permission":"require_approval",
            "workdir_policy":{"deny":["^private/"]},"input":{"template":"public-metadata"},"output_contract":{"structured":"none"}}],
         "edges":[{"id":"entry","from":"start","to":"worker"},{"id":"done","from":"worker","to":"end"}]
@@ -59,7 +72,7 @@ fn fixture(marked: bool) -> Lab {
     );
     let mut api = Integration::open(&db).unwrap();
     if marked {
-        let launcher = Asset {
+        let launcher = launcher.unwrap_or_else(|| Asset {
             path: if cfg!(windows) {
                 "C:/Synthetic/absent-plain-db.exe".into()
             } else {
@@ -67,7 +80,7 @@ fn fixture(marked: bool) -> Lab {
             },
             sha256: "d".repeat(64),
             bytes: 37,
-        };
+        });
         let deployment = if cfg!(windows) {
             Deployment::WindowsJob { launcher }
         } else {
