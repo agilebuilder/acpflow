@@ -7,6 +7,99 @@ import re
 import subprocess
 
 
+# Exact, independently reviewed inventory backfills for unpublished checkpoints.
+# Content/mode/path scans still inspect every original object; no refs are removed.
+CHECKPOINT_INVENTORY_BACKFILLS = {
+    "d1c3b7933518fc6102001a45b961b8c2472cf290": {
+        "tree": "8f4cc264da269ff462bb2dea97cca6263e06495d",
+        "inventory_blob": "952fd87a3f61cf8f65ee088a664c586a5a3f230d",
+        "inventory_sha256": "68b7ed7cb24cb2277f76799ac5ab2e4cd0f34e4f548d4d4af798809a716ef472",
+        "additions": {
+            "tests/support/m3_cleanup_code_proof_independent.rs": {
+                "mode": "100644",
+                "blob": "bdb391ae932516d375ad2282f66e5bf2659892c3",
+                "bytes": 26579,
+                "sha256": "8e4d3ed039ba87cced131d2f13f2c72156f4df9fd771b05faa73f743586abaaf"
+            }
+        }
+    },
+    "dd7792b22101796a861de9d9b299544ccf0eaa28": {
+        "tree": "0f1d1272d1068d6a1465acf9a02c6c8b963df0c1",
+        "inventory_blob": "b8ad0734a8405522ad74d5241d7c6a6c2d2886d9",
+        "inventory_sha256": "87044f40f36bf72849c89676b270019d1d6eebf6780a66d78bca122b7b689975",
+        "additions": {
+            "tests/support/m3_cleanup_code_proof_independent.rs": {
+                "mode": "100644",
+                "blob": "bdb391ae932516d375ad2282f66e5bf2659892c3",
+                "bytes": 26579,
+                "sha256": "8e4d3ed039ba87cced131d2f13f2c72156f4df9fd771b05faa73f743586abaaf"
+            },
+            "tests/support/m3_combined_code_stop_independent.rs": {
+                "mode": "100644",
+                "blob": "dab340c7c8680b2fc4045ef6268b014d75bbf621",
+                "bytes": 10532,
+                "sha256": "0fea0a8f7767bfb12bd0386588da4f70ba77de9385e7119f9da8438828a10d64"
+            }
+        }
+    },
+    "5c5eb8fc83c8f18a7000408c8eef49d08b9311f4": {
+        "tree": "bd02ff90b9e2a22cfebd288f3e69ad04926533c6",
+        "inventory_blob": "b8ad0734a8405522ad74d5241d7c6a6c2d2886d9",
+        "inventory_sha256": "87044f40f36bf72849c89676b270019d1d6eebf6780a66d78bca122b7b689975",
+        "additions": {
+            "tests/support/m3_cleanup_code_proof_independent.rs": {
+                "mode": "100644",
+                "blob": "bdb391ae932516d375ad2282f66e5bf2659892c3",
+                "bytes": 26579,
+                "sha256": "8e4d3ed039ba87cced131d2f13f2c72156f4df9fd771b05faa73f743586abaaf"
+            },
+            "tests/support/m3_combined_code_stop_independent.rs": {
+                "mode": "100644",
+                "blob": "dab340c7c8680b2fc4045ef6268b014d75bbf621",
+                "bytes": 10532,
+                "sha256": "0fea0a8f7767bfb12bd0386588da4f70ba77de9385e7119f9da8438828a10d64"
+            }
+        }
+    },
+    "9bca956e20c65503b1b8682ceca081ab22429a8f": {
+        "tree": "75a4d738708f6a8f8e1db854c47833ee7dd16563",
+        "inventory_blob": "b8ad0734a8405522ad74d5241d7c6a6c2d2886d9",
+        "inventory_sha256": "87044f40f36bf72849c89676b270019d1d6eebf6780a66d78bca122b7b689975",
+        "additions": {
+            "tests/support/m3_cleanup_code_proof_independent.rs": {
+                "mode": "100644",
+                "blob": "bdb391ae932516d375ad2282f66e5bf2659892c3",
+                "bytes": 26579,
+                "sha256": "8e4d3ed039ba87cced131d2f13f2c72156f4df9fd771b05faa73f743586abaaf"
+            },
+            "tests/support/m3_combined_code_stop_independent.rs": {
+                "mode": "100644",
+                "blob": "dab340c7c8680b2fc4045ef6268b014d75bbf621",
+                "bytes": 10532,
+                "sha256": "0fea0a8f7767bfb12bd0386588da4f70ba77de9385e7119f9da8438828a10d64"
+            }
+        }
+    }
+}
+
+
+def checkpoint_inventory_additions(commit, tree, inventory_blob, inventory_raw, entries, read_blob):
+    """Return exact reviewed additions, or None on a mismatched pinned identity."""
+    pin = CHECKPOINT_INVENTORY_BACKFILLS[commit]
+    if (tree != pin["tree"] or inventory_blob != pin["inventory_blob"]
+            or hashlib.sha256(inventory_raw).hexdigest() != pin["inventory_sha256"]):
+        return None
+    additions = set()
+    for name, expected in pin["additions"].items():
+        if entries.get(name) != (expected["mode"], "blob", expected["blob"]):
+            return None
+        data = read_blob(expected["blob"])
+        if len(data) != expected["bytes"] or hashlib.sha256(data).hexdigest() != expected["sha256"]:
+            return None
+        additions.add(name)
+    return additions
+
+
 def command(*args):
     return subprocess.check_output(args, cwd=Path(__file__).resolve().parents[1])
 
@@ -53,18 +146,24 @@ def check():
         tree = command("git", "ls-tree", "-rz", commit).decode().split("\0")
         history_files = set()
         history_policy = None
+        history_policy_blob = None
+        history_policy_raw = None
+        history_entries = {}
         for entry in tree:
             if not entry:
                 continue
             info, name = entry.split("\t", 1)
             mode, kind, blob = info.split()
             history_files.add(name)
+            history_entries[name] = (mode, kind, blob)
             for label, rule in rules.items():
                 if rule.search(name):
                     errors.append({"commit": commit, "path": name, "rule": label})
             if name == "scripts/public-files.json" and kind == "blob":
                 try:
-                    history_policy = json.loads(command("git", "cat-file", "blob", blob))
+                    history_policy_blob = blob
+                    history_policy_raw = command("git", "cat-file", "blob", blob)
+                    history_policy = json.loads(history_policy_raw)
                 except (ValueError, UnicodeDecodeError):
                     errors.append({"commit": commit, "invalid_history_inventory": True})
             if mode not in ("100644", "100755") or name.startswith(private_prefixes):
@@ -82,9 +181,20 @@ def check():
             actual_tree = command("git", "rev-parse", commit + "^{tree}").decode().strip()
             if history_policy is not None or legacy_inventory_trees.get(commit) != actual_tree:
                 errors.append({"commit": commit, "missing_history_inventory": True})
-        elif history_files != set(history_policy["files"]):
-            errors.append({"commit": commit, "history_inventory_missing": sorted(set(history_policy["files"])-history_files),
-                           "history_inventory_extra": sorted(history_files-set(history_policy["files"]))})
+        else:
+            effective = set(history_policy["files"])
+            if commit in CHECKPOINT_INVENTORY_BACKFILLS:
+                additions = checkpoint_inventory_additions(
+                    commit, command("git", "rev-parse", commit + "^{tree}").decode().strip(),
+                    history_policy_blob, history_policy_raw, history_entries,
+                    lambda oid: command("git", "cat-file", "blob", oid))
+                if additions is None:
+                    errors.append({"commit": commit, "invalid_checkpoint_inventory_backfill": True})
+                else:
+                    effective.update(additions)
+            if history_files != effective:
+                errors.append({"commit": commit, "history_inventory_missing": sorted(effective-history_files),
+                               "history_inventory_extra": sorted(history_files-effective)})
     manifest = []
     for name in files:
         path = root / name
