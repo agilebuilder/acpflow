@@ -532,6 +532,13 @@ pub async fn group2_real_custody_boundaries() {
     // unpublished-parent origin remains None, exercising discard_unbound guard.
 }
 pub async fn group3_real_revoke_close_transactions() {
+    group3_held_callback().await;
+    group3_revoke_rollback().await;
+    group3_commit_windows().await;
+    group3_borrowed_close().await;
+}
+
+async fn group3_held_callback() {
     {
         let mut run = Lab::new("g3-held-callback").admit();
         run.start();
@@ -659,6 +666,9 @@ pub async fn group3_real_revoke_close_transactions() {
             .unwrap();
         run.assert_nonterminal_retained();
     }
+}
+
+async fn group3_revoke_rollback() {
     {
         let mut run = Lab::new("g3-revoke-rollback").admit();
         run.start();
@@ -711,6 +721,9 @@ pub async fn group3_real_revoke_close_transactions() {
             .unwrap();
         run.assert_nonterminal_retained();
     }
+}
+
+async fn group3_commit_windows() {
     // Do not imply the remaining close/unknown-ack branches passed.
     // Need actual Close receipt held by real closer + its exact private snapshot;
     // no fake receipt or simple successful-commit-reread substitutes for I/O loss.
@@ -775,6 +788,9 @@ pub async fn group3_real_revoke_close_transactions() {
             .unwrap();
         run.assert_nonterminal_retained();
     }
+}
+
+async fn group3_borrowed_close() {
     {
         let mut run = Lab::new("g3-borrowed-close").admit();
         run.start();
@@ -1270,4 +1286,22 @@ async fn g3_actual_proof_transactions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn g4_actual_concurrent_replay() {
     group4_real_concurrent_replay().await;
+}
+
+// Qualification subgroups preserve all original G3 statements and local bounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g3_held_callback_qualification() {
+    group3_held_callback().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g3_revoke_rollback_qualification() {
+    group3_revoke_rollback().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g3_commit_windows_qualification() {
+    group3_commit_windows().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g3_borrowed_close_qualification() {
+    group3_borrowed_close().await;
 }
