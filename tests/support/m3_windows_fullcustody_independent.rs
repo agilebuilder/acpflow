@@ -198,7 +198,7 @@ impl Run {
         assert!(public["publicInjectionMatches"] == true && public["pending"] == true);
         let records = self.records();
         assert!(records.len() == 1 && records[0].authorized && !records[0].closed);
-        let ready = records[0].ready.as_ref().unwrap();
+        let ready = records[0].legacy_ready().unwrap().unwrap();
         assert!(ready.protocol == crate::agent_process::PROTOCOL);
         let fact = native_facts::snapshot(ready).unwrap();
         assert!(fact.same_birth && fact.original_process_alive);
@@ -624,7 +624,7 @@ async fn w4_concurrent_retained_replay() {
     run.actual_prompt().await;
     run.save_business();
     let record = run.records().remove(0);
-    let ready = record.ready.as_ref().unwrap().clone();
+    let ready = record.legacy_ready().unwrap().unwrap().clone();
     let scope = crate::acp::callback_scope::Scope::registered(&record.nonce)
         .unwrap()
         .unwrap();

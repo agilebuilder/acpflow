@@ -312,6 +312,7 @@
     "tests/m3_schema_independent.rs",
     "tests/m3_secret_native_lead_smoke.rs",
     "tests/m3_sidecar_expiration_seed_independent.rs",
+    "tests/m3_stored_ready_independent.rs",
     "tests/m3_tool_permission.rs",
     "tests/m3_wire_independent.rs",
     "tests/macos_system_exec.rs",

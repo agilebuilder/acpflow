@@ -92,6 +92,7 @@ pub struct ExitProof {
 }
 
 pub(crate) fn dead_callback_origin(record: &LaunchRecord) -> Result<std::sync::Arc<LaunchOrigin>> {
+    record.legacy_ready()?;
     let origin = LaunchOrigin(record.origin().clone());
     controller_dead(&Native::open()?, &origin)?;
     Ok(std::sync::Arc::new(origin))
@@ -150,6 +151,7 @@ impl CloseReceipt {
         exit: std::sync::Arc<RetainedExit>,
         drained: crate::acp::macos_send::MacDrained,
     ) -> Result<Self> {
+        record.legacy_ready()?;
         exit.verify()?;
         if !record.revoked || record.closed || drained.origin()?.0 != *record.origin() {
             return Err(Error::Corrupt);
@@ -157,25 +159,24 @@ impl CloseReceipt {
         match exit.as_ref() {
             RetainedExit::Live(proof)
                 if record.origin() == &proof.origin.0
-                    && record.ready.as_ref() == Some(&proof.ready)
+                    && record.legacy_ready()? == Some(&proof.ready)
                     && drained.kind() == "scope" => {}
             RetainedExit::Cold(proof)
                 if record.origin() == &proof.origin.0
-                    && record.ready == proof.ready
+                    && record.legacy_ready()?.cloned() == proof.ready
                     && drained.kind() == "parent_exited" => {}
             RetainedExit::Pending(proof)
                 if record.origin() == &proof.origin.0
                     && !record.authorized
                     && record
-                        .ready
-                        .as_ref()
+                        .legacy_ready()?
                         .is_none_or(|ready| Some(ready) == proof.ready.as_ref())
                     && drained.kind() == "scope" => {}
             _ => return Err(Error::Corrupt),
         }
         Ok(Self {
             origin: record.origin().clone(),
-            ready: record.ready.clone(),
+            ready: record.legacy_ready()?.cloned(),
             callbacks: drained.kind(),
             _retirement: Retirement::Shared(exit),
         })
@@ -185,14 +186,14 @@ impl CloseReceipt {
         exit: super::macos_attempt::PendingExitProof,
         drained: crate::acp::macos_send::MacDrained,
     ) -> Result<Self> {
+        record.legacy_ready()?;
         exit.verify()?;
         if !record.revoked
             || record.closed
             || record.authorized
             || record.origin() != &exit.origin.0
             || record
-                .ready
-                .as_ref()
+                .legacy_ready()?
                 .is_some_and(|ready| Some(ready) != exit.ready.as_ref())
             || drained.origin()?.0 != exit.origin.0
             || drained.kind() != "scope"
@@ -201,7 +202,7 @@ impl CloseReceipt {
         }
         Ok(Self {
             origin: exit.origin.0.clone(),
-            ready: record.ready.clone(),
+            ready: record.legacy_ready()?.cloned(),
             callbacks: drained.kind(),
             _retirement: Retirement::Pending(Box::new(exit)),
         })
@@ -211,11 +212,12 @@ impl CloseReceipt {
         exit: LiveExitProof,
         drained: crate::acp::macos_send::MacDrained,
     ) -> Result<Self> {
+        record.legacy_ready()?;
         exit.verify()?;
         if !record.revoked
             || record.closed
             || record.origin() != &exit.origin.0
-            || record.ready.as_ref() != Some(&exit.ready)
+            || record.legacy_ready()? != Some(&exit.ready)
             || drained.origin()?.0 != exit.origin.0
             || drained.kind() != "scope"
         {
@@ -233,11 +235,12 @@ impl CloseReceipt {
         exit: ExitProof,
         drained: crate::acp::macos_send::MacDrained,
     ) -> Result<Self> {
+        record.legacy_ready()?;
         exit.verify()?;
         if !record.revoked
             || record.closed
             || record.origin() != &exit.origin.0
-            || record.ready != exit.ready
+            || record.legacy_ready()?.cloned() != exit.ready
             || drained.origin()?.0 != exit.origin.0
             || drained.kind() != "parent_exited"
         {
@@ -316,6 +319,7 @@ impl ExitProof {
 /// This is the cold branch only. An original live controller must seal/drain
 /// its own Scope and use its actual Child wait; it cannot claim parent_exited.
 pub fn revoke(record: &LaunchRecord) -> Result<ExitProof> {
+    record.legacy_ready()?;
     if !record.revoked || record.closed {
         return Err(Error::Transition);
     }
@@ -325,7 +329,7 @@ pub fn revoke(record: &LaunchRecord) -> Result<ExitProof> {
     let mac = origin.0.macos.as_ref().ok_or(Error::Corrupt)?;
     let directory = DirectoryCap::recover(&mac.directory)?;
     let witness = directory.read_witness(mac.witness)?;
-    if let Some(ready) = &record.ready {
+    if let Some(ready) = record.legacy_ready()? {
         let observed = witness.as_ref().ok_or(Error::Corrupt)?;
         if ready.protocol != super::macos_model::EXECUTOR
             || ready.nonce != origin.0.nonce
@@ -367,7 +371,7 @@ pub fn revoke(record: &LaunchRecord) -> Result<ExitProof> {
     };
     let proof = ExitProof {
         origin,
-        ready: record.ready.clone(),
+        ready: record.legacy_ready()?.cloned(),
         directory,
         witness,
         vacancy,

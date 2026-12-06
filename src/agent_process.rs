@@ -226,6 +226,7 @@ impl CleanupReceipt {
         record: &journal::LaunchRecord,
         drained: crate::acp::callback_scope::Drained,
     ) -> Result<Self> {
+        record.legacy_ready()?;
         let origin = record.origin();
         if &drained.origin()?.0 != origin {
             return Err(Error::Corrupt);
@@ -236,12 +237,12 @@ impl CleanupReceipt {
         if platform::credential_identity(&vacancy.file)? != origin.credential {
             return Err(Error::Corrupt);
         }
-        if !platform::confirm_origin_exit(origin, record.ready.as_ref())? {
+        if !platform::confirm_origin_exit(origin, record.legacy_ready()?)? {
             return Err(Error::Busy);
         }
         Ok(Self {
             origin: origin.clone(),
-            ready: record.ready.clone(),
+            ready: record.legacy_ready()?.cloned(),
             callbacks: drained.kind(),
             _vacancy: vacancy,
         })
@@ -252,6 +253,7 @@ impl CleanupReceipt {
         record: &journal::LaunchRecord,
         drained: crate::acp::callback_scope::Drained,
     ) -> Result<Self> {
+        record.legacy_ready()?;
         let origin = record.origin();
         if &drained.origin()?.0 != origin || !record.revoked {
             return Err(Error::Corrupt);
@@ -262,7 +264,7 @@ impl CleanupReceipt {
         crate::engine::fault_hook("agent-launch-empty", &record.birth_node_id);
         Ok(Self {
             origin: origin.clone(),
-            ready: record.ready.clone(),
+            ready: record.legacy_ready()?.cloned(),
             callbacks: drained.kind(),
             _vacancy: vacancy,
             cell,
@@ -279,6 +281,7 @@ impl CleanupReceipt {
 pub(crate) fn dead_callback_origin(
     record: &journal::LaunchRecord,
 ) -> Result<std::sync::Arc<LaunchOrigin>> {
+    record.legacy_ready()?;
     #[cfg(target_os = "linux")]
     use linux_control as platform;
     #[cfg(windows)]
@@ -290,7 +293,8 @@ pub(crate) fn dead_callback_origin(
 }
 #[cfg(windows)]
 pub(crate) fn revoke_record(record: &journal::LaunchRecord) -> Result<()> {
-    windows_control::revoke_verified(record.ready.as_ref())
+    record.legacy_ready()?;
+    windows_control::revoke_verified(record.legacy_ready()?)
 }
 #[cfg(target_os = "macos")]
 pub(crate) fn dead_callback_origin(
@@ -300,6 +304,7 @@ pub(crate) fn dead_callback_origin(
 }
 #[cfg(target_os = "linux")]
 pub(crate) fn revoke_record(record: &journal::LaunchRecord) -> Result<()> {
+    record.legacy_ready()?;
     if !record.revoked {
         return Err(Error::Transition);
     }
@@ -307,6 +312,7 @@ pub(crate) fn revoke_record(record: &journal::LaunchRecord) -> Result<()> {
 }
 #[cfg(target_os = "linux")]
 pub(crate) fn cleanup_closed_record(record: &journal::LaunchRecord) -> Result<()> {
+    record.legacy_ready()?;
     if !record.closed {
         return Err(Error::Transition);
     }

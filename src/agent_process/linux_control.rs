@@ -292,12 +292,13 @@ impl Control {
     }
     #[cfg(feature = "integration")]
     pub(crate) fn retire_closed(&mut self, record: &super::journal::LaunchRecord) -> Result<()> {
+        let recorded = record.legacy_ready()?;
         if !record.closed
             || self.origin.as_ref() != Some(record.origin())
             || self
                 .ready
                 .as_ref()
-                .is_some_and(|ready| record.ready.as_ref() != Some(ready))
+                .is_some_and(|ready| recorded != Some(ready))
         {
             return Err(Error::Corrupt);
         }

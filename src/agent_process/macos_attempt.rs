@@ -121,14 +121,12 @@ impl LaunchAttempt {
     /// Requires a confirmed Revoked record before normal native retirement.
     /// The caller then obtains the original Scope's drain and closing receipt.
     pub fn retire(&mut self, record: &LaunchRecord) -> Result<PendingExitProof> {
+        let recorded = record.legacy_ready()?;
         if !record.revoked
             || record.closed
             || record.authorized
             || record.origin() != &self.owner.origin.0
-            || record
-                .ready
-                .as_ref()
-                .is_some_and(|r| Some(r) != self.owner.ready.as_ref())
+            || recorded.is_some_and(|r| Some(r) != self.owner.ready.as_ref())
         {
             return Err(Error::Corrupt);
         }

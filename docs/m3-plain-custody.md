@@ -76,3 +76,7 @@ workflows keep their existing execution and serialization behavior.
 ## Durable purpose preview
 
 Native Origin and launch records now recognize an optional presence-only plain purpose binding. Old unmarked encodings omit it. Both copies, nonce and physical node/attempt must agree; explicit null is invalid. Until the tagged plain Ready and genuine native journal are implemented, only consistent Pending metadata can be decoded. All existing helper, Start, replay and authorization routes continue to refuse a purpose-bearing origin. This preview does not enable native execution, cleanup proofs or recovery.
+
+## Purpose-separated stored Ready
+
+The durable Ready representation now distinguishes an unchanged legacy object from the closed `{plain_v1: PlainReady}` branch. Legacy consumers use explicit fallible extraction; a plain value is an error, never an absent Pending identity. Close hashes use the appropriate inner object, preserving old legacy hashes and excluding the new stored wrapper for plain identities. Current records still admit only plain Pending metadata; genuine plain ownership, send permits and native dispatch remain unavailable until their separate gates pass.

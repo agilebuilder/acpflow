@@ -359,7 +359,7 @@ fn verify_late_close(run: &Running, before: &[String]) {
     );
     assert!(!run.lab.root.join("secret-env-confirmed").exists());
     let accepted = run.scope.as_ref().unwrap().accepted().unwrap().unwrap();
-    assert_eq!(run.record().ready.as_ref(), Some(accepted.ready()));
+    assert_eq!(run.record().legacy_ready().unwrap(), Some(accepted.ready()));
     assert!(run.record().closed);
 }
 async fn wait_accepted(scope: &CallbackScope) -> Arc<crate::agent_process::Accepted> {

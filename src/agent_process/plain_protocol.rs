@@ -338,6 +338,102 @@ fn frame(reader: &mut impl Read) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+/// Closed persistent representation. It deliberately has no Deref, AsRef or
+/// cross-type equality: old consumers must explicitly refuse a plain identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredReady {
+    Legacy(Box<Ready>),
+    Plain(Box<PlainReady>),
+}
+impl StoredReady {
+    /// Bounded byte-entry parser. Generic serde decoding retains the existing
+    /// caller's storage envelope; new untrusted byte callers use this entry.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        require((1..=MAX_FRAME_BYTES).contains(&bytes.len()))?;
+        serde_json::from_slice(bytes).map_err(|_| Error::Corrupt)
+    }
+    pub fn legacy(&self) -> Result<&Ready> {
+        match self {
+            Self::Legacy(ready) if super::known_protocol(&ready.protocol) => Ok(ready),
+            _ => Err(Error::Corrupt),
+        }
+    }
+    pub fn plain(&self) -> Result<&PlainReady> {
+        match self {
+            Self::Plain(ready) => {
+                ready.validate()?;
+                Ok(ready)
+            }
+            _ => Err(Error::Corrupt),
+        }
+    }
+    pub fn close_hash(&self) -> Result<String> {
+        match self {
+            Self::Legacy(_) => Ok(crate::event::digest(
+                crate::event::canonical_encode(self.legacy()?)?.as_bytes(),
+            )),
+            Self::Plain(ready) => ready.close_hash(),
+        }
+    }
+}
+impl From<Ready> for StoredReady {
+    fn from(value: Ready) -> Self {
+        Self::Legacy(Box::new(value))
+    }
+}
+impl Serialize for StoredReady {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Legacy(_) => self
+                .legacy()
+                .map_err(serde::ser::Error::custom)?
+                .serialize(s),
+            Self::Plain(ready) => {
+                ready
+                    .validate()
+                    .and_then(|_| bounded(ready))
+                    .map_err(serde::ser::Error::custom)?;
+                #[derive(Serialize)]
+                struct Tagged<'a> {
+                    plain_v1: &'a PlainReady,
+                }
+                Tagged { plain_v1: ready }.serialize(s)
+            }
+        }
+    }
+}
+impl<'de> Deserialize<'de> for StoredReady {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
+        // This peek selects a parser only; its map is not used as authority.
+        // Both actual parsers consume the original bytes and reject duplicates.
+        let keys: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        if keys.contains_key("plain_v1") {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Tagged {
+                #[serde(deserialize_with = "metadata")]
+                plain_v1: PlainReady,
+            }
+            let tagged: Tagged =
+                macos_model::parse_integer_json(raw.get().as_bytes(), MAX_FRAME_BYTES)
+                    .map_err(serde::de::Error::custom)?;
+            tagged
+                .plain_v1
+                .validate()
+                .map_err(serde::de::Error::custom)?;
+            Ok(Self::Plain(Box::new(tagged.plain_v1)))
+        } else {
+            let ready: Ready = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+            if !super::known_protocol(&ready.protocol) {
+                return Err(serde::de::Error::custom("unknown legacy protocol"));
+            }
+            Ok(Self::Legacy(Box::new(ready)))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +484,35 @@ mod tests {
         let mut sink = Vec::new();
         assert!(old.write_frame(&mut sink).is_err());
         assert!(sink.is_empty());
+    }
+    #[test]
+    fn developer_stored_ready_preserves_legacy_bytes_and_hashes_plain_inner() {
+        assert!(StoredReady::parse(&[]).is_err());
+        assert!(StoredReady::parse(&vec![b' '; MAX_FRAME_BYTES + 1]).is_err());
+        let value = ready();
+        let plain = StoredReady::Plain(Box::new(value.clone()));
+        let raw = serde_json::to_vec(&plain).unwrap();
+        assert!(
+            serde_json::from_slice::<StoredReady>(&raw)
+                .unwrap()
+                .legacy()
+                .is_err()
+        );
+        assert_eq!(plain.close_hash().unwrap(), value.close_hash().unwrap());
+        assert_ne!(
+            plain.close_hash().unwrap(),
+            crate::event::digest(crate::event::canonical_encode(&plain).unwrap().as_bytes())
+        );
+        let mut old = value.native;
+        old.protocol = super::super::PROTOCOL.into();
+        let bytes = serde_json::to_vec(&old).unwrap();
+        let legacy = StoredReady::Legacy(Box::new(old));
+        assert_eq!(serde_json::to_vec(&legacy).unwrap(), bytes);
+        assert!(legacy.plain().is_err());
+        assert_eq!(
+            serde_json::to_vec(&serde_json::from_slice::<StoredReady>(&bytes).unwrap()).unwrap(),
+            bytes
+        );
     }
     #[test]
     fn developer_raw_metadata_and_header_limits() {

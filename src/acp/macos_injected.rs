@@ -344,7 +344,7 @@ pub(crate) async fn spawn(context: Arc<Context>) -> Result<Native> {
                     .journal
                     .record(context.nonce())?
                     .ok_or(Error::Corrupt)?;
-                if record.revoked || record.closed || record.ready.as_ref() != Some(&expected) {
+                if record.revoked || record.closed || record.legacy_ready()? != Some(&expected) {
                     return Err(Error::AgentCancelled);
                 }
                 Ok(())

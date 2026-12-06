@@ -193,7 +193,7 @@ pub struct LaunchRecord {
     pub birth_attempt: u32,
     pub request_hash: String,
     origin: Origin,
-    pub ready: Option<Ready>,
+    pub ready: Option<super::plain_protocol::StoredReady>,
     pub authorized: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub revoked: bool,
@@ -210,7 +210,7 @@ struct LaunchRecordFields {
     birth_attempt: u32,
     request_hash: String,
     origin: Origin,
-    ready: Option<Ready>,
+    ready: Option<super::plain_protocol::StoredReady>,
     authorized: bool,
     #[serde(default)]
     revoked: bool,
@@ -223,6 +223,11 @@ impl TryFrom<LaunchRecordFields> for LaunchRecord {
     type Error = &'static str;
     fn try_from(value: LaunchRecordFields) -> std::result::Result<Self, Self::Error> {
         if value.purpose != value.origin.purpose
+            || (value.purpose.is_none()
+                && value
+                    .ready
+                    .as_ref()
+                    .is_some_and(|ready| ready.legacy().is_err()))
             || value.purpose.as_ref().is_some_and(|purpose| {
                 purpose.physical_node_id != value.birth_node_id
                     || purpose.attempt != value.birth_attempt
@@ -329,6 +334,17 @@ mod plain_record_development_tests {
     }
 }
 impl LaunchRecord {
+    /// Plain is an error, never None: old cleanup must not mistake it for an
+    /// empty Pending launch or erase a different purpose's native obligation.
+    pub fn legacy_ready(&self) -> Result<Option<&Ready>> {
+        if self.purpose.is_some() || self.origin.purpose.is_some() {
+            return Err(Error::Corrupt);
+        }
+        self.ready
+            .as_ref()
+            .map(super::plain_protocol::StoredReady::legacy)
+            .transpose()
+    }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(super) fn origin(&self) -> &Origin {
         &self.origin
@@ -342,7 +358,7 @@ enum Change {
     },
     Own {
         nonce: String,
-        ready: Box<Ready>,
+        ready: Box<super::plain_protocol::StoredReady>,
     },
     Authorize {
         nonce: String,
@@ -640,7 +656,7 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
                 records.insert(record.nonce.clone(), record);
             }
             Change::Own { nonce, ready } => {
-                let ready = *ready;
+                let ready = ready.legacy()?.clone();
                 ready_shape(&ready)?;
                 let record = records.get_mut(&nonce).ok_or(Error::Corrupt)?;
                 if record.birth_node_id != node_id
@@ -653,7 +669,7 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
                 {
                     return Err(Error::Corrupt);
                 }
-                record.ready = Some(ready);
+                record.ready = Some(ready.into());
             }
             Change::Authorize { nonce } => {
                 let record = records.get_mut(&nonce).ok_or(Error::Corrupt)?;
@@ -690,10 +706,7 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
                 let expected = record
                     .ready
                     .as_ref()
-                    .map(|ready| {
-                        crate::event::canonical_encode(ready)
-                            .map(|text| crate::event::digest(text.as_bytes()))
-                    })
+                    .map(super::plain_protocol::StoredReady::close_hash)
                     .transpose()?;
                 if record.birth_node_id != node_id
                     || record.closed
@@ -927,7 +940,7 @@ impl Store {
                 let history = replay(tx, flow)?;
                 let records = &history.records;
                 let record = records.get(nonce).ok_or(Error::Transition)?;
-                let ready = record.ready.clone().ok_or(Error::Transition)?;
+                let ready = record.legacy_ready()?.cloned().ok_or(Error::Transition)?;
                 if record.authorized || record.closed || record.revoked {
                     return Ok(vec![]);
                 }
@@ -1003,7 +1016,7 @@ impl Store {
         let node = store::get_node(&tx, node_id)?;
         if record.birth_node_id != node_id
             || node.flow_instance_id != flow
-            || record.ready.as_ref() != Some(&permit.ready)
+            || record.legacy_ready()? != Some(&permit.ready)
             || record.request_hash != permit.request_hash
         {
             return Err(Error::Conflict);
@@ -1101,7 +1114,9 @@ impl Store {
                     .records
                     .get(&receipt.origin().nonce)
                     .ok_or(Error::Transition)?;
-                if record.origin() != receipt.origin() || &record.ready != receipt.ready() {
+                if record.origin() != receipt.origin()
+                    || &record.legacy_ready()?.cloned() != receipt.ready()
+                {
                     return Err(Error::Corrupt);
                 }
                 if record.closed {
@@ -1113,10 +1128,7 @@ impl Store {
                 let ready_hash = record
                     .ready
                     .as_ref()
-                    .map(|ready| {
-                        crate::event::canonical_encode(ready)
-                            .map(|text| crate::event::digest(text.as_bytes()))
-                    })
+                    .map(super::plain_protocol::StoredReady::close_hash)
                     .transpose()?;
                 Ok(vec![
                     Change::Close {
@@ -1216,7 +1228,7 @@ pub(crate) fn native_close_fact(
         .records
         .get(&receipt.origin.nonce)
         .ok_or(Error::Transition)?;
-    if record.origin != receipt.origin || record.ready != receipt.ready {
+    if record.origin != receipt.origin || record.legacy_ready()?.cloned() != receipt.ready {
         return Err(Error::Corrupt);
     }
     if !record.closed && record.origin.linux.is_some() && !record.revoked {
@@ -1225,9 +1237,7 @@ pub(crate) fn native_close_fact(
     let ready_hash = record
         .ready
         .as_ref()
-        .map(|ready| {
-            crate::event::canonical_encode(ready).map(|text| crate::event::digest(text.as_bytes()))
-        })
+        .map(super::plain_protocol::StoredReady::close_hash)
         .transpose()?;
     let event = Change::Close {
         nonce: record.nonce.clone(),
@@ -1268,7 +1278,7 @@ pub(crate) fn native_own_fact(
     {
         return Err(Error::Corrupt);
     }
-    if let Some(old) = &record.ready {
+    if let Some(old) = record.legacy_ready()? {
         if old != ready {
             return Err(Error::Conflict);
         }
@@ -1282,7 +1292,7 @@ pub(crate) fn native_own_fact(
         record.ready.is_some(),
         Change::Own {
             nonce: ready.nonce.clone(),
-            ready: Box::new(ready.clone()),
+            ready: Box::new(ready.clone().into()),
         }
         .new_event(flow, &record.birth_node_id)?,
     ))
