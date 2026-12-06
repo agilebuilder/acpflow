@@ -196,6 +196,7 @@ impl Control {
             return Err(Error::Storage);
         }
         Ok(LaunchOrigin(Origin {
+            purpose: None,
             linux: None,
             macos: None,
             nonce: self.nonce.clone(),

@@ -166,6 +166,7 @@ impl Prepared {
             identity,
         };
         let origin = Origin {
+            purpose: None,
             nonce: mac.request.nonce.clone(),
             parent_pid: controller.pid,
             parent_creation: controller.creation(),

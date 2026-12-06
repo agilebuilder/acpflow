@@ -23,6 +23,16 @@ fn metadata<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
     macos_model::parse_metadata(raw.get().as_bytes()).map_err(serde::de::Error::custom)
 }
+/// Presence-only native record field. Absence is handled by serde's field
+/// default; a present null is never equivalent to an old unmarked record.
+pub(super) fn required_binding<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<PlainOriginBinding>, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
+    PlainOriginBinding::parse(raw.get().as_bytes())
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
 fn runtime<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Runtime, D::Error> {
     #[derive(Deserialize)]
     struct Required(#[serde(deserialize_with = "macos_model::required_runtime")] Runtime);

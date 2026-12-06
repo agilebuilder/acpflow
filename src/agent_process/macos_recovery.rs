@@ -412,6 +412,7 @@ mod root_close_receipt_tests {
             request,
         };
         let origin = LaunchOrigin(super::super::Origin {
+            purpose: None,
             nonce: mac.request.nonce.clone(),
             parent_pid: controller.pid,
             parent_creation: controller.creation(),

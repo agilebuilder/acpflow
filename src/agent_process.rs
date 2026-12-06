@@ -129,6 +129,12 @@ struct Origin {
         deserialize_with = "required_mac_origin"
     )]
     macos: Option<Box<macos_model::MacOrigin>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "plain_protocol::required_binding"
+    )]
+    purpose: Option<plain_protocol::PlainOriginBinding>,
 }
 fn required_mac_origin<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -162,7 +168,13 @@ struct LinuxOrigin {
 }
 impl Origin {
     fn protocol(&self) -> &'static str {
-        if self.macos.is_some() {
+        if self.purpose.is_some() {
+            if self.linux.is_some() {
+                plain_protocol::LINUX_PROTOCOL
+            } else {
+                plain_protocol::WINDOWS_PROTOCOL
+            }
+        } else if self.macos.is_some() {
             macos_model::EXECUTOR
         } else if self.linux.is_some() {
             LINUX_PROTOCOL

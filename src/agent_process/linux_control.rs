@@ -140,6 +140,7 @@ impl Control {
             return Err(Error::Transition);
         }
         let origin = Origin {
+            purpose: None,
             macos: None,
             nonce: self.nonce.clone(),
             parent_pid: std::process::id(),

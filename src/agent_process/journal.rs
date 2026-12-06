@@ -36,6 +36,11 @@ fn windows_birth(text: &str) -> bool {
 }
 impl Origin {
     pub(super) fn validate(&self) -> Result<()> {
+        // Schema recognition must not dispatch through a legacy helper. Plain
+        // native admission is a separate, still-unqualified implementation.
+        if self.purpose.is_some() {
+            return Err(Error::Transition);
+        }
         if let Some(mac) = &self.macos {
             mac.validate(super::macos_model::Mode::Production)
                 .map_err(|_| Error::Corrupt)?;
@@ -181,7 +186,7 @@ fn origin_ready_matches(origin: &Origin, ready: &Ready) -> bool {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, try_from = "LaunchRecordFields")]
 pub struct LaunchRecord {
     pub nonce: String,
     pub birth_node_id: String,
@@ -194,9 +199,134 @@ pub struct LaunchRecord {
     pub revoked: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<super::plain_protocol::PlainOriginBinding>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchRecordFields {
+    nonce: String,
+    birth_node_id: String,
+    birth_attempt: u32,
+    request_hash: String,
+    origin: Origin,
+    ready: Option<Ready>,
+    authorized: bool,
+    #[serde(default)]
+    revoked: bool,
+    #[serde(default)]
+    closed: bool,
+    #[serde(default, deserialize_with = "super::plain_protocol::required_binding")]
+    purpose: Option<super::plain_protocol::PlainOriginBinding>,
+}
+impl TryFrom<LaunchRecordFields> for LaunchRecord {
+    type Error = &'static str;
+    fn try_from(value: LaunchRecordFields) -> std::result::Result<Self, Self::Error> {
+        if value.purpose != value.origin.purpose
+            || value.purpose.as_ref().is_some_and(|purpose| {
+                purpose.physical_node_id != value.birth_node_id
+                    || purpose.attempt != value.birth_attempt
+                    || value.nonce != value.origin.nonce
+                    || value.origin.macos.is_some()
+                    // This checkpoint recognizes only plain Pending metadata.
+                    // Tagged Ready/lifecycle admission is not implemented yet;
+                    // never interpret a legacy Ready as plain native evidence.
+                    || value.ready.is_some()
+                    || value.authorized
+                    || value.revoked
+                    || value.closed
+            })
+        {
+            return Err("inconsistent launch purpose");
+        }
+        Ok(Self {
+            nonce: value.nonce,
+            birth_node_id: value.birth_node_id,
+            birth_attempt: value.birth_attempt,
+            request_hash: value.request_hash,
+            origin: value.origin,
+            ready: value.ready,
+            authorized: value.authorized,
+            revoked: value.revoked,
+            closed: value.closed,
+            purpose: value.purpose,
+        })
+    }
 }
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/m3_plain_record_independent.rs"]
+mod plain_record_independent;
+
+#[cfg(test)]
+mod plain_record_development_tests {
+    use super::*;
+    fn old() -> LaunchRecord {
+        LaunchRecord {
+            nonce: "00112233-4455-6677-8899-aabbccddeeff".into(),
+            birth_node_id: "flow:agent".into(),
+            birth_attempt: 1,
+            request_hash: "a".repeat(64),
+            origin: Origin {
+                nonce: "00112233-4455-6677-8899-aabbccddeeff".into(),
+                parent_pid: 7,
+                parent_creation: "windows:9".into(),
+                credential: super::super::Credential::Windows {
+                    volume: 1,
+                    index: 2,
+                },
+                linux: None,
+                macos: None,
+                purpose: None,
+            },
+            ready: None,
+            authorized: false,
+            revoked: false,
+            closed: false,
+            purpose: None,
+        }
+    }
+    #[test]
+    fn developer_legacy_roundtrip_omits_both_purpose_fields() {
+        let record = old();
+        let raw = serde_json::to_string(&record).unwrap();
+        assert!(!raw.contains("purpose"));
+        let copy: LaunchRecord = serde_json::from_str(&raw).unwrap();
+        assert_eq!(record, copy);
+        copy.origin.validate().unwrap();
+        assert_eq!(serde_json::to_string(&copy).unwrap(), raw);
+    }
+    #[test]
+    fn developer_consistent_plain_record_remains_ineligible_for_legacy_dispatch() {
+        let mut record = old();
+        let purpose = super::super::plain_protocol::PlainOriginBinding {
+            v: 1,
+            purpose: super::super::plain_protocol::PURPOSE.into(),
+            operation_id: format!("op_{}", "b".repeat(32)),
+            root_flow_id: "flow".into(),
+            birth_flow_id: "flow".into(),
+            physical_node_id: "flow:agent".into(),
+            attempt: 1,
+            controller_epoch: 1,
+            descriptor_hash: "c".repeat(64),
+            definition_hash: "d".repeat(64),
+        };
+        record.purpose = Some(purpose.clone());
+        record.origin.purpose = Some(purpose);
+        let raw = serde_json::to_vec(&record).unwrap();
+        let copy: LaunchRecord = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(record, copy);
+        assert!(copy.origin.validate().is_err());
+        let mut mismatched = serde_json::to_value(&copy).unwrap();
+        mismatched["purpose"]["attempt"] = 2.into();
+        assert!(serde_json::from_value::<LaunchRecord>(mismatched).is_err());
+        let mut null = serde_json::to_value(old()).unwrap();
+        null["purpose"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<LaunchRecord>(null).is_err());
+    }
 }
 impl LaunchRecord {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -256,6 +386,9 @@ impl Change {
     }
 }
 fn spec(connection: &Connection, flow: &str, node_id: &str, origin: &Origin) -> Result<String> {
+    if origin.purpose.is_some() {
+        return Err(Error::Transition);
+    }
     let flow = store::get_flow(connection, flow)?;
     crate::vault::bindings::verify(connection, &flow)?;
     validate_frozen(&flow.definition)?;
@@ -478,6 +611,9 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
         match change {
             Change::Start { record } => {
                 let record = *record;
+                if record.purpose.is_some() || record.purpose != record.origin.purpose {
+                    return Err(Error::Corrupt);
+                }
                 record.origin.validate()?;
                 let node = store::get_node(connection, node_id)?;
                 if record.birth_node_id != node_id
@@ -688,6 +824,9 @@ impl Store {
     /// Must return successfully BEFORE spawning the trusted helper. Native
     /// preparation and credential file I/O must happen outside Store locks.
     pub fn start_agent_launch(&mut self, node_id: &str, origin: &LaunchOrigin) -> Result<()> {
+        if origin.0.purpose.is_some() {
+            return Err(Error::Transition);
+        }
         origin.0.validate()?;
         let node = self.node(node_id)?;
         let flow_id = node.flow_instance_id.clone();
@@ -697,6 +836,7 @@ impl Store {
                 let records = &history.records;
                 let node = store::get_node(tx, node_id)?;
                 let record = LaunchRecord {
+                    purpose: None,
                     nonce: origin.0.nonce.clone(),
                     birth_node_id: node_id.into(),
                     birth_attempt: node.attempt,

@@ -72,3 +72,7 @@ workflows keep their existing execution and serialization behavior.
 ## Plain wire metadata preview
 
 `agent_process::plain_protocol` exposes separate closed origin, Ready and authorization codecs for the approved Windows/Linux plain protocols. They enforce bounded integer JSON, metadata limits, namespace and platform consistency, exact request and Close fingerprints. Parsing, hashing and framing establish metadata integrity only. They neither authenticate native objects nor create a launch permit. The Engine and integration dispatch guards remain closed until actual native custody and durable send/recovery gates are independently qualified. Old secret authorization and Mac codecs are unchanged.
+
+## Durable purpose preview
+
+Native Origin and launch records now recognize an optional presence-only plain purpose binding. Old unmarked encodings omit it. Both copies, nonce and physical node/attempt must agree; explicit null is invalid. Until the tagged plain Ready and genuine native journal are implemented, only consistent Pending metadata can be decoded. All existing helper, Start, replay and authorization routes continue to refuse a purpose-bearing origin. This preview does not enable native execution, cleanup proofs or recovery.
