@@ -458,9 +458,22 @@ pub async fn group2_real_custody_boundaries() {
                     .exists()
             );
         }
-        let driver = run.driver.take().unwrap();
+        let mut driver = run.driver.take().unwrap();
         driver.abort();
-        let _ = driver.await;
+        // The pre-started pause executes synchronously inside this task's poll.
+        // Cancellation cannot join it before the test releases that pause.
+        let pending_parent = if boundary == "agent-native-pre-started" {
+            let state = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(
+                    std::pin::Pin::new(&mut driver), cx,
+                ))
+            }).await;
+            assert!(state.is_pending());
+            Some(driver)
+        } else {
+            let _ = driver.await;
+            None
+        };
         if boundary == "agent-native-credential-published" {
             let scopes =
                 crate::acp::callback_scope::Scope::retained_scopes(&run.control.authority).unwrap();
@@ -479,6 +492,9 @@ pub async fn group2_real_custody_boundaries() {
         let engine = run.engine.clone();
         let closer = tokio::spawn(async move { control.stop_retained_runtime(Some(engine)).await });
         hook.release();
+        if let Some(parent) = pending_parent {
+            let _ = tokio::time::timeout(Duration::from_secs(12), parent).await.unwrap();
+        }
         tokio::time::timeout(Duration::from_secs(12), closer)
             .await
             .unwrap()
