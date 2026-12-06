@@ -267,8 +267,34 @@ fn is_false(value: &bool) -> bool {
 mod plain_record_independent;
 
 #[cfg(test)]
+#[path = "../../tests/support/m3_agent_change_independent.rs"]
+mod agent_change_independent;
+
+#[cfg(test)]
 mod plain_record_development_tests {
     use super::*;
+    #[test]
+    fn developer_legacy_owned_change_roundtrip_keeps_raw_ready_decoder() {
+        let ready = Ready {
+            protocol: PROTOCOL.into(),
+            nonce: "00112233-4455-6677-8899-aabbccddeeff".into(),
+            pid: 8,
+            creation: "windows:10".into(),
+            container: super::super::Container::WindowsJob {
+                name: "Global\\acpflow-agent-00112233-4455-6677-8899-aabbccddeeff".into(),
+            },
+            credential: super::super::Credential::Windows {
+                volume: 1,
+                index: 2,
+            },
+        };
+        let change = Change::Own {
+            nonce: ready.nonce.clone(),
+            ready: Box::new(ready.into()),
+        };
+        let raw = serde_json::to_value(change).unwrap();
+        assert!(serde_json::from_value::<Change>(raw).is_ok());
+    }
     fn old() -> LaunchRecord {
         LaunchRecord {
             nonce: "00112233-4455-6677-8899-aabbccddeeff".into(),
@@ -350,7 +376,7 @@ impl LaunchRecord {
         &self.origin
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
     Start {
@@ -371,6 +397,88 @@ enum Change {
         ready_hash: Option<String>,
         callbacks: String,
     },
+}
+// Internally tagged derive buffers a generic Serde Content tree. That erases
+// serde_json's raw-token support before nested presence-only/StoredReady fields
+// decode. Preserve the original JSON and dispatch to closed ordinary structs;
+// serialization and every durable event byte/hash retain their existing form.
+impl<'de> Deserialize<'de> for Change {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
+        #[derive(Deserialize)]
+        struct Action {
+            action: String,
+        }
+        let action: Action = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Start {
+            #[serde(rename = "action")]
+            _action: String,
+            record: Box<LaunchRecord>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Own {
+            #[serde(rename = "action")]
+            _action: String,
+            nonce: String,
+            ready: Box<super::plain_protocol::StoredReady>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Nonce {
+            #[serde(rename = "action")]
+            _action: String,
+            nonce: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Close {
+            #[serde(rename = "action")]
+            _action: String,
+            nonce: String,
+            ready_hash: Option<String>,
+            callbacks: String,
+        }
+        macro_rules! body {
+            ($ty:ty) => {
+                serde_json::from_str::<$ty>(raw.get()).map_err(serde::de::Error::custom)?
+            };
+        }
+        match action.action.as_str() {
+            "start" => {
+                let value = body!(Start);
+                Ok(Self::Start {
+                    record: value.record,
+                })
+            }
+            "own" => {
+                let value = body!(Own);
+                Ok(Self::Own {
+                    nonce: value.nonce,
+                    ready: value.ready,
+                })
+            }
+            "authorize" => {
+                let value = body!(Nonce);
+                Ok(Self::Authorize { nonce: value.nonce })
+            }
+            "revoke" => {
+                let value = body!(Nonce);
+                Ok(Self::Revoke { nonce: value.nonce })
+            }
+            "close" => {
+                let value = body!(Close);
+                Ok(Self::Close {
+                    nonce: value.nonce,
+                    ready_hash: value.ready_hash,
+                    callbacks: value.callbacks,
+                })
+            }
+            _ => Err(serde::de::Error::custom("unknown agent control action")),
+        }
+    }
 }
 impl Change {
     fn nonce(&self) -> &str {
