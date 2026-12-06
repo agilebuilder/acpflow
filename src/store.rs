@@ -1309,6 +1309,8 @@ impl Store {
             |snapshot| {
                 snapshot.agent_vm_profiles = admission.catalog.agent_vm_profiles.clone();
                 snapshot.agent_executor = admission.catalog.agent_executor.clone();
+                snapshot.plain_agent_custody = admission.catalog.plain_agent_custody.clone();
+                crate::agent_process::plain_bindings::validate_scope(snapshot, workspace)?;
                 Ok(())
             },
             Some(admission),
@@ -1364,6 +1366,7 @@ impl Store {
                 snapshot.agent_executor = flow.definition.agent_executor.clone();
                 snapshot.event_privacy = flow.definition.event_privacy.clone();
                 snapshot.agent_vm_profiles = flow.definition.agent_vm_profiles.clone();
+                snapshot.plain_agent_custody = flow.definition.plain_agent_custody.clone();
             } else {
                 crate::vault::bindings::freeze(tx,&mut snapshot)?;
                 prepare(&mut snapshot)?;

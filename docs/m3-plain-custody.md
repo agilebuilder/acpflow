@@ -80,3 +80,22 @@ Native Origin and launch records now recognize an optional presence-only plain p
 ## Purpose-separated stored Ready
 
 The durable Ready representation now distinguishes an unchanged legacy object from the closed `{plain_v1: PlainReady}` branch. Legacy consumers use explicit fallible extraction; a plain value is an error, never an absent Pending identity. Close hashes use the appropriate inner object, preserving old legacy hashes and excluding the new stored wrapper for plain identities. Current records still admit only plain Pending metadata; genuine plain ownership, send permits and native dispatch remain unavailable until their separate gates pass.
+
+## Database-bound request preview
+
+With `integration`, the trusted Rust host may call
+`Integration::plain_request_metadata(caller, operation_id, physical_node_id, nonce)`.
+It returns `PlainRequestMetadata` with a role and readonly wire metadata. In one
+consistent database snapshot it checks the actual caller/session and scoped
+operation, active initial controller epoch, running physical node and attempt,
+authenticated birth association, complete stored event chain, frozen deployment
+and scope, and the exact raw definition-snapshot commitment. The resulting
+request digest is rebuilt from those actual records, without reading inherited
+environment/authentication values or opening deployment assets. Duplicate flow
+creation preserves the original frozen plain map and stored snapshot bytes.
+
+This is a Rust-only inspection API with no transport endpoint. It creates no
+native identity, Started receipt, Accepted object, spawn or send permission.
+The initial-epoch limitation is deliberate until authenticated attach history is
+implemented. Public marked Start and core dispatch remain refused. Reading valid
+metadata does not qualify a helper, native cleanup, family recovery or macOS.
