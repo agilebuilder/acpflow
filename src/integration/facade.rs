@@ -63,6 +63,7 @@ impl Bundle {
     }
     fn loaded(&self) -> Result<LoadedDefinition> {
         let loaded = LoadedDefinition::from_frozen(self.definition.clone())?;
+        crate::agent_process::plain_bindings::validate_scope(&self.definition, &self.workspace)?;
         if self.definition.secret_bindings.is_some()
             || (super::native::has_secrets(&self.definition)
                 && !super::native::secret_only(&self.definition))
@@ -344,6 +345,7 @@ pub struct StartReceipt {
 pub struct Integration {
     pub(crate) store: Store,
     native_host: Option<Arc<super::native::SecretAgentHost>>,
+    plain_selection: Option<Arc<super::native::PlainAgentSelection>>,
 }
 impl Integration {
     pub fn setup(mut store: Store) -> Result<Self> {
@@ -351,6 +353,7 @@ impl Integration {
         Ok(Self {
             store,
             native_host: None,
+            plain_selection: None,
         })
     }
     pub fn open(path: &Path) -> Result<Self> {
@@ -359,6 +362,7 @@ impl Integration {
         Ok(Self {
             store,
             native_host: None,
+            plain_selection: None,
         })
     }
     /// Local owner capability only. Caller tokens and catalog references cannot
@@ -371,10 +375,25 @@ impl Integration {
         self.native_host = Some(Arc::new(host));
         Ok(self)
     }
+    /// Trusted catalog setup only; no transport command can select this mode.
+    pub fn with_plain_agent_selection(
+        mut self,
+        selection: super::native::PlainAgentSelection,
+    ) -> Result<Self> {
+        if guard::version(&self.store.connection)? != 2 {
+            return Err(Error::PermissionDenied);
+        }
+        self.plain_selection = Some(Arc::new(selection));
+        Ok(self)
+    }
     fn native_owner(
         &self,
         frozen: &FrozenDefinition,
     ) -> Result<Option<Arc<super::native::SecretAgentHost>>> {
+        // Recognition grants no permission to fall back to the old host pool.
+        if frozen.plain_agent_custody.is_some() {
+            return Err(Error::PermissionDenied);
+        }
         if !super::native::has_secrets(frozen) {
             return Ok(None);
         }
@@ -472,14 +491,20 @@ impl Integration {
             },
             ..ExecutionPolicy::default()
         });
+        let workspace = workspace.canonicalize().map_err(|_| Error::Workspace)?;
+        if let Some(selection) = &self.plain_selection {
+            selection.freeze(&mut frozen, &workspace)?;
+        }
         let bundle = Bundle {
             definition: frozen,
-            workspace: workspace.canonicalize().map_err(|_| Error::Workspace)?,
+            workspace,
             profile: profile.into(),
             questions,
         };
         bundle.loaded()?;
-        self.native_owner(&bundle.definition)?;
+        if bundle.definition.plain_agent_custody.is_none() {
+            self.native_owner(&bundle.definition)?;
+        }
         if !bundle.workspace.is_dir() {
             return Err(Error::Workspace);
         }

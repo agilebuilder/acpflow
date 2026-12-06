@@ -93,3 +93,29 @@ pub(crate) fn secret_only(frozen: &FrozenDefinition) -> bool {
             _ => true,
         })
 }
+
+/// Operator-selected immutable metadata, not a native host or launch grant.
+/// Marked catalogs remain non-executable until their native dispatcher is enabled.
+pub struct PlainAgentSelection {
+    roles: std::collections::BTreeMap<String, crate::agent_process::plain_model::Deployment>,
+}
+impl PlainAgentSelection {
+    pub fn new(
+        roles: std::collections::BTreeMap<String, crate::agent_process::plain_model::Deployment>,
+    ) -> Result<Self> {
+        if roles.is_empty()
+            || roles
+                .keys()
+                .any(|name| !crate::definition::identifier(name))
+        {
+            return Err(Error::Configuration);
+        }
+        for profile in roles.values() {
+            profile.validate_local()?;
+        }
+        Ok(Self { roles })
+    }
+    pub(crate) fn freeze(&self, frozen: &mut FrozenDefinition, workspace: &Path) -> Result<()> {
+        crate::agent_process::plain_bindings::freeze_new(frozen, &self.roles, workspace)
+    }
+}

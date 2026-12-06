@@ -97,3 +97,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod mac_flat_roles_tests;
+
+// Producer qualification for the currently admitted Windows/Linux grammar.
+// Shared nested-metadata decoding has host-independent unit tests separately.
+#[cfg(all(test, feature = "integration", any(windows, target_os = "linux")))]
+#[path = "../tests/support/m3_plain_bindings_independent.rs"]
+mod m3_plain_bindings_independent;

@@ -43,6 +43,28 @@ assert_eq!(
 ```
 
 A fingerprint is an identity commitment, not a launch permit or cleanup receipt.
-The dynamic request/origin protocol, frozen catalog admission and actual native
-execution require their own implementation and qualification. macOS uses a
+The dynamic request/origin protocol and actual native execution still require
+their own implementation and qualification. Frozen catalog preview is described
+below. macOS uses a
 separate deployment and authentication contract; neither backend above admits it.
+
+## Frozen catalog preview
+
+With the `integration` feature, an operator may install a `PlainAgentSelection`
+on an explicitly upgraded guard2 `Integration`. Its role keys must be declared
+plain Agent IDs; secret, missing or non-Agent roles are refused. Registration
+freezes the complete deployment profiles and hashes after the execution policy
+and canonical workspace have been resolved. The selection is a trusted Rust
+setup capability, never a Start request parameter or a credential.
+
+The optional `FrozenDefinition.plain_agent_custody` field is omitted for legacy
+snapshots. Explicit null, duplicate metadata, oversized raw JSON and inconsistent
+runtime/deployment/scope bindings are refused. Reading a valid frozen scope does
+not reopen its workspace or assets; this preserves inspection when those external
+resources have been removed. It does not prove native cleanup or asset validity.
+
+**Marked execution remains disabled.** A marked catalog can be registered and
+inspected, but a fresh Start is refused before allocating an operation or flow.
+The core Engine also refuses a marked flow before business execution, including
+derived entry paths. It cannot fall back to the ordinary host pool. Unmarked
+workflows keep their existing execution and serialization behavior.

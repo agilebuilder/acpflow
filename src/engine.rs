@@ -878,6 +878,20 @@ impl Engine {
     }
     async fn drive_inner(&self, id: &str) -> Result<Outcome> {
         let drive_lock = Arc::new(self.state.store.lock().unwrap().lock_flow(id)?);
+        // Until its separate dispatcher is qualified, marked metadata must not
+        // fall through to an ordinary pool or derived/fan-out/loop entry path.
+        if self
+            .state
+            .store
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .flow(id)?
+            .definition
+            .plain_agent_custody
+            .is_some()
+        {
+            return Err(Error::PermissionDenied);
+        }
         {
             let store = self.state.store.lock().unwrap();
             crate::recovery::scan(&store)?;
