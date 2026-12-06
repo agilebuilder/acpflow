@@ -172,7 +172,6 @@ impl Scope {
         }
         verify_rows(connection, &plan.changes)
     }
-    #[cfg(any(windows, target_os = "linux"))]
     fn receipt(self) -> Result<Receipt> {
         let mut state = self.0.0.lock().map_err(|_| Error::Storage)?;
         let plan = state.take().ok_or(Error::Corrupt)?;
@@ -182,9 +181,7 @@ impl Scope {
         Ok(Receipt(plan.changes))
     }
 }
-#[cfg(any(windows, target_os = "linux"))]
 struct Receipt(Vec<Change>);
-#[cfg(any(windows, target_os = "linux"))]
 impl Receipt {
     fn verify(&self, connection: &Connection) -> Result<()> {
         verify_rows(connection, &self.0)
@@ -383,45 +380,35 @@ fn family(connection: &Connection, root: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-/// Only the sealed current operation owner can finish this incurred fence.
-/// Revocation of principal/session/scope never restores business authority.
-pub(super) fn fence(store: &mut Store, authority: &Arc<Authority>) -> Result<()> {
-    if authority.live.load(Ordering::Acquire) {
+fn fence_event(authority: &Authority) -> NewEvent {
+    NewEvent {
+        event_id: format!(
+            "{}:controller-quiescing:{}",
+            authority.flow, authority.epoch
+        ),
+        flow_instance_id: authority.flow.clone(),
+        node_instance_id: None,
+        kind: "IntegrationDriverQuiescing".into(),
+        payload: serde_json::json!({"version":1,"operation_id":authority.operation,"controller_epoch":authority.epoch,"reason":"detach_driver"}),
+    }
+}
+
+fn authenticate(connection: &Connection, authority: &Authority, ids: &[String]) -> Result<String> {
+    super::storage::preflight(connection)?;
+    if super::guard::version(connection)? != 2 {
         return Err(Error::Transition);
     }
-    let operation_lock = authority.lock.lock().map_err(|_| Error::Storage)?;
-    if !operation_lock
-        .as_ref()
-        .is_some_and(|lock| lock.proves(store.database_path(), &authority.operation))
-    {
+    let schema: i32 = sql(connection.query_row("PRAGMA user_version", [], |row| row.get(0)))?;
+    let events = crate::store::verified_events(connection, schema)?;
+    crate::agent_process::journal::verify_events(connection, &events)?;
+    if family(connection, &authority.flow)? != ids {
         return Err(Error::Busy);
     }
-    let ids = family(&store.connection, &authority.flow)?;
-    // Never wait on the driver's own lock. The transport retries after it has
-    // aborted/awaited its driver and joined the owned blocking Code tasks.
-    let _locks = ids
-        .iter()
-        .map(|id| Store::maintenance_lock(store.database_path(), id))
-        .collect::<Result<Vec<_>>>()?;
-    let context = store.integration_cleanup.clone();
-    let tx = sql(store
-        .connection
-        .transaction_with_behavior(TransactionBehavior::Immediate))?;
-    super::storage::preflight(&tx)?;
-    if super::guard::version(&tx)? != 2 {
-        return Err(Error::Transition);
-    }
-    let schema: i32 = sql(tx.query_row("PRAGMA user_version", [], |row| row.get(0)))?;
-    let events = crate::store::verified_events(&tx, schema)?;
-    crate::agent_process::journal::verify_events(&tx, &events)?;
-    if family(&tx, &authority.flow)? != ids {
-        return Err(Error::Busy);
-    }
-    let identity:Option<(String,String,String,i64,String,String)>=sql(tx.query_row("SELECT o.principal_id,c.principal_id,c.session_id,c.epoch,c.phase,o.flow_id FROM integration_operations o JOIN integration_controllers c ON c.operation_id=o.operation_id WHERE o.operation_id=?1",[&authority.operation],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).optional())?;
+    let identity:Option<(String,String,String,i64,String,String)>=sql(connection.query_row("SELECT o.principal_id,c.principal_id,c.session_id,c.epoch,c.phase,o.flow_id FROM integration_operations o JOIN integration_controllers c ON c.operation_id=o.operation_id WHERE o.operation_id=?1",[&authority.operation],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).optional())?;
     let Some((owner, controller, session, epoch, phase, flow)) = identity else {
         return Err(Error::Corrupt);
     };
-    let installation: String = sql(tx.query_row(
+    let installation: String = sql(connection.query_row(
         "SELECT installation_id FROM integration_installation WHERE singleton=1",
         [],
         |row| row.get(0),
@@ -435,16 +422,41 @@ pub(super) fn fence(store: &mut Store, authority: &Arc<Authority>) -> Result<()>
     {
         return Err(Error::PermissionDenied);
     }
-    let new = NewEvent {
-        event_id: format!(
-            "{}:controller-quiescing:{}",
-            authority.flow, authority.epoch
-        ),
-        flow_instance_id: authority.flow.clone(),
-        node_instance_id: None,
-        kind: "IntegrationDriverQuiescing".into(),
-        payload: serde_json::json!({"version":1,"operation_id":authority.operation,"controller_epoch":authority.epoch,"reason":"detach_driver"}),
-    };
+    if phase == "quiescing" {
+        let expected = fence_event(authority);
+        let actual =
+            crate::store::find_event(connection, &expected.event_id)?.ok_or(Error::Corrupt)?;
+        if !actual.same_content(&expected) {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(phase)
+}
+
+/// Only the sealed current operation owner can finish this incurred fence.
+/// Revocation of principal/session/scope never restores business authority.
+pub(super) fn fence(store: &mut Store, authority: &Arc<Authority>) -> Result<()> {
+    if authority.live.load(Ordering::Acquire) {
+        return Err(Error::Transition);
+    }
+    let operation_lock = authority.lock.lock().map_err(|_| Error::Storage)?;
+    let operation = operation_lock.as_ref().ok_or(Error::Busy)?;
+    if !operation.proves(store.database_path(), &authority.operation) {
+        return Err(Error::PermissionDenied);
+    }
+    let ids = family(&store.connection, &authority.flow)?;
+    // Never wait on the driver's own lock. The transport retries after it has
+    // aborted/awaited its driver and joined the owned blocking Code tasks.
+    let _locks = ids
+        .iter()
+        .map(|id| Store::maintenance_lock(store.database_path(), id))
+        .collect::<Result<Vec<_>>>()?;
+    let context = store.integration_cleanup.clone();
+    let tx = sql(store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate))?;
+    let phase = authenticate(&tx, authority, &ids)?;
+    let new = fence_event(authority);
     if phase == "quiescing" {
         let previous = crate::store::find_event(&tx, &new.event_id)?.ok_or(Error::Corrupt)?;
         if !previous.same_content(&new) {
@@ -481,6 +493,217 @@ pub(super) fn fence(store: &mut Store, authority: &Arc<Authority>) -> Result<()>
     drop(scope);
     Ok(())
 }
+
+fn code_changes(
+    tx: &Transaction<'_>,
+    plan: &crate::code::journal::RecoveryPlan<'_, '_>,
+    events: &[Event],
+) -> Result<Vec<Change>> {
+    let mut changes = Vec::new();
+    let mut previous_anchor = None;
+    for entry in events {
+        let mut part = event_changes(tx, entry)?;
+        let anchor = part.last_mut().ok_or(Error::Corrupt)?;
+        if let Some(previous) = previous_anchor {
+            anchor.old = Some(previous);
+        }
+        previous_anchor = anchor.new.clone();
+        changes.extend(part);
+    }
+    let (id, attempt) = plan.node();
+    let columns = columns(tx, "code_runs")?;
+    let old = sql(tx.query_row(
+        "SELECT * FROM code_runs WHERE node_instance_id=?1 AND attempt=?2",
+        params![id, attempt],
+        |row| {
+            (0..columns.len())
+                .map(|i| row.get_ref(i).map(Cell::read))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        },
+    ))?;
+    let mut ledger = Change {
+        table: "code_runs",
+        columns,
+        old: Some(old.clone()),
+        new: Some(old),
+    };
+    let (after, revision) = plan.ledger()?;
+    set(
+        &mut ledger,
+        "ledger_json",
+        Cell::text(event::encode(after)?),
+    )?;
+    set(
+        &mut ledger,
+        "revision",
+        Cell::Integer(i64::try_from(revision).map_err(|_| Error::Corrupt)?),
+    )?;
+    set(&mut ledger, "last_event_seq", Cell::Integer(events[0].seq))?;
+    changes.push(ledger);
+    if let Some(terminal) = plan.terminal()? {
+        use crate::code::journal::RecoveredNode;
+        let (status, class, output) = match terminal {
+            RecoveredNode::Timeout(output) => ("failed", Cell::text("permanent"), output),
+            RecoveredNode::Cancelled(output) => ("cancelled", Cell::Null, output),
+        };
+        let event = events.get(1).ok_or(Error::Corrupt)?;
+        let mut node = existing(tx, "node_instances", "id", id)?;
+        set(&mut node, "status", Cell::text(status))?;
+        set(&mut node, "error_class", class)?;
+        set(&mut node, "output_envelope", Cell::text(output))?;
+        set(&mut node, "finished_at", Cell::text(&event.ts))?;
+        set(&mut node, "last_event_seq", Cell::Integer(event.seq))?;
+        changes.push(node);
+        if event.kind == "NodeFailed"
+            && crate::store::get_flow(tx, &event.flow_instance_id)?
+                .definition
+                .engine_semantics
+                .is_some()
+        {
+            changes.push(inserted(
+                tx,
+                "node_failure_facts",
+                vec![
+                    Cell::text(id),
+                    Cell::Integer(i64::from(attempt)),
+                    Cell::text(&event.event_id),
+                    Cell::text(output),
+                    Cell::text(event::digest(output.as_bytes())),
+                ],
+            )?);
+        }
+    }
+    Ok(changes)
+}
+
+struct CodeReceipt<'proof, 'lock> {
+    rows: Receipt,
+    events: Vec<Event>,
+    _proof: &'proof crate::code::journal::ExitProof<'lock>,
+}
+fn reconcile_code(
+    store: &Store,
+    authority: &Authority,
+    ids: &[String],
+    receipt: &CodeReceipt<'_, '_>,
+) -> Result<()> {
+    // Never authenticate staged rows from a failed/unknown transaction.
+    // Scope is already gone; an independent read-only connection now
+    // proves only durable state while the exact native proof stays held.
+    if !store.connection.is_autocommit() {
+        return Err(Error::Busy);
+    }
+    let confirmed = Store::open_read_only(store.database_path())?;
+    confirmed.consistent_read(|store| {
+        if authenticate(&store.connection, authority, ids)? != "quiescing" {
+            return Err(Error::Busy);
+        }
+        receipt.rows.verify(&store.connection)?;
+        for entry in &receipt.events {
+            let actual = crate::store::find_event(&store.connection, &entry.event_id)?
+                .ok_or(Error::Storage)?;
+            if event::encode(&actual)? != event::encode(entry)? {
+                return Err(Error::Corrupt);
+            }
+        }
+        for flow in ids {
+            crate::recovery::validate_snapshot(store, &store.flow(flow)?)?;
+        }
+        Ok(())
+    })
+}
+
+/// Recover only incurred Code obligations after the owner stopped its driver.
+/// Exact native/lifetime proof and OS locks remain alive through commit/reread.
+pub(super) fn recover_code(store: &mut Store, authority: &Arc<Authority>) -> Result<()> {
+    if authority.live.load(Ordering::Acquire) {
+        return Err(Error::Transition);
+    }
+    let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
+    let operation = operation.as_ref().ok_or(Error::Busy)?;
+    if !operation.proves(store.database_path(), &authority.operation) {
+        return Err(Error::PermissionDenied);
+    }
+    let ids = family(&store.connection, &authority.flow)?;
+    let locks = ids
+        .iter()
+        .map(|id| Store::maintenance_lock(store.database_path(), id))
+        .collect::<Result<Vec<_>>>()?;
+    let pending = store.consistent_read(|store| {
+        if authenticate(&store.connection, authority, &ids)? != "quiescing" {
+            return Err(Error::Busy);
+        }
+        let mut pending = Vec::new();
+        for (index, flow) in ids.iter().enumerate() {
+            crate::recovery::validate_snapshot(store, &store.flow(flow)?)?;
+            for node in store.nodes(flow)? {
+                if !crate::code::journal::settled_receipt(store, &node.id)? {
+                    pending.push((index, node.id));
+                }
+            }
+        }
+        Ok(pending)
+    })?;
+    let proofs = pending
+        .iter()
+        .map(|(index, id)| crate::code::journal::ExitProof::confirm(store, id, &locks[*index]))
+        .collect::<Result<Vec<_>>>()?;
+    for proof in &proofs {
+        let tx = sql(Transaction::new_unchecked(
+            &store.connection,
+            TransactionBehavior::Immediate,
+        ))?;
+        if authenticate(&tx, authority, &ids)? != "quiescing" {
+            return Err(Error::Busy);
+        }
+        for flow in &ids {
+            crate::recovery::validate_snapshot(store, &store.flow(flow)?)?;
+        }
+        let plan = proof.plan(&tx)?;
+        let mut entries = Vec::new();
+        for new in plan.events() {
+            entries.push(crate::store::prepare_uncommitted(
+                &tx,
+                new,
+                None,
+                entries.last(),
+            )?);
+        }
+        let scope = Scope::install(
+            &store.integration_cleanup,
+            code_changes(&tx, &plan, &entries)?,
+        )?;
+        for entry in &entries {
+            crate::store::insert_prepared(&tx, entry)?;
+        }
+        plan.project(&tx, &entries)?;
+        for entry in &entries {
+            crate::outbox::enqueue(&tx, entry)?;
+            sql(tx.execute("UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1", params![entry.flow_instance_id, entry.seq, entry.hash, entry.ts]))?;
+        }
+        scope.verify(&tx)?;
+        // Clear mutation authority before COMMIT, including any unknown outcome.
+        let receipt = CodeReceipt {
+            rows: scope.receipt()?,
+            events: entries,
+            _proof: proof,
+        };
+        let (node, _) = plan.node();
+        crate::engine::fault_hook("code-episode-recover-precommit", node);
+        let committed = tx.commit();
+        if committed.is_ok() {
+            crate::engine::fault_hook("code-episode-recover-postcommit", node);
+        }
+        if committed.is_err() {
+            reconcile_code(store, authority, &ids, &receipt)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/m3_cleanup_context_independent.rs"]
+mod independent;
 
 #[cfg(any(windows, target_os = "linux"))]
 fn native_identity(connection: &Connection, authority: &Authority, ids: &[String]) -> Result<()> {
@@ -880,10 +1103,6 @@ fn reconcile_native_own(
     })
 }
 
-#[cfg(test)]
-#[path = "../../tests/support/m3_cleanup_context_independent.rs"]
-mod independent;
-
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../tests/support/m3_secret_native_cleanup_independent.rs"]
 mod secret_native_independent;
@@ -899,3 +1118,11 @@ mod linux_independent;
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../tests/support/m3_windows_fullcustody_independent.rs"]
 mod windows_independent;
+
+#[cfg(test)]
+#[path = "../../tests/support/m3_cleanup_code_proof_independent.rs"]
+mod code_independent;
+
+#[cfg(all(test, feature = "test-hooks"))]
+#[path = "../../tests/support/m3_combined_code_stop_independent.rs"]
+mod combined_code_stop_independent;

@@ -184,10 +184,17 @@ impl Control {
             self.quarantine()?;
             #[cfg(any(windows, target_os = "linux"))]
             engine.cleanup_quarantined_secret(&self.authority).await?;
-            return Ok(());
+        } else {
+            // The async driver has already stopped and its blocking Code joins
+            // returned. Retry a fence that previously met its flow lock.
+            self.quarantine()?;
         }
-        // The async driver has been stopped by the owner and its blocking Code
-        // joins have returned. Retry a fence that previously met its flow lock.
-        self.quarantine()
+        // An Engine handle must not skip settlement of its joined Code work.
+        // Native cleanup and Code ledger recovery prove distinct obligations.
+        let mut store = self.store()?;
+        if super::guard::version(&store.connection)? == 2 {
+            super::cleanup::recover_code(&mut store, &self.authority)?;
+        }
+        Ok(())
     }
 }
