@@ -62,6 +62,8 @@ pub mod plain_model;
 pub mod plain_protocol;
 #[cfg(all(feature = "integration", windows))]
 mod plain_windows_asset;
+#[cfg(all(feature = "integration", windows))]
+mod plain_windows_io;
 pub mod privacy;
 
 #[cfg(windows)]

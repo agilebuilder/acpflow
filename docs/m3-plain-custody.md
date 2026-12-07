@@ -162,3 +162,25 @@ resources until confirmed retirement. No registry/cache/child-join observation
 can substitute for the native proof. Actual business callbacks, Runtime/send,
 Linux/Mac, family cleanup, active attach and cold/double-death recovery remain
 separate implementation and qualification gates.
+
+## Overlapped parent stdio staging
+
+`plain_custody::PlainIo::prepare` creates a one-shot local stdio pair inside an
+IO-enabled Tokio runtime. The parent uses overlapped named-pipe handles; the
+child receives synchronous stdin/read and stdout/write files suitable for
+`Stdio::from`. `take_child_stdio` and `take_parent_streams` each transfer their
+pair once. Names stay private; endpoints are owner-only, local, first-instance
+byte pipes. Setup starts no helper, background reader or process.
+
+Keep the `PlainIo` owner alive until all stream producers are stopped and joined.
+Its clonable `PlainIoRevoker` retains the same objects and explicitly disconnects
+both channels, including pending writes, then wakes pending readers/writers.
+Revocation is terminal: endpoints cannot be taken or reused afterward. Drop
+requests cancellation and never proves a native Closed or callback drain.
+Successful writes/flush mean local acceptance, not peer acknowledgment;
+`shutdown` explicitly revokes that direction. This is an IO capability only,
+with no environment/authentication read or workflow execution authority.
+
+It is not wired into public marked execution or the ACP driver yet. Native
+Runtime/EOF custody, retained supervisor ownership, business callbacks and all
+family/recovery/platform gates require their own complete evidence.
