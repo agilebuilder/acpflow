@@ -9,6 +9,7 @@ use std::{
 
 #[path = "plain_windows_owner.rs"]
 mod owner;
+pub use super::plain_windows_io::{PlainIo, PlainIoRevoker, PlainParentRead, PlainParentWrite};
 pub(crate) use owner::PlainCleanupReceipt;
 pub use owner::{PlainAccepted, PlainOwner};
 
