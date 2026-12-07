@@ -1989,3 +1989,426 @@ mod boundary {
         });
     }
 }
+// Independent history-only campaign: three finite groups, <=120s/group and
+// <=600s serial campaign. Two real task DBs; no Engine, Runtime, Code worker,
+// native helper, network, or observer pages. Synthetic rows below deliberately
+// use placeholder hashes: they test grammar, never authenticated-chain authority.
+#[cfg(feature = "test-hooks")]
+mod history {
+    use crate::integration::{
+        controller_history,
+        facade::{Caller, Controller, ControllerPhase, Integration},
+        request::Request,
+    };
+    use crate::{definition::LoadedDefinition, store::Store};
+    use rusqlite::{Connection, params};
+    use serde_json::{Value, json};
+
+    fn memory() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE event_log(seq INTEGER PRIMARY KEY,event_id TEXT,prev_hash TEXT,hash TEXT,content_hash TEXT,ts TEXT,flow_instance_id TEXT,node_instance_id TEXT,kind TEXT,payload TEXT);
+            CREATE TABLE integration_operations(operation_id TEXT,flow_id TEXT,principal_id TEXT,session_id TEXT,revision TEXT);
+            CREATE TABLE integration_controllers(operation_id TEXT,principal_id TEXT,session_id TEXT,epoch INTEGER,phase TEXT);
+            INSERT INTO integration_operations VALUES('op','root','owner','birth','rev');
+            INSERT INTO integration_controllers VALUES('op','owner','birth',1,'active');").unwrap();
+        row(&db, "start", "Start", "{}");
+        row(&db, "root:integration-bound", "IntegrationOperationBound", &json!({"version":1,"operation_id":"op","revision":"rev","principal_id":"owner","session_id":"birth"}).to_string());
+        db
+    }
+    fn row(db: &Connection, id: &str, kind: &str, raw: &str) {
+        db.execute("INSERT INTO event_log(event_id,prev_hash,hash,content_hash,ts,flow_instance_id,node_instance_id,kind,payload) VALUES(?1,'placeholder','placeholder','placeholder','synthetic','root',NULL,?2,?3)", params![id,kind,raw]).unwrap();
+    }
+    fn stopped() -> Value {
+        json!({"version":1,"operation_id":"op","controller_epoch":1,"reason":"detach_driver"})
+    }
+    fn attached() -> Value {
+        json!({"version":1,"operation_id":"op","previous_epoch":1,"controller_epoch":2,"principal_id":"owner","session_id":"next","detached_event_id":"root:controller-closed:1"})
+    }
+    fn quiesce(db: &Connection) {
+        row(
+            db,
+            "root:controller-quiescing:1",
+            "IntegrationDriverQuiescing",
+            &stopped().to_string(),
+        );
+        db.execute("UPDATE integration_controllers SET phase='quiescing'", [])
+            .unwrap();
+    }
+    fn detached(db: &Connection) {
+        quiesce(db);
+        row(
+            db,
+            "root:controller-closed:1",
+            "IntegrationDriverDetached",
+            &stopped().to_string(),
+        );
+        db.execute("UPDATE integration_controllers SET phase='detached'", [])
+            .unwrap();
+    }
+    fn acquired() -> Connection {
+        let db = memory();
+        detached(&db);
+        row(
+            &db,
+            "root:controller-attached:2",
+            "IntegrationDriverAttached",
+            &attached().to_string(),
+        );
+        db.execute(
+            "UPDATE integration_controllers SET session_id='next',epoch=2,phase='active'",
+            [],
+        )
+        .unwrap();
+        db
+    }
+    fn expect(db: &Connection, epoch: u64, session: &str, phase: ControllerPhase) {
+        let current = controller_history::read(db, "op").unwrap();
+        assert_eq!(current.epoch, epoch);
+        assert_eq!(current.session, session);
+        assert_eq!(current.phase, phase);
+    }
+    fn refuse(db: &Connection, label: &str) {
+        assert!(
+            controller_history::read(db, "op").is_err(),
+            "accepted {label}"
+        );
+    }
+
+    #[test]
+    fn independent_controller_history_synthetic_sequence_and_identity_projection() {
+        let db = memory();
+        expect(&db, 1, "birth", ControllerPhase::Active);
+        quiesce(&db);
+        expect(&db, 1, "birth", ControllerPhase::Quiescing);
+        row(
+            &db,
+            "root:controller-closed:1",
+            "IntegrationDriverDetached",
+            &stopped().to_string(),
+        );
+        db.execute("UPDATE integration_controllers SET phase='detached'", [])
+            .unwrap();
+        expect(&db, 1, "birth", ControllerPhase::Detached);
+        let db = acquired();
+        expect(&db, 2, "next", ControllerPhase::Active);
+        let birth: String = db
+            .query_row("SELECT session_id FROM integration_operations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(birth, "birth");
+        for sql in [
+            "UPDATE event_log SET event_id='wrong' WHERE kind='IntegrationDriverAttached'",
+            "UPDATE event_log SET flow_instance_id='other' WHERE kind='IntegrationDriverAttached'",
+            "UPDATE event_log SET node_instance_id='root:node' WHERE kind='IntegrationDriverAttached'",
+            "UPDATE integration_controllers SET epoch=3",
+            "UPDATE integration_controllers SET principal_id='other'",
+            "UPDATE integration_controllers SET session_id='birth'",
+            "UPDATE integration_controllers SET phase='detached'",
+            "UPDATE integration_operations SET principal_id='other'",
+            "UPDATE integration_operations SET session_id='other'",
+            "UPDATE integration_operations SET revision='other'",
+        ] {
+            let db = acquired();
+            db.execute(sql, []).unwrap();
+            refuse(&db, sql);
+        }
+        for (field, value) in [
+            ("previous_epoch", json!(0)),
+            ("controller_epoch", json!(3)),
+            ("principal_id", json!("other")),
+            ("session_id", json!("bad session")),
+            ("detached_event_id", json!("other")),
+            ("operation_id", json!("other")),
+        ] {
+            let db = acquired();
+            let mut payload = attached();
+            payload[field] = value;
+            db.execute(
+                "UPDATE event_log SET payload=?1 WHERE kind='IntegrationDriverAttached'",
+                [payload.to_string()],
+            )
+            .unwrap();
+            refuse(&db, field);
+        }
+        let db = memory();
+        row(
+            &db,
+            "root:controller-closed:1",
+            "IntegrationDriverDetached",
+            &stopped().to_string(),
+        );
+        db.execute("UPDATE integration_controllers SET phase='detached'", [])
+            .unwrap();
+        refuse(&db, "nonterminal detach skips Quiescing");
+        let db = acquired();
+        row(
+            &db,
+            "root:controller-attached:2",
+            "IntegrationDriverAttached",
+            &attached().to_string(),
+        );
+        refuse(&db, "duplicate acquisition");
+    }
+
+    #[test]
+    fn independent_controller_history_raw_closed_payload_and_terminal_markers() {
+        let valid = stopped().to_string();
+        for (label, raw) in [
+            (
+                "duplicate",
+                format!("{},\"version\":1}}", valid.trim_end_matches('}')),
+            ),
+            (
+                "unknown",
+                format!("{},\"extra\":true}}", valid.trim_end_matches('}')),
+            ),
+            (
+                "null",
+                valid.replace("\"controller_epoch\":1", "\"controller_epoch\":null"),
+            ),
+            (
+                "bool",
+                valid.replace("\"controller_epoch\":1", "\"controller_epoch\":true"),
+            ),
+            (
+                "float",
+                valid.replace("\"controller_epoch\":1", "\"controller_epoch\":1.0"),
+            ),
+            (
+                "negative",
+                valid.replace("\"controller_epoch\":1", "\"controller_epoch\":-1"),
+            ),
+            (
+                "range",
+                valid.replace(
+                    "\"controller_epoch\":1",
+                    "\"controller_epoch\":9007199254740992",
+                ),
+            ),
+            (
+                "u64 overflow",
+                valid.replace(
+                    "\"controller_epoch\":1",
+                    "\"controller_epoch\":18446744073709551616",
+                ),
+            ),
+            (
+                "marker null",
+                format!(
+                    "{},\"_engine_audit_only\":null}}",
+                    valid.trim_end_matches('}')
+                ),
+            ),
+            (
+                "marker false",
+                format!(
+                    "{},\"_engine_audit_only\":false}}",
+                    valid.trim_end_matches('}')
+                ),
+            ),
+            (
+                "nonterminal marker",
+                format!(
+                    "{},\"_engine_audit_only\":true}}",
+                    valid.trim_end_matches('}')
+                ),
+            ),
+        ] {
+            let db = memory();
+            row(
+                &db,
+                "root:controller-quiescing:1",
+                "IntegrationDriverQuiescing",
+                &raw,
+            );
+            db.execute("UPDATE integration_controllers SET phase='quiescing'", [])
+                .unwrap();
+            refuse(&db, label);
+        }
+        for kind in ["IntegrationOperationBound", "IntegrationDriverAttached"] {
+            for suffix in [",\"_engine_audit_only\":true}", ",\"session_id\":\"next\"}"] {
+                let db = acquired();
+                let raw: String = db
+                    .query_row("SELECT payload FROM event_log WHERE kind=?1", [kind], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                db.execute(
+                    "UPDATE event_log SET payload=?1 WHERE kind=?2",
+                    params![format!("{}{suffix}", raw.trim_end_matches('}')), kind],
+                )
+                .unwrap();
+                refuse(&db, kind);
+            }
+        }
+        for (label, marker) in [
+            ("terminal missing", ""),
+            ("terminal false", ",\"_engine_audit_only\":false"),
+            ("terminal null", ",\"_engine_audit_only\":null"),
+            (
+                "terminal duplicate",
+                ",\"_engine_audit_only\":true,\"_engine_audit_only\":true",
+            ),
+            ("terminal true", ",\"_engine_audit_only\":true"),
+        ] {
+            let db = memory();
+            row(&db, "cancel", "CancelRequested", "{}");
+            let raw = format!(
+                "{{\"version\":1,\"operation_id\":\"op\",\"controller_epoch\":1,\"reason\":\"terminal_shutdown\"{marker}}}"
+            );
+            row(
+                &db,
+                "root:controller-closed:1",
+                "IntegrationDriverDetached",
+                &raw,
+            );
+            db.execute("UPDATE integration_controllers SET phase='detached'", [])
+                .unwrap();
+            if label == "terminal true" {
+                expect(&db, 1, "birth", ControllerPhase::Detached);
+            } else {
+                refuse(&db, label);
+            }
+        }
+    }
+
+    fn public_fixture() -> (std::path::PathBuf, Integration, Caller, Controller) {
+        let temp = tempfile::Builder::new()
+            .prefix("acpflow-history-independent-")
+            .tempdir()
+            .unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let retained = temp.keep();
+        eprintln!("CONTROLLER_HISTORY_TASK_ROOT={}", root.display());
+        let db = root.join("task.db");
+        drop(Integration::setup(Store::open(&db).unwrap()).unwrap());
+        let backup = root.join("private-backup");
+        crate::vault::private_file::PrivateFile::create_directory(&backup).unwrap();
+        assert_eq!(
+            crate::integration::upgrade::guard2(&db, &backup.join("original.db")).unwrap(),
+            2
+        );
+        let source = root.join("approval.json");
+        std::fs::write(&source,json!({"acpflow_version":"1","flow":{"id":"history-human","contract_version":"1"},"runtimes":{},"nodes":[{"id":"review","type":"approval","title":"Review","input":{"template":"Review"},"approve_edge":"yes","reject_edge":"no"}],"edges":[{"id":"s","from":"start","to":"review"},{"id":"yes","from":"review","to":"end"},{"id":"no","from":"review","to":"end"}]}).to_string()).unwrap();
+        let loaded = LoadedDefinition::load(&source).unwrap();
+        let mut api = Integration::open(&db).unwrap();
+        assert_eq!(
+            api.store
+                .connection
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            10
+        );
+        let revision = api
+            .register_approval_workflow("history-human", &loaded, &root)
+            .unwrap();
+        let (principal, credential) = api.create_principal().unwrap();
+        api.allow_workflow(&principal, "history-human", &revision)
+            .unwrap();
+        let caller = api.authenticate(&principal, &credential).unwrap();
+        let request=Request::parse(&serde_json::to_vec(&json!({"v":1,"action":"start","workflow":"history-human","revision":revision,"input":{},"idempotencyKey":"history"})).unwrap()).unwrap();
+        let controller = api.start(&caller, &request).unwrap().controller.unwrap();
+        (retained, api, caller, controller)
+    }
+    fn raw_bound(api: &Integration) -> String {
+        api.store
+            .connection
+            .query_row(
+                "SELECT payload FROM event_log WHERE kind='IntegrationOperationBound'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+    #[test]
+    fn independent_controller_history_real_public_terminal_and_quarantine_writers() {
+        let (_temp, api, caller, mut controller) = public_fixture();
+        let operation = controller.operation_id().to_owned();
+        let bound = raw_bound(&api);
+        let creation: String = api
+            .store
+            .connection
+            .query_row("SELECT session_id FROM integration_operations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let cancel = Request::parse(
+            &serde_json::to_vec(
+                &json!({"v":1,"action":"cancel","operationId":operation,"controllerEpoch":1}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            controller
+                .control()
+                .cancel(&caller, &cancel)
+                .unwrap()
+                .status
+                .terminal()
+        );
+        controller.finish_terminal().unwrap();
+        api.store
+            .consistent_read(|store| {
+                store.verify_chain()?;
+                let current = controller_history::read(&store.connection, &operation)?;
+                assert_eq!(current.epoch, 1);
+                assert_eq!(current.session, creation);
+                assert_eq!(current.phase, ControllerPhase::Detached);
+                Ok(())
+            })
+            .unwrap();
+        let payload: String = api
+            .store
+            .connection
+            .query_row(
+                "SELECT payload FROM event_log WHERE kind='IntegrationDriverDetached'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["_engine_audit_only"], true);
+        assert_eq!(payload["reason"], "terminal_shutdown");
+        assert_eq!(payload.as_object().unwrap().len(), 5);
+        assert_eq!(bound, raw_bound(&api));
+        assert_eq!(
+            creation,
+            api.store
+                .connection
+                .query_row("SELECT session_id FROM integration_operations", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+        );
+
+        let (_temp, api, _caller, controller) = public_fixture();
+        let operation = controller.operation_id().to_owned();
+        let bound = raw_bound(&api);
+        controller.control().quarantine().unwrap();
+        api.store
+            .consistent_read(|store| {
+                store.verify_chain()?;
+                let current = controller_history::read(&store.connection, &operation)?;
+                assert_eq!(current.epoch, 1);
+                assert_eq!(current.phase, ControllerPhase::Quiescing);
+                assert!(!store.flow(controller.flow_id())?.status.terminal());
+                Ok(())
+            })
+            .unwrap();
+        let payload: String = api
+            .store
+            .connection
+            .query_row(
+                "SELECT payload FROM event_log WHERE kind='IntegrationDriverQuiescing'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: Value = serde_json::from_str(&payload).unwrap();
+        assert!(payload.get("_engine_audit_only").is_none());
+        assert_eq!(payload.as_object().unwrap().len(), 4);
+        assert_eq!(bound, raw_bound(&api));
+    }
+}

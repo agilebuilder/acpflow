@@ -195,6 +195,7 @@
     "src/integration/bootstrap.rs",
     "src/integration/cleanup.rs",
     "src/integration/control.rs",
+    "src/integration/controller_history.rs",
     "src/integration/conversation.rs",
     "src/integration/conversation/kernel.rs",
     "src/integration/conversation/privacy_v1.rs",

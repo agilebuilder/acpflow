@@ -580,6 +580,16 @@ pub(crate) fn prepare_uncommitted(
             &["version", "operation_id", "controller_epoch", "reason"]
         }
         #[cfg(feature = "integration")]
+        "IntegrationDriverAttached" => &[
+            "version",
+            "operation_id",
+            "previous_epoch",
+            "controller_epoch",
+            "principal_id",
+            "session_id",
+            "detached_event_id",
+        ],
+        #[cfg(feature = "integration")]
         "QuestionRequested" | "QuestionAnswered" | "QuestionResumed" | "QuestionConsumed" => &[
             "version",
             "request_id",

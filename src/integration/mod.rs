@@ -7,6 +7,7 @@ pub(crate) mod birth;
 pub mod bootstrap;
 pub(crate) mod cleanup;
 pub mod control;
+pub(crate) mod controller_history;
 pub mod conversation;
 pub mod facade;
 pub(crate) mod guard;

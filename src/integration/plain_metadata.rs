@@ -73,6 +73,13 @@ fn build(
     // Verifies the complete immutable event chain and typed admission association.
     // It does not sample processes, reopen deployment assets or read credentials.
     store.verify_chain()?;
+    let owner = super::controller_history::read(&store.connection, operation)?;
+    if owner.epoch != view.controller_epoch
+        || owner.session != caller.session
+        || owner.phase != ControllerPhase::Active
+    {
+        return Err(Error::PermissionDenied);
+    }
     let node = store.node(physical_node)?;
     let root: Option<String> = sql(store.connection.query_row(
         &format!("SELECT {}", super::guard2::root("?1")),
