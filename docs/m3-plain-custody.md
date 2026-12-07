@@ -233,3 +233,24 @@ stderr and control/Job custody remain held on natural Runtime exit.
 These transport APIs are not actual ACP session/Engine admission or recovery
 enablement. Their finite source/native qualification and final consumer
 integration are separate gates; no public marked route is opened here.
+
+## Local-origin and operation-wide retirement
+
+Trusted Rust stop_origin seals only this origin's admission and revokes its
+retained IO/control/native tree. It is not a drain or Closed receipt.
+retire_origin shares the actual bounded native/drain/vacancy algorithm but
+preserves shared controller live state, operation lock/epoch and sibling
+authority. An active Close requires current guard, identical Context authority,
+actual operation lock and exact immutable typed proof; an idempotent Close
+must match its original event content. Failed writes retain the owner/proof.
+
+The existing retire staging entry additionally fences the whole operation.
+Actual service driver detach/global revocation must explicitly quarantine and
+enumerate the entire retained family, including owners already closed locally;
+calling a closed owner's idempotent retire is not an operation Fence. The
+already-fenced Close path retains the original quiescing-only finite cleanup.
+No local retirement publishes Detached or releases operation pins.
+
+Before waiting for callback/producer drain, actual stop is attempted even when
+an ordinary guard/Fence persistence error occurs. Missing durable authority or
+native proof still forbids Closed. Actual ACP/Engine admission remains gated.

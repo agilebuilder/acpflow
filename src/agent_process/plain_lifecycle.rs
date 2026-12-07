@@ -6,6 +6,15 @@ use crate::{
 };
 use std::sync::{Arc, atomic::Ordering};
 
+#[cfg(test)]
+std::thread_local! {
+    static LOSE_CLOSE_OBSERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+pub(crate) fn lose_plain_close_observation() {
+    LOSE_CLOSE_OBSERVATION.with(|flag| flag.set(true));
+}
+
 pub(crate) enum PlainFact<'a> {
     Own(&'a PlainAccepted),
     Close(&'a PlainCleanupReceipt),
@@ -143,6 +152,59 @@ impl Store {
         flow: &str,
         proof: &PlainCleanupReceipt,
     ) -> Result<()> {
-        crate::integration::cleanup::plain_fact(self, authority, flow, &PlainFact::Close(proof))
+        let _gate = authority.callback_gate.lock().map_err(|_| Error::Storage)?;
+        let fact = PlainFact::Close(proof);
+        let binding = fact.binding()?;
+        if binding.operation_id != authority.operation
+            || binding.root_flow_id != authority.flow
+            || binding.controller_epoch != authority.epoch
+            || binding.birth_flow_id != flow
+        {
+            return Err(Error::PermissionDenied);
+        }
+        if !authority.live.load(Ordering::Acquire) {
+            return crate::integration::cleanup::plain_fact(self, authority, flow, &fact);
+        }
+        if !self
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, authority))
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
+        if !operation
+            .as_ref()
+            .is_some_and(|lock| lock.proves(self.database_path(), &authority.operation))
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let result = self.apply_events(
+            |tx| {
+                // Retiring an ended birth does not require its node to remain
+                // Running. Current operation permissions still guard this write.
+                crate::integration::guard::check(tx, flow)?;
+                let (old, event) = fact.event(tx, flow)?;
+                if old {
+                    let actual = store::find_event(tx, &event.event_id)?.ok_or(Error::Corrupt)?;
+                    if !actual.same_content(&event) {
+                        return Err(Error::Corrupt);
+                    }
+                    return Ok(vec![]);
+                }
+                Ok(vec![event])
+            },
+            None,
+            |_, _| Ok(false),
+        )?;
+        #[cfg(test)]
+        if result.inserted && LOSE_CLOSE_OBSERVATION.with(|flag| flag.replace(false)) {
+            return Err(Error::Storage);
+        }
+        #[cfg(not(test))]
+        let _ = result;
+        Ok(())
     }
 }

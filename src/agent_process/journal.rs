@@ -29,6 +29,8 @@ pub(crate) use plain_authorized::{
 #[cfg(all(feature = "integration", windows))]
 pub(crate) use plain_lifecycle::PlainFact;
 #[cfg(all(feature = "integration", windows, test))]
+pub(crate) use plain_lifecycle::lose_plain_close_observation;
+#[cfg(all(feature = "integration", windows, test))]
 pub(crate) use plain_started::lose_next_commit_observation;
 
 #[cfg(feature = "integration")]

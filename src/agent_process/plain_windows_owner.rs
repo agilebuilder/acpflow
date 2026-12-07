@@ -496,11 +496,9 @@ impl PlainOwner {
             .control
             .write_invalid_plain_frame_for_test(value)
     }
-    /// Fence admission, retire the exact child/tree and persist only typed
-    /// cleanup. A failed/unknown write keeps its proof in the retained owner.
-    pub async fn retire(&self, integration: &mut Integration) -> Result<()> {
-        self.database(integration)?;
-        let _retirement = self.0.retirement.lock().await;
+    /// Stop admission and the exact owned transport/tree without a Store write.
+    /// This is not a drain/Closed receipt. Retained proofs/resources remain owned.
+    pub fn stop_origin(&self) -> Result<()> {
         {
             let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
             if resources.closed {
@@ -509,27 +507,7 @@ impl PlainOwner {
             resources.retiring = true;
         }
         self.0.scope.seal()?;
-        {
-            let _gate = self
-                .0
-                .authority
-                .callback_gate
-                .lock()
-                .map_err(|_| Error::Storage)?;
-            self.0.authority.live.store(false, Ordering::Release);
-            crate::integration::cleanup::fence(&mut integration.store, &self.0.authority)?;
-        }
         let accepted = self.0.accepted.lock().map_err(|_| Error::Storage)?.clone();
-        let already_closed = integration
-            .store
-            .agent_launches(&self.0.request.origin.birth_flow_id)?
-            .into_iter()
-            .find(|record| record.nonce == self.0.request.nonce)
-            .ok_or(Error::Transition)?
-            .closed;
-        if accepted.is_some() && !already_closed {
-            self.record_owned(integration)?;
-        }
         {
             let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
             // Stop blocked producers before asking their leases to drain.
@@ -555,6 +533,62 @@ impl PlainOwner {
             }
             control_result?;
             io_result?;
+        }
+        Ok(())
+    }
+    /// Fence admission, retire the exact child/tree and persist only typed
+    /// cleanup. A failed/unknown write keeps its proof in the retained owner.
+    pub async fn retire(&self, integration: &mut Integration) -> Result<()> {
+        self.retire_inner(integration, true).await
+    }
+    /// Close this origin only, preserving the operation and sibling authority.
+    /// A globally fenced operation still uses its original cleanup-only writer.
+    pub async fn retire_origin(&self, integration: &mut Integration) -> Result<()> {
+        self.retire_inner(integration, false).await
+    }
+    async fn retire_inner(
+        &self,
+        integration: &mut Integration,
+        fence_operation: bool,
+    ) -> Result<()> {
+        self.database(integration)?;
+        let _retirement = self.0.retirement.lock().await;
+        {
+            let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
+            if resources.closed {
+                return Ok(());
+            }
+            resources.retiring = true;
+        }
+        self.0.scope.seal()?;
+        let fence_result = if fence_operation {
+            (|| {
+                let _gate = self
+                    .0
+                    .authority
+                    .callback_gate
+                    .lock()
+                    .map_err(|_| Error::Storage)?;
+                self.0.authority.live.store(false, Ordering::Release);
+                crate::integration::cleanup::fence(&mut integration.store, &self.0.authority)
+            })()
+        } else {
+            Ok(())
+        };
+        // Native stop must not be skipped by an ordinary database/guard error.
+        // Without a durable Fence, still retain all liability and forbid Closed.
+        self.stop_origin()?;
+        fence_result?;
+        let accepted = self.0.accepted.lock().map_err(|_| Error::Storage)?.clone();
+        let already_closed = integration
+            .store
+            .agent_launches(&self.0.request.origin.birth_flow_id)?
+            .into_iter()
+            .find(|record| record.nonce == self.0.request.nonce)
+            .ok_or(Error::Transition)?
+            .closed;
+        if accepted.is_some() && !already_closed {
+            self.record_owned(integration)?;
         }
         let drained =
             tokio::time::timeout(std::time::Duration::from_secs(30), self.0.scope.drain())
