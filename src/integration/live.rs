@@ -205,8 +205,11 @@ impl LiveController {
         }
         match &outcome {
             Ok(o) if o.status.terminal() => {
-                self.engine.shutdown().await;
-                if let Err(error) = self.controller.finish_terminal() {
+                if let Err(error) = self
+                    .controller
+                    .finish_owned_terminal(self.engine.clone())
+                    .await
+                {
                     self.uncertain();
                     return Err(error);
                 }

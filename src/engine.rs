@@ -901,6 +901,26 @@ impl Engine {
     /// The transport must first stop its async driver. No durable cancellation,
     /// native closure, ledger settlement or controller release is inferred.
     #[cfg(feature = "integration")]
+    pub(crate) fn check_integration_owner(
+        &self,
+        authority: &Arc<crate::integration::guard::Authority>,
+        path: &Path,
+    ) -> Result<()> {
+        let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+        let owner = store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)?;
+        if store.database_path() != path
+            || !owner
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, authority))
+        {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(())
+    }
+    #[cfg(feature = "integration")]
     pub(crate) async fn stop_quarantined_driver(&self) -> Result<()> {
         let mut failure = self.owned_code.request_stop().err();
         if let Err(error) = self.owned_family.request_stop() {

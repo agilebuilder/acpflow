@@ -194,6 +194,7 @@
     "src/integration/birth.rs",
     "src/integration/bootstrap.rs",
     "src/integration/cleanup.rs",
+    "src/integration/cleanup/detached.rs",
     "src/integration/control.rs",
     "src/integration/controller_history.rs",
     "src/integration/conversation.rs",

@@ -280,10 +280,11 @@ fn launch(
     let flow = flow_id.clone();
     let task = tokio::spawn(async move {
         let outcome = driver_engine.drive(&flow).await;
-        driver_engine.shutdown().await;
         match outcome {
             Ok(outcome) if outcome.status.terminal() => {
-                controller.finish_terminal()?;
+                controller
+                    .finish_owned_terminal(driver_engine.clone())
+                    .await?;
                 if outcome.status != crate::state::FlowStatus::Succeeded {
                     return failure(&operation, "operation_failed");
                 }
@@ -291,6 +292,7 @@ fn launch(
                 success(&operation, &flow, outputs)
             }
             _ => {
+                driver_engine.shutdown().await;
                 let _ = controller.control().quarantine();
                 Err(Error::Busy)
             }

@@ -2412,3 +2412,1033 @@ mod history {
         assert_eq!(bound, raw_bound(&api));
     }
 }
+// Independent owned-detach checkpoint: 8 serial groups, <=120s each, <=600s
+// whole campaign, first red stops. Seven no-native groups and one actual mixed
+// native group (2 peers, 1 production Code worker, L=10000ms); no VM observer,
+// model, cloud, retry loop, or additional process sampling. Task roots retained.
+#[cfg(feature = "test-hooks")]
+mod owned_detach {
+    use crate::{
+        Error,
+        definition::LoadedDefinition,
+        engine::Engine,
+        integration::{
+            cleanup::{self, DetachCommitFault},
+            controller_history,
+            facade::{Caller, Controller, ControllerPhase, Integration},
+            guard,
+            request::Request,
+        },
+        state::FlowStatus,
+        store::Store,
+    };
+    use serde_json::{Value, json};
+    use std::{
+        path::PathBuf,
+        sync::{Arc, atomic::Ordering},
+    };
+
+    struct Lab {
+        root: PathBuf,
+        api: Integration,
+        caller: Caller,
+        controller: Controller,
+    }
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+    fn fixture(terminal_gate: bool) -> Lab {
+        let temp = tempfile::Builder::new()
+            .prefix("acpflow-owned-detach-independent-")
+            .tempdir()
+            .unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let _retained = temp.keep();
+        eprintln!("OWNED_DETACH_TASK_ROOT={}", root.display());
+        let db = root.join("task.db");
+        drop(Integration::setup(Store::open(&db).unwrap()).unwrap());
+        let backup = root.join("private-backup");
+        crate::vault::private_file::PrivateFile::create_directory(&backup).unwrap();
+        assert_eq!(
+            crate::integration::upgrade::guard2(&db, &backup.join("original.db")).unwrap(),
+            2
+        );
+        let (nodes, edges) = if terminal_gate {
+            (
+                json!([{"id":"route","type":"gate","input":{"source":"flow.input"},"default_edge":"review"},{"id":"review","type":"approval","title":"Review","input":{"template":"Review"},"approve_edge":"yes","reject_edge":"no"}]),
+                json!([{"id":"entry","from":"start","to":"route"},{"id":"review","from":"route","to":"review"},{"id":"yes","from":"review","to":"end"},{"id":"no","from":"review","to":"end"}]),
+            )
+        } else {
+            (
+                json!([{"id":"review","type":"approval","title":"Review","input":{"template":"Review"},"approve_edge":"yes","reject_edge":"no"}]),
+                json!([{"id":"entry","from":"start","to":"review"},{"id":"yes","from":"review","to":"end"},{"id":"no","from":"review","to":"end"}]),
+            )
+        };
+        let source = root.join("workflow.json");
+        std::fs::write(&source, json!({"acpflow_version":"1","flow":{"id":"owned-detach-human","contract_version":"1"},"runtimes":{},"nodes":nodes,"edges":edges}).to_string()).unwrap();
+        let loaded = LoadedDefinition::load(&source).unwrap();
+        let mut api = Integration::open(&db).unwrap();
+        let revision = api
+            .register_approval_workflow("owned-detach-human", &loaded, &root)
+            .unwrap();
+        let (principal, credential) = api.create_principal().unwrap();
+        api.allow_workflow(&principal, "owned-detach-human", &revision)
+            .unwrap();
+        let caller = api.authenticate(&principal, &credential).unwrap();
+        let request = Request::parse(&serde_json::to_vec(&json!({"v":1,"action":"start","workflow":"owned-detach-human","revision":revision,"input":{},"idempotencyKey":"owned-detach"})).unwrap()).unwrap();
+        let controller = api.start(&caller, &request).unwrap().controller.unwrap();
+        Lab {
+            root,
+            api,
+            caller,
+            controller,
+        }
+    }
+    async fn waiting(lab: &mut Lab) -> Arc<Engine> {
+        let engine = lab
+            .controller
+            .make_engine(Arc::new(|_| Ok(())), None)
+            .unwrap();
+        assert_eq!(
+            engine.drive(lab.controller.flow_id()).await.unwrap().status,
+            FlowStatus::WaitingHuman
+        );
+        engine
+    }
+    fn events(lab: &Lab) -> Vec<crate::event::Event> {
+        lab.api
+            .store
+            .events(Some(lab.controller.flow_id()))
+            .unwrap()
+    }
+    fn frozen(lab: &Lab) -> (String, String, String) {
+        lab.api
+            .store
+            .connection
+            .query_row(
+                "SELECT definition_snapshot,input,workspace FROM flow_instances WHERE id=?1",
+                [lab.controller.flow_id()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    }
+    fn assert_lock(lab: &Lab, held: bool) {
+        let lock =
+            Store::maintenance_lock(lab.api.store.database_path(), lab.controller.operation_id());
+        if held {
+            assert!(matches!(lock, Err(Error::Busy)));
+        } else {
+            drop(lock.unwrap());
+        }
+    }
+    fn assert_phase(lab: &Lab, phase: ControllerPhase) {
+        lab.api
+            .store
+            .consistent_read(|store| {
+                store.verify_chain()?;
+                let current =
+                    controller_history::read(&store.connection, lab.controller.operation_id())?;
+                assert_eq!(current.phase, phase);
+                assert_eq!(current.epoch, 1);
+                assert_eq!(current.session, lab.caller.session);
+                Ok(())
+            })
+            .unwrap();
+    }
+    fn assert_detached_once(lab: &Lab, terminal: bool) {
+        assert_phase(lab, ControllerPhase::Detached);
+        assert_lock(lab, false);
+        assert!(!lab.controller.authority.live.load(Ordering::Acquire));
+        assert!(lab.controller.authority.lock.lock().unwrap().is_none());
+        assert!(matches!(
+            guard::WriteFence {
+                authority: lab.controller.authority.clone(),
+                path: lab.root.join("task.db")
+            }
+            .run(|| Ok(())),
+            Err(Error::PermissionDenied)
+        ));
+        let events = events(lab);
+        let q = events
+            .iter()
+            .filter(|e| e.kind == "IntegrationDriverQuiescing")
+            .collect::<Vec<_>>();
+        let d = events
+            .iter()
+            .filter(|e| e.kind == "IntegrationDriverDetached")
+            .collect::<Vec<_>>();
+        assert_eq!(q.len(), 1);
+        assert_eq!(d.len(), 1);
+        assert!(q[0].seq < d[0].seq);
+        for event in [q[0], d[0]] {
+            assert!(event.node_instance_id.is_none());
+            assert_eq!(event.payload["operation_id"], lab.controller.operation_id());
+            assert_eq!(event.payload["controller_epoch"], 1);
+            assert_eq!(
+                event.payload.get("_engine_audit_only"),
+                terminal.then_some(&Value::Bool(true))
+            );
+        }
+        assert_eq!(
+            d[0].event_id,
+            format!("{}:controller-closed:1", lab.controller.flow_id())
+        );
+        assert_eq!(
+            d[0].payload["reason"],
+            if terminal {
+                "terminal_shutdown"
+            } else {
+                "detach_driver"
+            }
+        );
+    }
+    fn assert_fenced_no_detached(lab: &Lab) {
+        assert_phase(lab, ControllerPhase::Quiescing);
+        assert_lock(lab, true);
+        assert!(!lab.controller.authority.live.load(Ordering::Acquire));
+        assert_eq!(
+            events(lab)
+                .iter()
+                .filter(|e| e.kind == "IntegrationDriverDetached")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn independent_owned_detach_approval_wait_preserves_state() {
+        runtime().block_on(async {
+            let mut lab = fixture(false);
+            let engine = waiting(&mut lab).await;
+            let frozen_before = frozen(&lab);
+            let before = events(&lab);
+            let control = lab.controller.control();
+            assert_lock(&lab, true);
+            control
+                .detach_owned_checkpoint(engine.clone())
+                .await
+                .unwrap();
+            assert_detached_once(&lab, false);
+            assert_eq!(
+                lab.api.store.flow(lab.controller.flow_id()).unwrap().status,
+                FlowStatus::WaitingHuman
+            );
+            assert_eq!(frozen_before, frozen(&lab));
+            let after = events(&lab);
+            for (a, b) in before.iter().zip(&after) {
+                assert_eq!(
+                    crate::event::encode(a).unwrap(),
+                    crate::event::encode(b).unwrap()
+                );
+            }
+            assert!(!after.iter().any(|e| matches!(
+                e.kind.as_str(),
+                "CancelRequested"
+                    | "FlowOutputsEvaluated"
+                    | "NodeComplete"
+                    | "AgentLaunchStarted"
+                    | "SecretPinsReleased"
+            )));
+            assert_eq!(
+                lab.api
+                    .store
+                    .connection
+                    .query_row("SELECT COUNT(*) FROM secret_pins", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            engine.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn independent_owned_detach_public_terminal_gate() {
+        runtime().block_on(async {
+            // Gate+Approval is a valid public human execution path. A gate
+            // alone does not satisfy the original execution-path contract.
+            let lab = fixture(true);
+            let old = frozen(&lab);
+            let control = lab.controller.control();
+            let operation = lab.controller.operation_id().to_owned();
+            let flow = lab.controller.flow_id().to_owned();
+            let Lab {
+                api,
+                caller,
+                controller,
+                ..
+            } = lab;
+            let mut live = controller
+                .into_live(&caller, Arc::new(|_| Ok(())), None)
+                .unwrap();
+            assert_eq!(
+                live.drive_initial().await.unwrap().status,
+                FlowStatus::WaitingHuman
+            );
+            let approvals = api.approvals(&caller, &operation).unwrap();
+            assert_eq!(approvals.len(), 1);
+            let approval = &approvals[0];
+            let vote = Request::parse(
+                &serde_json::to_vec(&json!({
+                    "v":1,"action":"decide","operationId":operation,
+                    "controllerEpoch":1,"requestId":approval.request_id,
+                    "generation":approval.generation,"decision":"approve"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let receipt = live.control().decide(&caller, &vote).unwrap();
+            assert!(receipt.continuation_required);
+            assert_eq!(receipt.operation.status, FlowStatus::Running);
+            let resume = Request::parse(
+                &serde_json::to_vec(&json!({
+                    "v":1,"action":"continue","operationId":operation,"controllerEpoch":1
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let outcome = live.continue_operation(&caller, &resume).await.unwrap();
+            assert_eq!(outcome.status, FlowStatus::Succeeded);
+            api.store
+                .consistent_read(|store| {
+                    store.verify_chain()?;
+                    let current = controller_history::read(&store.connection, &operation)?;
+                    assert_eq!(current.phase, ControllerPhase::Detached);
+                    assert_eq!(current.epoch, 1);
+                    assert_eq!(current.session, caller.session);
+                    Ok(())
+                })
+                .unwrap();
+            drop(Store::maintenance_lock(api.store.database_path(), &operation).unwrap());
+            assert!(!control.authority.live.load(Ordering::Acquire));
+            assert!(control.authority.lock.lock().unwrap().is_none());
+            assert!(matches!(
+                guard::WriteFence {
+                    authority: control.authority.clone(),
+                    path: api.store.database_path().to_owned()
+                }
+                .run(|| Ok(())),
+                Err(Error::PermissionDenied)
+            ));
+            let events = api.store.events(Some(&flow)).unwrap();
+            let q = events
+                .iter()
+                .filter(|e| e.kind == "IntegrationDriverQuiescing")
+                .collect::<Vec<_>>();
+            let d = events
+                .iter()
+                .filter(|e| e.kind == "IntegrationDriverDetached")
+                .collect::<Vec<_>>();
+            assert_eq!(q.len(), 1);
+            assert_eq!(d.len(), 1);
+            assert!(q[0].seq < d[0].seq);
+            for event in [q[0], d[0]] {
+                assert!(event.node_instance_id.is_none());
+                assert_eq!(event.payload["operation_id"], operation);
+                assert_eq!(event.payload["controller_epoch"], 1);
+                assert_eq!(event.payload["_engine_audit_only"], true);
+            }
+            assert_eq!(d[0].event_id, format!("{flow}:controller-closed:1"));
+            assert_eq!(d[0].payload["reason"], "terminal_shutdown");
+            let frozen: (String, String, String) = api
+                .store
+                .connection
+                .query_row(
+                    "SELECT definition_snapshot,input,workspace FROM flow_instances WHERE id=?1",
+                    [&flow],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(frozen, old);
+            assert!(!events.iter().any(|e| e.kind == "CancelRequested"));
+        });
+    }
+
+    #[test]
+    fn independent_owned_detach_wrong_engine_retains_authority() {
+        runtime().block_on(async {
+            let mut a = fixture(false);
+            let mut b = fixture(false);
+            let ea = waiting(&mut a).await;
+            let eb = waiting(&mut b).await;
+            let before_a = events(&a);
+            let before_b = events(&b);
+            assert!(
+                a.controller
+                    .control()
+                    .detach_owned_checkpoint(eb.clone())
+                    .await
+                    .is_err()
+            );
+            assert_phase(&a, ControllerPhase::Active);
+            assert_phase(&b, ControllerPhase::Active);
+            assert!(a.controller.authority.live.load(Ordering::Acquire));
+            assert!(b.controller.authority.live.load(Ordering::Acquire));
+            assert_lock(&a, true);
+            assert_lock(&b, true);
+            assert_eq!(
+                crate::event::encode(&events(&a)).unwrap(),
+                crate::event::encode(&before_a).unwrap()
+            );
+            assert_eq!(
+                crate::event::encode(&events(&b)).unwrap(),
+                crate::event::encode(&before_b).unwrap()
+            );
+            a.controller
+                .control()
+                .detach_owned_checkpoint(ea.clone())
+                .await
+                .unwrap();
+            b.controller
+                .control()
+                .detach_owned_checkpoint(eb.clone())
+                .await
+                .unwrap();
+            assert_detached_once(&a, false);
+            assert_detached_once(&b, false);
+            ea.shutdown().await;
+            eb.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn independent_owned_detach_rollback_requires_two_explicit_retries() {
+        runtime().block_on(async {
+            let mut lab = fixture(false);
+            let engine = waiting(&mut lab).await;
+            let old = frozen(&lab);
+            let control = lab.controller.control();
+            cleanup::detach_commit_fault(DetachCommitFault::AbortBeforeCommit);
+            assert!(
+                control
+                    .detach_owned_checkpoint(engine.clone())
+                    .await
+                    .is_err()
+            );
+            assert_fenced_no_detached(&lab);
+            let after_rollback = crate::event::encode(&events(&lab)).unwrap();
+            assert!(matches!(
+                control.detach_owned_checkpoint(engine.clone()).await,
+                Err(Error::Busy)
+            ));
+            assert_fenced_no_detached(&lab);
+            assert_eq!(crate::event::encode(&events(&lab)).unwrap(), after_rollback);
+            control
+                .detach_owned_checkpoint(engine.clone())
+                .await
+                .unwrap();
+            assert_detached_once(&lab, false);
+            assert_eq!(frozen(&lab), old);
+            assert_eq!(
+                lab.api.store.flow(lab.controller.flow_id()).unwrap().status,
+                FlowStatus::WaitingHuman
+            );
+            engine.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn independent_owned_detach_lost_observation_confirms_once() {
+        runtime().block_on(async {
+            let mut lab = fixture(false);
+            let engine = waiting(&mut lab).await;
+            cleanup::detach_commit_fault(DetachCommitFault::LoseObservation);
+            lab.controller
+                .control()
+                .detach_owned_checkpoint(engine.clone())
+                .await
+                .unwrap();
+            assert_detached_once(&lab, false);
+            assert_eq!(
+                lab.api.store.flow(lab.controller.flow_id()).unwrap().status,
+                FlowStatus::WaitingHuman
+            );
+            engine.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn independent_owned_detach_blocked_confirmation_retains_lock() {
+        runtime().block_on(async {
+            let mut lab = fixture(false);
+            let engine = waiting(&mut lab).await;
+            let control = lab.controller.control();
+            cleanup::detach_commit_fault(DetachCommitFault::BlockConfirmation);
+            assert!(matches!(
+                control.detach_owned_checkpoint(engine.clone()).await,
+                Err(Error::Busy)
+            ));
+            assert_phase(&lab, ControllerPhase::Detached);
+            assert_lock(&lab, true);
+            assert!(!lab.controller.authority.live.load(Ordering::Acquire));
+            let before = crate::event::encode(&events(&lab)).unwrap();
+            // Even after durable rows exist, a different actual Engine cannot
+            // consume the original owner's pending confirmation.
+            let other = Arc::new(Engine::new(
+                Store::open_existing_integration(&lab.root.join("task.db")).unwrap(),
+                Arc::new(|_| Ok(())),
+            ));
+            assert!(
+                control
+                    .detach_owned_checkpoint(other.clone())
+                    .await
+                    .is_err()
+            );
+            assert_lock(&lab, true);
+            assert_eq!(before, crate::event::encode(&events(&lab)).unwrap());
+            control
+                .detach_owned_checkpoint(engine.clone())
+                .await
+                .unwrap();
+            assert_detached_once(&lab, false);
+            assert_eq!(before, crate::event::encode(&events(&lab)).unwrap());
+            other.shutdown().await;
+            engine.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn independent_owned_detach_revoked_caller_cleanup_only() {
+        runtime().block_on(async {
+            let mut lab = fixture(false);
+            let engine = waiting(&mut lab).await;
+            lab.api.revoke_principal(&lab.caller.principal).unwrap();
+            assert!(
+                lab.api
+                    .inspect(&lab.caller, lab.controller.operation_id())
+                    .is_err()
+            );
+            lab.controller
+                .control()
+                .detach_owned_checkpoint(engine.clone())
+                .await
+                .unwrap();
+            assert_detached_once(&lab, false);
+            assert!(
+                lab.api
+                    .inspect(&lab.caller, lab.controller.operation_id())
+                    .is_err()
+            );
+            assert_eq!(
+                lab.api.store.flow(lab.controller.flow_id()).unwrap().status,
+                FlowStatus::WaitingHuman
+            );
+            engine.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn independent_owned_detach_actual_mixed_terminal_closes_native_and_pins() {
+        runtime().block_on(async {
+            let mut family = super::actual_family("mixed", "mixed_success");
+            let store = Store::open_existing_integration(family.api.store.database_path()).unwrap();
+            *store.integration_context.lock().unwrap() = Some(family.authority.clone());
+            // Stop observation only after the durable terminal fact. This leaves
+            // actual revision pins for the owned cleanup writer to release,
+            // rather than letting the normal drive terminal loop release them.
+            // The observer retains zero pages and never samples VM progress.
+            let engine = Engine::new(
+                store,
+                Arc::new(|event| {
+                    if event.kind == "FlowOutputsEvaluated" {
+                        Err(Error::Storage)
+                    } else {
+                        Ok(())
+                    }
+                }),
+            )
+            .with_plain_custody_checkpoint();
+            let engine = Arc::new(
+                family
+                    .host
+                    .as_ref()
+                    .unwrap()
+                    .configure(engine)
+                    .unwrap()
+                    .with_code_worker(super::selected_path("M3_PLAIN_CODE_WORKER"))
+                    .with_code_concurrency(1)
+                    .unwrap(),
+            );
+            let control = super::control(&family, &engine);
+            let checked = std::panic::AssertUnwindSafe(async {
+                let before = super::immutable_flow(&family, &family.flow);
+                let prefix = super::history(&family);
+                let pins_before: i64 = family
+                    .api
+                    .store
+                    .connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM secret_pins WHERE released=0",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    pins_before > 0,
+                    "must exercise actual retained revision pins"
+                );
+                assert!(matches!(
+                    engine.drive(&family.flow).await,
+                    Err(Error::Storage)
+                ));
+                assert_eq!(
+                    family.api.store.flow(&family.flow).unwrap().status,
+                    FlowStatus::Succeeded
+                );
+                assert_eq!(
+                    family
+                        .api
+                        .store
+                        .connection
+                        .query_row(
+                            "SELECT COUNT(*) FROM secret_pins WHERE released=0",
+                            [],
+                            |r| r.get::<_, i64>(0)
+                        )
+                        .unwrap(),
+                    pins_before
+                );
+                assert!(
+                    !family
+                        .api
+                        .store
+                        .events(Some(&family.flow))
+                        .unwrap()
+                        .iter()
+                        .any(|e| e.kind == "SecretPinsReleased")
+                );
+                let records = family.api.store.agent_launches(&family.flow).unwrap();
+                assert_eq!(records.len(), 2);
+                assert_eq!(records.iter().filter(|r| r.purpose.is_some()).count(), 1);
+                assert_eq!(records.iter().filter(|r| r.purpose.is_none()).count(), 1);
+                assert!(
+                    Store::maintenance_lock(
+                        family.api.store.database_path(),
+                        &family.authority.operation
+                    )
+                    .is_err()
+                );
+                control.finish_owned_terminal(engine.clone()).await.unwrap();
+                assert!(!family.authority.live.load(Ordering::Acquire));
+                assert!(family.authority.lock.lock().unwrap().is_none());
+                drop(
+                    Store::maintenance_lock(
+                        family.api.store.database_path(),
+                        &family.authority.operation,
+                    )
+                    .unwrap(),
+                );
+                let records = family.api.store.agent_launches(&family.flow).unwrap();
+                assert_eq!(records.len(), 2);
+                assert!(
+                    records
+                        .iter()
+                        .all(|r| r.closed && r.authorized && r.ready.is_some())
+                );
+                let events = family.api.store.events(Some(&family.flow)).unwrap();
+                let detached = events
+                    .iter()
+                    .filter(|e| e.kind == "IntegrationDriverDetached")
+                    .collect::<Vec<_>>();
+                assert_eq!(detached.len(), 1);
+                assert_eq!(detached[0].payload["_engine_audit_only"], true);
+                assert_eq!(detached[0].payload["reason"], "terminal_shutdown");
+                let release = events
+                    .iter()
+                    .filter(|e| e.kind == "SecretPinsReleased")
+                    .collect::<Vec<_>>();
+                assert_eq!(release.len(), 1);
+                assert!(release[0].seq < detached[0].seq);
+                assert!(
+                    events
+                        .iter()
+                        .filter(|e| e.kind == "AgentLaunchClosed")
+                        .all(|e| e.seq < release[0].seq)
+                );
+                assert_eq!(
+                    family
+                        .api
+                        .store
+                        .connection
+                        .query_row(
+                            "SELECT COUNT(*) FROM secret_pins WHERE released=0",
+                            [],
+                            |r| r.get::<_, i64>(0)
+                        )
+                        .unwrap(),
+                    0
+                );
+                let code = crate::store::node_instance_id(&family.flow, "compute");
+                let ledger = family.api.store.code_ledger(&code).unwrap().unwrap();
+                super::verify_successful_code_episodes(&family, &events, &ledger);
+                let current = controller_history::read(
+                    &family.api.store.connection,
+                    &family.authority.operation,
+                )
+                .unwrap();
+                assert_eq!(current.phase, ControllerPhase::Detached);
+                assert_eq!(current.epoch, 1);
+                assert_eq!(super::immutable_flow(&family, &family.flow), before);
+                super::preserve_prefix(&family, &prefix);
+                family.api.store.verify_chain().unwrap();
+            });
+            use futures_util::FutureExt;
+            let outcome = checked.catch_unwind().await;
+            super::finish(&mut family, &engine).await;
+            if let Err(panic) = outcome {
+                std::panic::resume_unwind(panic);
+            }
+        });
+    }
+
+    #[test]
+    fn independent_owned_detach_public_approval_terminal_after_explicit_continue() {
+        runtime().block_on(async {
+            // Distinct valid Approval-only public human execution path.
+            // This does not repair or relabel the deferred Gate fixture red.
+            let lab = fixture(false);
+            let old = frozen(&lab);
+            let control = lab.controller.control();
+            let operation = lab.controller.operation_id().to_owned();
+            let flow = lab.controller.flow_id().to_owned();
+            let Lab {
+                api,
+                caller,
+                controller,
+                ..
+            } = lab;
+            let mut live = controller
+                .into_live(&caller, Arc::new(|_| Ok(())), None)
+                .unwrap();
+            assert_eq!(
+                live.drive_initial().await.unwrap().status,
+                FlowStatus::WaitingHuman
+            );
+            let approvals = api.approvals(&caller, &operation).unwrap();
+            assert_eq!(approvals.len(), 1);
+            let approval = &approvals[0];
+            let vote = Request::parse(
+                &serde_json::to_vec(&json!({
+                    "v":1,"action":"decide","operationId":operation,
+                    "controllerEpoch":1,"requestId":approval.request_id,
+                    "generation":approval.generation,"decision":"approve"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let receipt = live.control().decide(&caller, &vote).unwrap();
+            assert!(receipt.continuation_required);
+            assert_eq!(receipt.operation.status, FlowStatus::Running);
+            let resume = Request::parse(
+                &serde_json::to_vec(&json!({
+                    "v":1,"action":"continue","operationId":operation,"controllerEpoch":1
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let outcome = live.continue_operation(&caller, &resume).await.unwrap();
+            assert_eq!(outcome.status, FlowStatus::Succeeded);
+            api.store
+                .consistent_read(|store| {
+                    store.verify_chain()?;
+                    let current = controller_history::read(&store.connection, &operation)?;
+                    assert_eq!(current.phase, ControllerPhase::Detached);
+                    assert_eq!(current.epoch, 1);
+                    assert_eq!(current.session, caller.session);
+                    Ok(())
+                })
+                .unwrap();
+            drop(Store::maintenance_lock(api.store.database_path(), &operation).unwrap());
+            assert!(!control.authority.live.load(Ordering::Acquire));
+            assert!(control.authority.lock.lock().unwrap().is_none());
+            assert!(matches!(
+                guard::WriteFence {
+                    authority: control.authority.clone(),
+                    path: api.store.database_path().to_owned()
+                }
+                .run(|| Ok(())),
+                Err(Error::PermissionDenied)
+            ));
+            let events = api.store.events(Some(&flow)).unwrap();
+            let q = events
+                .iter()
+                .filter(|e| e.kind == "IntegrationDriverQuiescing")
+                .collect::<Vec<_>>();
+            let d = events
+                .iter()
+                .filter(|e| e.kind == "IntegrationDriverDetached")
+                .collect::<Vec<_>>();
+            assert_eq!(q.len(), 1);
+            assert_eq!(d.len(), 1);
+            assert!(q[0].seq < d[0].seq);
+            for event in [q[0], d[0]] {
+                assert!(event.node_instance_id.is_none());
+                assert_eq!(event.payload["operation_id"], operation);
+                assert_eq!(event.payload["controller_epoch"], 1);
+                assert_eq!(event.payload["_engine_audit_only"], true);
+            }
+            assert_eq!(d[0].event_id, format!("{flow}:controller-closed:1"));
+            assert_eq!(d[0].payload["reason"], "terminal_shutdown");
+            let frozen: (String, String, String) = api
+                .store
+                .connection
+                .query_row(
+                    "SELECT definition_snapshot,input,workspace FROM flow_instances WHERE id=?1",
+                    [&flow],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(frozen, old);
+            assert!(!events.iter().any(|e| e.kind == "CancelRequested"));
+        });
+    }
+
+    // Distinct next unit: two new cases only, <=120s each and <=600s total.
+    // This case executes two actual native peers and zero Code workers. It is
+    // explicit terminal cancellation, not a retry of the mixed Code-success red.
+    #[test]
+    fn independent_owned_detach_actual_native_cancel_before_code_releases_terminal_pins() {
+        runtime().block_on(async {
+            let mut family = super::actual_family("mixed", "mixed_success");
+            let compute = crate::store::node_instance_id(&family.flow, "compute");
+            let observed_compute = compute.clone();
+            let store = Store::open_existing_integration(family.api.store.database_path()).unwrap();
+            *store.integration_context.lock().unwrap() = Some(family.authority.clone());
+            let engine = Engine::new(
+                store,
+                Arc::new(move |event| {
+                    if event.kind == "NodeStart"
+                        && event.node_instance_id.as_deref() == Some(observed_compute.as_str())
+                    {
+                        Err(Error::Storage)
+                    } else {
+                        Ok(())
+                    }
+                }),
+            )
+            .with_plain_custody_checkpoint();
+            let engine = Arc::new(
+                family
+                    .host
+                    .as_ref()
+                    .unwrap()
+                    .configure(engine)
+                    .unwrap()
+                    .with_code_worker(super::selected_path("M3_PLAIN_CODE_WORKER"))
+                    .with_code_concurrency(1)
+                    .unwrap(),
+            );
+            let control = super::control(&family, &engine);
+            let checked = std::panic::AssertUnwindSafe(async {
+                let frozen = super::immutable_flow(&family, &family.flow);
+                let prefix = super::history(&family);
+                let pins: i64 = family
+                    .api
+                    .store
+                    .connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM secret_pins WHERE released=0",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(pins > 0, "requires real unreleased frozen revision pins");
+                assert!(matches!(
+                    engine.drive(&family.flow).await,
+                    Err(Error::Storage)
+                ));
+                assert_eq!(
+                    family.api.store.flow(&family.flow).unwrap().status,
+                    FlowStatus::Running
+                );
+                let records = family.api.store.agent_launches(&family.flow).unwrap();
+                assert_eq!(records.len(), 2);
+                assert_eq!(records.iter().filter(|r| r.purpose.is_none()).count(), 1);
+                assert_eq!(records.iter().filter(|r| r.purpose.is_some()).count(), 1);
+                assert!(records.iter().all(|r| r.authorized && r.ready.is_some()));
+                let before_cancel = family.api.store.events(Some(&family.flow)).unwrap();
+                assert_eq!(
+                    before_cancel
+                        .iter()
+                        .filter(|e| {
+                            e.kind == "NodeStart"
+                                && e.node_instance_id.as_deref() == Some(compute.as_str())
+                        })
+                        .count(),
+                    1
+                );
+                assert!(!before_cancel.iter().any(|e| e.kind.starts_with("Code")));
+                assert!(!before_cancel.iter().any(|e| matches!(
+                    e.kind.as_str(),
+                    "SecretPinsReleased" | "CancelRequested" | "IntegrationDriverDetached"
+                )));
+                assert!(family.api.store.code_ledger(&compute).unwrap().is_none());
+                assert_eq!(
+                    family
+                        .api
+                        .store
+                        .connection
+                        .query_row(
+                            "SELECT COUNT(*) FROM secret_pins WHERE released=0",
+                            [],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap(),
+                    pins
+                );
+                assert!(matches!(
+                    Store::maintenance_lock(
+                        family.api.store.database_path(),
+                        &family.authority.operation,
+                    ),
+                    Err(Error::Busy)
+                ));
+
+                // Deliberate caller cancellation is a separate durable action;
+                // neither observer failure nor detach manufactures cancellation.
+                let cancel = Request::parse(
+                    &serde_json::to_vec(&json!({
+                        "v":1,"action":"cancel","operationId":family.authority.operation,
+                        "controllerEpoch":1
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    control.cancel(&family.caller, &cancel).unwrap().status,
+                    FlowStatus::Cancelled
+                );
+                assert_eq!(
+                    family.api.store.flow(&family.flow).unwrap().status,
+                    FlowStatus::Cancelled
+                );
+                assert_eq!(
+                    family
+                        .api
+                        .store
+                        .connection
+                        .query_row(
+                            "SELECT COUNT(*) FROM secret_pins WHERE released=0",
+                            [],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap(),
+                    pins
+                );
+                let cancelled = family.api.store.events(Some(&family.flow)).unwrap();
+                assert_eq!(
+                    cancelled
+                        .iter()
+                        .filter(|e| e.kind == "CancelRequested")
+                        .count(),
+                    1
+                );
+                assert!(
+                    !cancelled
+                        .iter()
+                        .any(|e| e.kind == "SecretPinsReleased" || e.kind.starts_with("Code"))
+                );
+                assert!(family.api.store.code_ledger(&compute).unwrap().is_none());
+                control.finish_owned_terminal(engine.clone()).await.unwrap();
+
+                assert!(!family.authority.live.load(Ordering::Acquire));
+                assert!(family.authority.lock.lock().unwrap().is_none());
+                drop(
+                    Store::maintenance_lock(
+                        family.api.store.database_path(),
+                        &family.authority.operation,
+                    )
+                    .unwrap(),
+                );
+                assert!(matches!(
+                    guard::WriteFence {
+                        authority: family.authority.clone(),
+                        path: family.api.store.database_path().to_owned(),
+                    }
+                    .run(|| Ok(())),
+                    Err(Error::PermissionDenied)
+                ));
+                let records = family.api.store.agent_launches(&family.flow).unwrap();
+                assert_eq!(records.len(), 2);
+                assert!(
+                    records
+                        .iter()
+                        .all(|r| r.closed && r.authorized && r.ready.is_some())
+                );
+                let events = family.api.store.events(Some(&family.flow)).unwrap();
+                let q = events
+                    .iter()
+                    .filter(|e| e.kind == "IntegrationDriverQuiescing")
+                    .collect::<Vec<_>>();
+                let d = events
+                    .iter()
+                    .filter(|e| e.kind == "IntegrationDriverDetached")
+                    .collect::<Vec<_>>();
+                let releases = events
+                    .iter()
+                    .filter(|e| e.kind == "SecretPinsReleased")
+                    .collect::<Vec<_>>();
+                let closed = events
+                    .iter()
+                    .filter(|e| e.kind == "AgentLaunchClosed")
+                    .collect::<Vec<_>>();
+                assert_eq!(q.len(), 1);
+                assert_eq!(d.len(), 1);
+                assert_eq!(releases.len(), 1);
+                assert_eq!(closed.len(), 2);
+                assert!(q[0].seq < d[0].seq && releases[0].seq < d[0].seq);
+                assert!(closed.iter().all(|event| event.seq < releases[0].seq));
+                for event in [q[0], d[0]] {
+                    assert!(event.node_instance_id.is_none());
+                    assert_eq!(event.payload["operation_id"], family.authority.operation);
+                    assert_eq!(event.payload["controller_epoch"], 1);
+                    assert_eq!(event.payload["_engine_audit_only"], true);
+                }
+                assert_eq!(
+                    d[0].event_id,
+                    format!("{}:controller-closed:1", family.flow)
+                );
+                assert_eq!(d[0].payload["reason"], "terminal_shutdown");
+                assert_eq!(
+                    family
+                        .api
+                        .store
+                        .connection
+                        .query_row(
+                            "SELECT COUNT(*) FROM secret_pins WHERE released=0",
+                            [],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap(),
+                    0
+                );
+                assert!(!events.iter().any(|event| event.kind.starts_with("Code")));
+                assert!(family.api.store.code_ledger(&compute).unwrap().is_none());
+                assert_eq!(
+                    family.api.store.flow(&family.flow).unwrap().status,
+                    FlowStatus::Cancelled
+                );
+                let current = controller_history::read(
+                    &family.api.store.connection,
+                    &family.authority.operation,
+                )
+                .unwrap();
+                assert_eq!(current.phase, ControllerPhase::Detached);
+                assert_eq!(current.epoch, 1);
+                assert_eq!(current.session, family.caller.session);
+                assert_eq!(super::immutable_flow(&family, &family.flow), frozen);
+                super::preserve_prefix(&family, &prefix);
+                family.api.store.verify_chain().unwrap();
+            });
+            use futures_util::FutureExt;
+            let outcome = checked.catch_unwind().await;
+            super::finish(&mut family, &engine).await;
+            if let Err(panic) = outcome {
+                std::panic::resume_unwind(panic);
+            }
+        });
+    }
+}

@@ -6,6 +6,8 @@ pub mod keyring;
 mod manager;
 pub mod operation;
 mod pins;
+#[cfg(feature = "integration")]
+pub(crate) use pins::cleanup_release;
 pub mod private_file;
 pub mod registry;
 pub use manager::{SecretReference, UnlockedVault, Vault, VaultError, VaultResult};

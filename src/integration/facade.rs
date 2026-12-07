@@ -259,9 +259,10 @@ impl Controller {
     ) -> Result<crate::engine::Outcome> {
         let engine = self.make_engine(observer, worker)?;
         let outcome = engine.drive(&self.authority.flow).await;
-        engine.shutdown().await;
         if outcome.as_ref().is_ok_and(|o| o.status.terminal()) {
-            self.finish_terminal()?;
+            self.finish_owned_terminal(engine.clone()).await?;
+        } else {
+            engine.shutdown().await;
         }
         self.engine.lock().map_err(|_| Error::Storage)?.phase = match &outcome {
             Ok(o) if o.status.terminal() => super::control::DrivePhase::Closed,
@@ -356,6 +357,17 @@ impl Controller {
             .map_err(|_| Error::Storage)?
             .take();
         Ok(())
+    }
+    pub(crate) async fn finish_owned_terminal(
+        &mut self,
+        engine: Arc<crate::engine::Engine>,
+    ) -> Result<()> {
+        if super::guard::version(&self.control().store()?.connection)? == 2 {
+            self.control().finish_owned_terminal(engine).await
+        } else {
+            engine.shutdown().await;
+            self.finish_terminal()
+        }
     }
     pub fn open_store(&self) -> Result<Store> {
         if !self.authority.live.load(Ordering::Acquire) {

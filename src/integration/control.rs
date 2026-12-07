@@ -38,6 +38,28 @@ pub struct Control {
     pub(crate) path: PathBuf,
     pub(crate) engine: EngineBinding,
 }
+/// Actual same-process stop, not a serialized receipt or cold recovery proof.
+/// Only the complete owner-bound stop path below can construct this value.
+pub(super) struct StoppedDriver {
+    authority: Arc<guard::Authority>,
+    engine: Arc<Engine>,
+    path: PathBuf,
+}
+impl StoppedDriver {
+    pub(super) fn authority(&self) -> &Arc<guard::Authority> {
+        &self.authority
+    }
+    pub(super) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+    pub(super) fn check(&self) -> Result<()> {
+        if self.authority.live.load(Ordering::Acquire) {
+            return Err(Error::Transition);
+        }
+        self.engine
+            .check_integration_owner(&self.authority, &self.path)
+    }
+}
 impl Control {
     pub(crate) fn store(&self) -> Result<Store> {
         let store = Store::open_existing_integration(&self.path)?;
@@ -196,5 +218,40 @@ impl Control {
             super::cleanup::recover_code(&mut store, &self.authority)?;
         }
         Ok(())
+    }
+    async fn finish_owned_detach(&self, engine: Arc<Engine>) -> Result<()> {
+        let owned = self
+            .engine
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .engine
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or(Error::Busy)?;
+        if !Arc::ptr_eq(&owned, &engine) {
+            return Err(Error::PermissionDenied);
+        }
+        engine.check_integration_owner(&self.authority, &self.path)?;
+        if let Some(result) = super::cleanup::resume_stopped_driver(&self.authority, &self.path)? {
+            return result;
+        }
+        super::cleanup::retain_detach_owner(self.authority.clone(), engine.clone(), &self.path)?;
+        self.quarantine()?;
+        self.stop_retained_runtime(Some(engine.clone())).await?;
+        super::cleanup::finish_stopped_driver(StoppedDriver {
+            authority: self.authority.clone(),
+            engine,
+            path: self.path.clone(),
+        })
+    }
+    pub(crate) async fn finish_owned_terminal(&self, engine: Arc<Engine>) -> Result<()> {
+        if !self.store()?.flow(&self.authority.flow)?.status.terminal() {
+            return Err(Error::Transition);
+        }
+        self.finish_owned_detach(engine).await
+    }
+    #[cfg(all(test, windows))]
+    pub(crate) async fn detach_owned_checkpoint(&self, engine: Arc<Engine>) -> Result<()> {
+        self.finish_owned_detach(engine).await
     }
 }

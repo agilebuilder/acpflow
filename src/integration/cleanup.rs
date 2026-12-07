@@ -1,10 +1,15 @@
 //! Connection-private cleanup rows. No public SQL/event/callback grant exists.
 use super::guard::Authority;
+#[path = "cleanup/detached.rs"]
+mod detached;
 use crate::{
     Error, Result,
     event::{self, Event, NewEvent},
     store::{Store, sql},
 };
+#[cfg(all(test, windows))]
+pub(crate) use detached::{CommitFault as DetachCommitFault, commit_fault as detach_commit_fault};
+pub(super) use detached::{finish_stopped_driver, resume_stopped_driver, retain_detach_owner};
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior,
     functions::{Context as SqlContext, FunctionFlags},

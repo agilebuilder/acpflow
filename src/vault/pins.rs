@@ -81,6 +81,34 @@ pub(crate) fn released(flow: &store::FlowInstance, events: &[Event]) -> Result<b
     }
     Ok(true)
 }
+/// Derive the original release event inside an already authenticated cleanup
+/// transaction. No caller chooses revisions, rows or a terminal state.
+#[cfg(feature = "integration")]
+pub(crate) fn cleanup_release(
+    connection: &rusqlite::Connection,
+    flow_id: &str,
+) -> Result<Option<NewEvent>> {
+    let flow = store::get_flow(connection, flow_id)?;
+    let refs = references(&flow);
+    super::bindings::verify(connection, &flow)?;
+    if refs.is_empty() || !flow.status.terminal() {
+        return Ok(None);
+    }
+    let events = store::events_for(connection, flow_id)?;
+    if released(&flow, &events)? {
+        return Ok(None);
+    }
+    if !closed(&events, events.last().map_or(0, |e| e.seq))? {
+        return Err(Error::Busy);
+    }
+    Ok(Some(NewEvent {
+        event_id: format!("{flow_id}:SecretPinsReleased"),
+        flow_instance_id: flow_id.into(),
+        node_instance_id: None,
+        kind: "SecretPinsReleased".into(),
+        payload: serde_json::json!({"revisions": refs}),
+    }))
+}
 impl Store {
     pub(crate) fn release_secret_pins(&mut self, flow_id: &str) -> Result<()> {
         let flow = self.flow(flow_id)?;
