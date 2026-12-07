@@ -534,17 +534,21 @@ fn independent_c41_natural_parent_exit_then_control_eof_reaps_real_descendant() 
         );
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if native_fact(accepted.ready()) == (true, 2, true) {
+            let fact = native_fact(accepted.ready());
+            // ActiveProcesses counts Job associations, not proven live processes.
+            if fact.0 && fact.1 > 0 && fact.2 {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "exited parent references did not settle to helper and descendant custody"
+                "pre-EOF custody unavailable: last (helper_alive, association_count, helper_member)={fact:?}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(helper.alive());
         assert!(descendant.alive());
         assert!(credential::vacant(n.lab.api.store.database_path(), &n.nonce).is_err());
+        assert!(snapshot(n).authorized && !snapshot(n).closed);
         owner.disconnect_for_test().unwrap();
         // The controller still retains its original Job. EOF alone must now
         // make the helper explicitly terminate the whole original tree.
