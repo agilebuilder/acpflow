@@ -36,6 +36,33 @@ impl<'a> Gate<'a> {
 pub(crate) struct Context {
     state: Arc<Mutex<Option<Plan>>>,
     controller: guard::Context,
+    #[cfg(all(test, feature = "test-hooks"))]
+    fault: Arc<Mutex<TestState>>,
+}
+// Closed fault vocabulary: tests cannot receive or construct a birth capability.
+#[cfg(all(test, feature = "test-hooks"))]
+#[derive(Clone, Copy)]
+pub(crate) enum TestFault {
+    Reenter,
+    Poison,
+    WrongParent,
+    WrongAttempt,
+    WrongIndex,
+    WrongChild,
+    ConsumeThenReuse,
+}
+#[cfg(all(test, feature = "test-hooks"))]
+#[derive(Default)]
+struct TestState {
+    fault: Option<TestFault>,
+    outcome: Option<TestOutcome>,
+}
+#[cfg(all(test, feature = "test-hooks"))]
+#[derive(Debug, Default)]
+pub(crate) struct TestOutcome {
+    pub reentered_busy: bool,
+    pub poisoned: bool,
+    pub calls: Vec<bool>,
 }
 struct Plan {
     id: String,
@@ -55,6 +82,8 @@ pub(crate) fn register(connection: &Connection, controller: &guard::Context) -> 
     let context = Context {
         state: Arc::default(),
         controller: controller.clone(),
+        #[cfg(all(test, feature = "test-hooks"))]
+        fault: Arc::default(),
     };
     let captured = context.clone();
     sql(connection.create_scalar_function(
@@ -104,6 +133,7 @@ pub(crate) fn register(connection: &Connection, controller: &guard::Context) -> 
     ))?;
     Ok(context)
 }
+#[derive(Clone)]
 pub(crate) struct Input {
     pub database: PathBuf,
     pub parent: store::NodeInstance,
@@ -408,6 +438,16 @@ fn check_authority(
 }
 
 impl Context {
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn test_fault(&self, fault: TestFault) {
+        let mut state = self.fault.lock().unwrap();
+        assert!(state.fault.is_none() && state.outcome.is_none());
+        state.fault = Some(fault);
+    }
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn test_outcome(&self) -> Option<TestOutcome> {
+        self.fault.lock().unwrap().outcome.take()
+    }
     pub(crate) fn before_event(
         &self,
         connection: &Connection,
@@ -440,5 +480,80 @@ impl Context {
         check_authority(
             connection, self, &binding.0, &binding.1, &binding.2, &binding.3,
         )
+    }
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+impl Scope<'_> {
+    pub(crate) fn test_after_begin(
+        &self,
+        connection: &Connection,
+        gate: Option<&Gate<'_>>,
+        factory: crate::fan_out::BirthKey,
+    ) {
+        let fault = {
+            let mut state = self.context.fault.lock().unwrap();
+            match state.fault {
+                Some(TestFault::Reenter | TestFault::Poison) => state.fault.take(),
+                _ => None,
+            }
+        };
+        let mut outcome = TestOutcome::default();
+        match fault {
+            Some(TestFault::Reenter) => {
+                outcome.reentered_busy = matches!(
+                    Scope::begin(connection, &self.context, gate, self.input.clone(), factory),
+                    Err(Error::Busy)
+                );
+            }
+            Some(TestFault::Poison) => {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _held = self.context.state.lock().unwrap();
+                    panic!("closed test-only birth-state poison");
+                }));
+                outcome.poisoned = result.is_err() && self.context.state.is_poisoned();
+            }
+            _ => return,
+        }
+        self.context.fault.lock().unwrap().outcome = Some(outcome);
+        // Never force an error here: the real next event check must refuse.
+    }
+    pub(crate) fn test_after_arm(&self, connection: &Connection) {
+        let Some(fault) = self.context.fault.lock().unwrap().fault.take() else {
+            return;
+        };
+        let mut parent = self.input.parent.id.clone();
+        let mut attempt = i64::from(self.input.parent.attempt);
+        let mut index = i64::try_from(self.input.index).unwrap();
+        let mut child = self.input.child.clone();
+        match fault {
+            TestFault::WrongParent => parent.push_str("-wrong"),
+            TestFault::WrongAttempt => attempt += 1,
+            TestFault::WrongIndex => index += 1,
+            TestFault::WrongChild => child.push_str("-wrong"),
+            TestFault::ConsumeThenReuse => {}
+            _ => panic!("unexpected unconsumed pre-event fault"),
+        }
+        let query = |parent: &str, attempt: i64, index: i64, child: &str| {
+            connection
+                .query_row(
+                    "SELECT acpflow_birth_expected(?1,?2,?3,?4)",
+                    rusqlite::params![parent, attempt, index, child],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
+        let first = query(&parent, attempt, index, &child);
+        let second = query(
+            &self.input.parent.id,
+            i64::from(self.input.parent.attempt),
+            i64::try_from(self.input.index).unwrap(),
+            &self.input.child,
+        );
+        self.context.fault.lock().unwrap().outcome = Some(TestOutcome {
+            calls: vec![first, second],
+            ..Default::default()
+        });
+        // The unchanged real lineage INSERT/verify decides transaction outcome.
     }
 }

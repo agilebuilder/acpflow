@@ -1657,3 +1657,335 @@ fn independent_family_birth_factory_panic_cross_connection_and_sql_reentry_clear
     assert!(trace(&b.family).is_empty());
     b.family.api.store.verify_chain().unwrap();
 }
+
+#[cfg(feature = "test-hooks")]
+mod boundary {
+    //! New bounded nonnative checkpoint, separate from the original fifteen.
+    //! Exactly three groups, <=9 retained task DB/helper copies (2+5+2), no
+    //! Runtime/native origin/Code worker/model/network/observer-page execution.
+    //! Same per-DB frozen three-item batch; 120s/group, 600s aggregate, first red.
+    //! Faults are closed selectors consumed by the real factory with its sole
+    //! private BirthKey. Tests receive observations, never Scope or permission.
+    use super::*;
+    use crate::integration::birth::{Gate, TestFault};
+
+    fn refused_without_artifacts(b: &BirthFixture, before: &BTreeMap<String, Vec<Vec<String>>>) {
+        assert!(b.family.api.store.connection.is_autocommit());
+        assert!(
+            *before == application_rows(&b.family),
+            "refused birth changed application rows"
+        );
+        assert!(
+            b.family
+                .api
+                .store
+                .fan_out_children(&b.parent.id, b.parent.attempt)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            trace(&b.family).is_empty(),
+            "factory-only case launched a Runtime"
+        );
+    }
+
+    #[test]
+    fn independent_birth_boundary_reentry_poison_and_connection_locality() {
+        for fault in [TestFault::Reenter, TestFault::Poison] {
+            let mut b = birth_fixture();
+            let authority = b.family.authority.clone();
+            let context = b.family.api.store.integration_birth.clone();
+            let before = application_rows(&b.family);
+            context.test_fault(fault);
+            let gate = Gate::lock(&authority).unwrap();
+            let result = b
+                .family
+                .api
+                .store
+                .create_guarded_fan_out_child(&b.parent, 0, &b.child, &gate);
+            assert!(result.is_err(), "real next stage accepted reentry/poison");
+            let outcome = context
+                .test_outcome()
+                .expect("real factory fault site not reached");
+            assert!(outcome.calls.is_empty());
+            refused_without_artifacts(&b, &before);
+            assert!(context.test_outcome().is_none(), "outcome was not one-shot");
+            match fault {
+                TestFault::Reenter => {
+                    assert!(outcome.reentered_busy && !outcome.poisoned);
+                    no_birth_scope(
+                        &b.family.api.store.connection,
+                        &b.parent.id,
+                        &crate::fan_out::child_id(&b.parent, 0),
+                    );
+                    let child = b
+                        .family
+                        .api
+                        .store
+                        .create_guarded_fan_out_child(&b.parent, 0, &b.child, &gate)
+                        .unwrap();
+                    assert_eq!(
+                        b.family
+                            .api
+                            .store
+                            .fan_out_children(&b.parent.id, 1)
+                            .unwrap(),
+                        vec![child]
+                    );
+                    assert!(context.test_outcome().is_none(), "fault silently replayed");
+                }
+                TestFault::Poison => {
+                    assert!(outcome.poisoned && !outcome.reentered_busy);
+                    // A poisoned mutex must remain fail-closed, including SQL;
+                    // dropping the Scope may remove authority, not clear poison.
+                    let denied = b.family.api.store.connection.query_row(
+                        "SELECT acpflow_birth_expected(?1,1,0,?2)",
+                        rusqlite::params![b.parent.id, crate::fan_out::child_id(&b.parent, 0)],
+                        |row| row.get::<_, bool>(0),
+                    );
+                    assert!(denied.is_err(), "poison normalized to a usable Context");
+                    assert!(
+                        b.family
+                            .api
+                            .store
+                            .create_guarded_fan_out_child(&b.parent, 0, &b.child, &gate)
+                            .is_err()
+                    );
+                    refused_without_artifacts(&b, &before);
+                    // A genuinely different Store registers a fresh local
+                    // Context. Only the original actual Authority is installed;
+                    // no scope or constructor is transferred between Stores.
+                    let mut fresh =
+                        Store::open_existing_integration(b.family.api.store.database_path())
+                            .unwrap();
+                    *fresh.integration_context.lock().unwrap() = Some(authority.clone());
+                    no_birth_scope(
+                        &fresh.connection,
+                        &b.parent.id,
+                        &crate::fan_out::child_id(&b.parent, 0),
+                    );
+                    assert!(fresh.integration_birth.test_outcome().is_none());
+                    let child = fresh
+                        .create_guarded_fan_out_child(&b.parent, 0, &b.child, &gate)
+                        .unwrap();
+                    assert_eq!(
+                        fresh.fan_out_children(&b.parent.id, 1).unwrap(),
+                        vec![child]
+                    );
+                    fresh.verify_chain().unwrap();
+                    assert!(
+                        b.family
+                            .api
+                            .store
+                            .connection
+                            .query_row(
+                                "SELECT acpflow_birth_expected(?1,1,0,?2)",
+                                rusqlite::params![
+                                    b.parent.id,
+                                    crate::fan_out::child_id(&b.parent, 0)
+                                ],
+                                |row| row.get::<_, bool>(0),
+                            )
+                            .is_err(),
+                        "fresh Store repaired another Context's poison"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert!(trace(&b.family).is_empty());
+            b.family.api.store.verify_chain().unwrap();
+        }
+    }
+
+    #[test]
+    fn independent_birth_boundary_armed_tuple_mismatch_and_single_use_latch() {
+        for fault in [
+            TestFault::WrongParent,
+            TestFault::WrongAttempt,
+            TestFault::WrongIndex,
+            TestFault::WrongChild,
+            TestFault::ConsumeThenReuse,
+        ] {
+            let mut b = birth_fixture();
+            let authority = b.family.authority.clone();
+            let context = b.family.api.store.integration_birth.clone();
+            let before = application_rows(&b.family);
+            context.test_fault(fault);
+            let gate = Gate::lock(&authority).unwrap();
+            let result = b
+                .family
+                .api
+                .store
+                .create_guarded_fan_out_child(&b.parent, 0, &b.child, &gate);
+            assert!(
+                result.is_err(),
+                "unchanged real lineage INSERT/verify accepted a spent/failed latch"
+            );
+            let outcome = context
+                .test_outcome()
+                .expect("armed factory site not reached");
+            assert!(!outcome.poisoned && !outcome.reentered_busy);
+            let expected = if matches!(fault, TestFault::ConsumeThenReuse) {
+                vec![true, false]
+            } else {
+                vec![false, false]
+            };
+            assert_eq!(
+                outcome.calls, expected,
+                "wrong tuple or reused permit became eligible"
+            );
+            refused_without_artifacts(&b, &before);
+            no_birth_scope(
+                &b.family.api.store.connection,
+                &b.parent.id,
+                &crate::fan_out::child_id(&b.parent, 0),
+            );
+            let child = b
+                .family
+                .api
+                .store
+                .create_guarded_fan_out_child(&b.parent, 0, &b.child, &gate)
+                .unwrap();
+            assert_eq!(
+                b.family
+                    .api
+                    .store
+                    .fan_out_children(&b.parent.id, 1)
+                    .unwrap(),
+                vec![child]
+            );
+            assert!(
+                context.test_outcome().is_none(),
+                "one-shot fault escaped its factory call"
+            );
+            assert!(trace(&b.family).is_empty());
+            b.family.api.store.verify_chain().unwrap();
+        }
+    }
+
+    #[test]
+    fn independent_birth_boundary_actual_principal_and_quarantine_admission_denial() {
+        {
+            let mut b = birth_fixture();
+            let authority = b.family.authority.clone();
+            let principal = b.family.caller.principal.clone();
+            b.family.api.revoke_principal(&principal).unwrap();
+            let enabled: bool = b
+                .family
+                .api
+                .store
+                .connection
+                .query_row(
+                    "SELECT enabled FROM integration_principals WHERE principal_id=?1",
+                    [&principal],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!enabled);
+            assert!(
+                authority.live.load(Ordering::Acquire),
+                "test only covered in-memory revocation"
+            );
+            let after_revocation = application_rows(&b.family);
+            // Gate remains available: the real factory's fresh persisted-root
+            // authorization, rather than a successful administrative update,
+            // must be what refuses this child creation.
+            let gate = Gate::lock(&authority).unwrap();
+            assert!(matches!(
+                b.family
+                    .api
+                    .store
+                    .create_guarded_fan_out_child(&b.parent, 0, &b.child, &gate),
+                Err(crate::Error::PermissionDenied)
+            ));
+            refused_without_artifacts(&b, &after_revocation);
+            no_birth_scope(
+                &b.family.api.store.connection,
+                &b.parent.id,
+                &crate::fan_out::child_id(&b.parent, 0),
+            );
+        }
+        runtime().block_on(async {
+            let BirthFixture {
+                mut family,
+                parent,
+                child,
+                _flow_lock: flow_lock,
+            } = birth_fixture();
+            drop(flow_lock);
+            let engine = driver(&family); // Builds no Runtime/Code process.
+            let ctl = control(&family, &engine);
+            let checked = AssertUnwindSafe(async {
+                ctl.quarantine().unwrap();
+                let phase: String = family
+                    .api
+                    .store
+                    .connection
+                    .query_row(
+                        "SELECT phase FROM integration_controllers WHERE operation_id=?1",
+                        [&family.authority.operation],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(phase, "quiescing");
+                assert!(!family.authority.live.load(Ordering::Acquire));
+                assert!(matches!(
+                    Gate::lock(&family.authority),
+                    Err(crate::Error::PermissionDenied)
+                ));
+                let after_fence = application_rows(&family);
+                assert!(
+                    family
+                        .api
+                        .store
+                        .create_fan_out_child(&parent, 0, &child)
+                        .is_err()
+                );
+                assert!(
+                    after_fence == application_rows(&family),
+                    "post-quarantine factory wrote child artifacts"
+                );
+                assert!(
+                    family
+                        .api
+                        .store
+                        .fan_out_children(&parent.id, 1)
+                        .unwrap()
+                        .is_empty()
+                );
+                no_birth_scope(
+                    &family.api.store.connection,
+                    &parent.id,
+                    &crate::fan_out::child_id(&parent, 0),
+                );
+                assert!(trace(&family).is_empty());
+                let events = family.api.store.events(Some(&family.flow)).unwrap();
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e.kind == "IntegrationDriverQuiescing")
+                        .count(),
+                    1
+                );
+                assert!(!events.iter().any(|e| matches!(
+                    e.kind.as_str(),
+                    "FanOutChildStarted" | "AgentLaunchStarted" | "IntegrationDriverDetached"
+                )));
+                family.api.store.verify_chain().unwrap();
+                // This is actual quarantine admission denial, not direct testing
+                // of a live scope after epoch promotion or session mutation. Those
+                // unsupported setup routes are explicitly not claimed here.
+            })
+            .catch_unwind()
+            .await;
+            engine.shutdown().await;
+            drop(ctl);
+            drop(engine);
+            // Runtime drop cancels its remaining idle Weak-Pool maintenance
+            // task; no Runtime/Code process or native responsibility was born.
+            if let Err(panic) = checked {
+                resume_unwind(panic)
+            }
+        });
+    }
+}

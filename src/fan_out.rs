@@ -215,6 +215,10 @@ impl Store {
                     events: events.iter().map(|event| Ok((event.event_id.clone(), event.content_hash()?))).collect::<Result<Vec<_>>>()?,
                 };
                 *birth_scope.borrow_mut() = crate::integration::birth::Scope::begin(tx, &birth_context, gate, input, BirthKey(()))?;
+                #[cfg(all(test, feature = "test-hooks"))]
+                if let Some(scope) = birth_scope.borrow().as_ref() {
+                    scope.test_after_begin(tx, gate, BirthKey(()));
+                }
             }
             Ok(events)
         },Some(event::secret_values(&input)),|tx,events| {
@@ -232,6 +236,8 @@ impl Store {
             store::insert_pending(tx,&id,entry,&instance,event.seq)?;
             #[cfg(feature = "integration")]
             if let Some(scope) = scoped.as_ref() { scope.arm_link(tx)?; }
+            #[cfg(all(test, feature = "test-hooks", feature = "integration"))]
+            if let Some(scope) = scoped.as_ref() { scope.test_after_arm(tx); }
             sql(tx.execute("INSERT INTO fan_out_children VALUES(?1,?2,?3,?4)",params![parent.id,parent.attempt,i64::try_from(index).map_err(|_|Error::Corrupt)?,id]))?;
             #[cfg(feature = "integration")]
             if let Some(scope) = scoped.as_ref() { scope.verify(tx)?; }
