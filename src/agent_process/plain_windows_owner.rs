@@ -28,6 +28,8 @@ use std::{
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 struct Resources {
+    known_started: bool,
+    preparing: bool,
     control: agent_process::Control,
     credential: Option<credential::Guard>,
     child: Option<Child>,
@@ -95,7 +97,7 @@ impl PlainOwner {
     pub fn adopt(
         integration: &Integration,
         caller: &Caller,
-        prepared: PlainPrepared,
+        mut prepared: PlainPrepared,
         committed: PlainStartedCommitted,
     ) -> Result<Self> {
         if !Arc::ptr_eq(&prepared.token, &committed._owner)
@@ -104,6 +106,75 @@ impl PlainOwner {
             || !prepared.attempted
             || dunce::canonicalize(integration.store.database_path()).map_err(|_| Error::Storage)?
                 != prepared.database
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let record = integration
+            .store
+            .agent_launches(&prepared.request.origin.birth_flow_id)?
+            .into_iter()
+            .find(|record| record.nonce == committed.nonce)
+            .ok_or(Error::Transition)?;
+        if record.origin() != &prepared.origin.0
+            || record.request_hash != committed.request_hash
+            || record.ready.is_some()
+            || record.closed
+            || record.authorized
+            || record.revoked
+        {
+            return Err(Error::Conflict);
+        }
+        Self::retain_prepared(integration, caller, &mut prepared, true)
+    }
+    /// Internal Engine preparation retains native liability before the write.
+    /// An unknown Started outcome never enables spawn, even if readback finds it.
+    pub(crate) fn prepare_for_engine(
+        integration: &mut Integration,
+        caller: &Caller,
+        metadata: &crate::integration::plain_metadata::PlainRequestMetadata,
+    ) -> Result<Arc<Self>> {
+        let mut prepared = PlainPrepared::prepare(integration.store.database_path(), metadata)?;
+        let owner = Arc::new(Self::retain_prepared(
+            integration,
+            caller,
+            &mut prepared,
+            false,
+        )?);
+        // The write is synchronous. Cleanup cannot pass this lock before the
+        // commit has returned and its known/unknown observation is recorded.
+        let mut resources = owner.0.resources.lock().map_err(|_| Error::Storage)?;
+        let result = (|| {
+            let receipt = integration
+                .commit_plain_prepared(caller, &mut prepared)?
+                .ok_or(Error::Transition)?;
+            if !Arc::ptr_eq(&prepared.token, &receipt._owner)
+                || prepared.request.nonce != receipt.nonce
+                || prepared.request.request_hash != receipt.request_hash
+            {
+                return Err(Error::Corrupt);
+            }
+            resources.known_started = true;
+            Ok(())
+        })();
+        resources.preparing = !integration.store.connection.is_autocommit();
+        if resources.preparing {
+            resources.known_started = false;
+            return Err(Error::Busy);
+        }
+        drop(resources);
+        result?;
+        Ok(owner)
+    }
+    fn retain_prepared(
+        integration: &Integration,
+        caller: &Caller,
+        prepared: &mut PlainPrepared,
+        known_started: bool,
+    ) -> Result<Self> {
+        if dunce::canonicalize(integration.store.database_path()).map_err(|_| Error::Storage)?
+            != prepared.database
+            || prepared._control.is_none()
+            || prepared._credential.is_none()
         {
             return Err(Error::PermissionDenied);
         }
@@ -124,28 +195,14 @@ impl PlainOwner {
         {
             return Err(Error::PermissionDenied);
         }
-        let record = integration
-            .store
-            .agent_launches(&purpose.birth_flow_id)?
-            .into_iter()
-            .find(|record| record.nonce == committed.nonce)
-            .ok_or(Error::Transition)?;
-        if record.origin() != &prepared.origin.0
-            || record.request_hash != committed.request_hash
-            || record.ready.is_some()
-            || record.closed
-            || record.authorized
-            || record.revoked
-        {
-            return Err(Error::Conflict);
-        }
         // Reserve the owner registry before creating/binding a callback Scope;
         // a failed reservation must not strand a newly bound Scope.
         let mut owners = registry().lock().map_err(|_| Error::Storage)?;
         if owners.contains_key(&prepared.request.nonce) {
             return Err(Error::Conflict);
         }
-        let origin = Arc::new(prepared.origin);
+        // Metadata copy only; the original endpoint and credential move once.
+        let origin = Arc::new(LaunchOrigin(prepared.origin.0.clone()));
         let scope = Scope::new(prepared.request.nonce.clone())?;
         if let Err(error) = scope.bind(origin.clone()) {
             let _ = scope.discard_unbound();
@@ -153,13 +210,15 @@ impl PlainOwner {
         }
         let core = Arc::new(Core {
             origin,
-            request: prepared.request,
-            database: prepared.database,
+            request: prepared.request.clone(),
+            database: prepared.database.clone(),
             authority,
             scope,
             resources: Arc::new(Mutex::new(Resources {
-                control: prepared._control,
-                credential: Some(prepared._credential),
+                known_started,
+                preparing: !known_started,
+                control: prepared._control.take().ok_or(Error::Transition)?,
+                credential: prepared._credential.take(),
                 child: None,
                 io: None,
                 sent: false,
@@ -267,7 +326,8 @@ impl PlainOwner {
         self.database(integration)?;
         let pinned = PinnedLauncher::open(self.0.request.deployment.launcher())?;
         let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
-        if resources.spawn_attempted
+        if !resources.known_started
+            || resources.spawn_attempted
             || resources.retiring
             || resources.closed
             || resources.io.is_some()
@@ -504,6 +564,9 @@ impl PlainOwner {
             if resources.closed {
                 return Ok(());
             }
+            if resources.preparing {
+                return Err(Error::Busy);
+            }
             resources.retiring = true;
         }
         self.0.scope.seal()?;
@@ -558,6 +621,9 @@ impl PlainOwner {
             if resources.closed {
                 return Ok(());
             }
+            if resources.preparing {
+                return Err(Error::Busy);
+            }
             resources.retiring = true;
         }
         self.0.scope.seal()?;
@@ -580,13 +646,19 @@ impl PlainOwner {
         self.stop_origin()?;
         fence_result?;
         let accepted = self.0.accepted.lock().map_err(|_| Error::Storage)?.clone();
-        let already_closed = integration
+        let record = integration
             .store
             .agent_launches(&self.0.request.origin.birth_flow_id)?
             .into_iter()
-            .find(|record| record.nonce == self.0.request.nonce)
-            .ok_or(Error::Transition)?
-            .closed;
+            .find(|record| record.nonce == self.0.request.nonce);
+        let never_committed = record.is_none();
+        if never_committed {
+            let resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
+            if resources.known_started || resources.spawn_attempted || accepted.is_some() {
+                return Err(Error::Transition);
+            }
+        }
+        let already_closed = record.as_ref().is_some_and(|record| record.closed);
         if accepted.is_some() && !already_closed {
             self.record_owned(integration)?;
         }
@@ -624,14 +696,18 @@ impl PlainOwner {
                 .store
                 .agent_launches(&self.0.request.origin.birth_flow_id)?
                 .into_iter()
-                .find(|record| record.nonce == self.0.request.nonce)
-                .ok_or(Error::Transition)?;
-            if record.origin() != &self.0.origin.0 || drained.origin()?.0 != self.0.origin.0 {
+                .find(|record| record.nonce == self.0.request.nonce);
+            if record.is_none() != never_committed
+                || record
+                    .as_ref()
+                    .is_some_and(|record| record.origin() != &self.0.origin.0)
+                || drained.origin()?.0 != self.0.origin.0
+            {
                 return Err(Error::Corrupt);
             }
             let ready = record
-                .ready
                 .as_ref()
+                .and_then(|record| record.ready.as_ref())
                 .map(plain_protocol::StoredReady::plain)
                 .transpose()?
                 .cloned();
@@ -651,11 +727,13 @@ impl PlainOwner {
                 _drained: drained,
             });
         }
-        integration.store.close_plain_launch(
-            &self.0.authority,
-            &self.0.request.origin.birth_flow_id,
-            resources.proof.as_ref().ok_or(Error::Transition)?,
-        )?;
+        if !never_committed {
+            integration.store.close_plain_launch(
+                &self.0.authority,
+                &self.0.request.origin.birth_flow_id,
+                resources.proof.as_ref().ok_or(Error::Transition)?,
+            )?;
+        }
         self.0.scope.unregister()?;
         resources.closed = true;
         drop(resources.io.take());
@@ -672,6 +750,18 @@ impl PlainOwner {
     }
     pub(crate) fn scope(&self) -> Arc<Scope> {
         self.0.scope.clone()
+    }
+    pub(crate) fn ensure_started(&self) -> Result<()> {
+        let resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
+        if resources.known_started
+            && !resources.preparing
+            && !resources.retiring
+            && !resources.closed
+        {
+            Ok(())
+        } else {
+            Err(Error::PermissionDenied)
+        }
     }
     pub(crate) fn matches_controller(&self, integration: &Integration) -> Result<bool> {
         if dunce::canonicalize(integration.store.database_path()).map_err(|_| Error::Storage)?
@@ -731,6 +821,20 @@ impl PlainOwner {
             .as_ref()
             .map(|value| value.ready().native.pid)
             .ok_or(Error::Transition)
+    }
+    pub(crate) fn process_observation(&self) -> Result<serde_json::Value> {
+        let accepted = self.0.accepted.lock().map_err(|_| Error::Storage)?;
+        let ready = accepted.as_ref().ok_or(Error::Transition)?.ready();
+        Ok(serde_json::json!({
+            "pid": ready.native.pid,
+            "plain_launch": {
+                "version": 1,
+                "nonce": ready.nonce,
+                "protocol": ready.protocol,
+                "creation": ready.native.creation,
+                "purpose": ready.purpose,
+            }
+        }))
     }
     fn database(&self, integration: &Integration) -> Result<()> {
         if dunce::canonicalize(integration.store.database_path()).map_err(|_| Error::Storage)?

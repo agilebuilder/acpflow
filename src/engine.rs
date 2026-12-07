@@ -585,6 +585,8 @@ pub struct Engine {
     code_slots: Arc<tokio::sync::Semaphore>,
     code_startup: Arc<tokio::sync::Semaphore>,
     owned_code: Arc<owned_code::OwnedCode>,
+    #[cfg(all(windows, feature = "integration"))]
+    plain_custody_checkpoint: bool,
 }
 pub struct Outcome {
     pub id: String,
@@ -641,7 +643,44 @@ impl Engine {
             code_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             code_startup: Arc::new(tokio::sync::Semaphore::new(1)),
             owned_code: Arc::default(),
+            #[cfg(all(windows, feature = "integration"))]
+            plain_custody_checkpoint: false,
         }
+    }
+    /// Internal checkpoint only. Public marked admission remains gated.
+    #[cfg(all(windows, feature = "integration", test))]
+    pub(crate) fn with_plain_custody_checkpoint(mut self) -> Self {
+        self.plain_custody_checkpoint = true;
+        self
+    }
+    #[cfg(all(windows, feature = "integration"))]
+    fn plain_integration(
+        &self,
+    ) -> Result<(
+        crate::integration::facade::Integration,
+        crate::integration::facade::Caller,
+    )> {
+        let (path, authority) = {
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            let authority = store
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .clone()
+                .ok_or(Error::PermissionDenied)?;
+            (store.database_path().to_owned(), authority)
+        };
+        let caller = crate::integration::facade::Caller {
+            installation: authority.installation.clone(),
+            principal: authority.principal.clone(),
+            session: authority.session.clone(),
+        };
+        let api = crate::integration::facade::Integration::open(&path)?;
+        *api.store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)? = Some(authority);
+        Ok((api, caller))
     }
     #[cfg(feature = "integration")]
     pub(crate) fn with_question_interactions(mut self) -> Self {
@@ -890,7 +929,12 @@ impl Engine {
             .plain_agent_custody
             .is_some()
         {
+            #[cfg(not(all(windows, feature = "integration")))]
             return Err(Error::PermissionDenied);
+            #[cfg(all(windows, feature = "integration"))]
+            if !self.plain_custody_checkpoint {
+                return Err(Error::PermissionDenied);
+            }
         }
         {
             let store = self.state.store.lock().unwrap();
@@ -907,7 +951,9 @@ impl Engine {
             if flow.status.terminal() {
                 self.close_terminal_descendants(id).await?;
                 self.close_terminal_code_episodes(id, &drive_lock).await?;
-                if flow.definition.agent_executor.is_some() {
+                if flow.definition.agent_executor.is_some()
+                    || flow.definition.plain_agent_custody.is_some()
+                {
                     self.pool.close_flow(id).await;
                     self.cleanup_native_records(id, false).await?;
                 }
@@ -2054,6 +2100,28 @@ impl Engine {
     async fn cleanup_native_records(&self, flow: &str, keep_cached: bool) -> Result<()> {
         let database = self.state.store.lock().unwrap().database_path().to_owned();
         let records = self.state.store.lock().unwrap().agent_launches(flow)?;
+        #[cfg(all(windows, feature = "integration"))]
+        if self
+            .state
+            .store
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .flow(flow)?
+            .definition
+            .plain_agent_custody
+            .is_some()
+        {
+            let mut preserved = std::collections::BTreeSet::new();
+            if keep_cached {
+                for record in &records {
+                    if self.pool.has_native(&record.nonce).await {
+                        preserved.insert(record.nonce.clone());
+                    }
+                }
+            }
+            let (mut api, _) = self.plain_integration()?;
+            api.retire_plain_agent_flow(flow, &preserved).await?;
+        }
         for record in records {
             if keep_cached && self.pool.has_native(&record.nonce).await {
                 continue;
@@ -2476,6 +2544,23 @@ impl Engine {
             return Err(crate::code::CodeError::IncompatibleExecutor.into());
         }
         let policy = flow.definition.execution_policy.clone();
+        #[cfg(all(windows, feature = "integration"))]
+        let plain_dispatch = if let Some(descriptor) = &flow.definition.plain_agent_custody {
+            // This internal vertical slice cannot silently dispatch unsupported
+            // fan-out/loop/recovery roles through the legacy host-command path.
+            if !self.plain_custody_checkpoint
+                || !descriptor.nodes.contains_key(&agent.id)
+                || !agent.secrets.is_empty()
+                || agent.fan_out.is_some()
+                || node.region_id.is_some()
+                || recovering
+            {
+                return Err(Error::PermissionDenied);
+            }
+            true
+        } else {
+            false
+        };
         let transport_permission = match (&agent.permission, &policy) {
             (crate::definition::Permission::AutoApprove, _) => {
                 crate::definition::Permission::AutoApprove
@@ -2626,7 +2711,28 @@ impl Engine {
         let started = tokio::time::Instant::now();
         let operation = async {
             let session = loop {
-                let spawned = if let Some(context) = &context {
+                #[cfg(all(windows, feature = "integration"))]
+                let plain = if plain_dispatch {
+                    let (mut api, caller) = self.plain_integration()?;
+                    Some(
+                        self.pool
+                            .get_or_spawn_plain(
+                                (&agent.runtime, &grant.affinity),
+                                &mut api,
+                                &caller,
+                                &node.id,
+                                sink.clone(),
+                            )
+                            .await,
+                    )
+                } else {
+                    None
+                };
+                #[cfg(not(all(windows, feature = "integration")))]
+                let plain: Option<Result<Arc<crate::acp::Session>>> = None;
+                let spawned = if let Some(result) = plain {
+                    result
+                } else if let Some(context) = &context {
                     self.pool
                         .get_or_spawn_injected(
                             (&agent.runtime, &grant.affinity),
@@ -2828,7 +2934,11 @@ impl Engine {
             Ok(envelope)
         }
         .await;
-        if context.is_some()
+        #[cfg(all(windows, feature = "integration"))]
+        let retained_plain = plain_dispatch;
+        #[cfg(not(all(windows, feature = "integration")))]
+        let retained_plain = false;
+        if (context.is_some() || retained_plain)
             && result
                 .as_ref()
                 .is_err_and(|error| !matches!(error, Error::AwaitingHuman))

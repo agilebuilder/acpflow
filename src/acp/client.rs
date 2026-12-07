@@ -341,6 +341,13 @@ async fn spawn_inner(
         Process::Plain(Box::new(command.spawn().map_err(|_| Error::Agent)?))
     };
     let pid = process.pid()?;
+    #[cfg(all(windows, feature = "integration"))]
+    if let Some(context) = &plain {
+        context.publish_spawn(&sink)?;
+    } else {
+        sink("process_spawned", json!({"pid":pid}))?;
+    }
+    #[cfg(not(all(windows, feature = "integration")))]
     sink("process_spawned", json!({"pid":pid}))?;
     #[cfg(target_os = "macos")]
     let privacy = process.privacy()?;

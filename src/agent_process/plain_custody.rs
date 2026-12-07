@@ -33,8 +33,8 @@ pub struct PlainPrepared {
     pub(super) database: PathBuf,
     pub(super) attempted: bool,
     pub(super) token: Arc<()>,
-    _control: Control,
-    _credential: credential::Guard,
+    _control: Option<Control>,
+    _credential: Option<credential::Guard>,
 }
 impl PlainPrepared {
     /// Windows pre-spawn resources only. Asset pinning, helper spawn, actual
@@ -56,8 +56,8 @@ impl PlainPrepared {
             database,
             attempted: false,
             token: Arc::new(()),
-            _control: control,
-            _credential: credential,
+            _control: Some(control),
+            _credential: Some(credential),
         })
     }
 }

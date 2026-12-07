@@ -26,7 +26,12 @@ struct Inner {
     entries: Mutex<BTreeMap<(String, String), Entry>>,
     capacity: usize,
     slots: Arc<tokio::sync::Semaphore>,
+    #[cfg(all(windows, feature = "integration"))]
+    plain_pending: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
 }
+#[cfg(all(windows, feature = "integration"))]
+#[path = "plain_pool.rs"]
+mod plain;
 #[derive(Clone)]
 pub struct Pool {
     inner: Arc<Inner>,
@@ -44,6 +49,8 @@ impl Pool {
             entries: Mutex::new(BTreeMap::new()),
             capacity,
             slots: Arc::new(tokio::sync::Semaphore::new(capacity)),
+            #[cfg(all(windows, feature = "integration"))]
+            plain_pending: std::sync::Mutex::default(),
         });
         let weak = Arc::downgrade(&inner);
         tokio::spawn(async move {
@@ -135,7 +142,21 @@ impl Pool {
         };
         let key = (key.0.to_string(), key.1.to_string());
         let mut entries = self.inner.entries.lock().await;
+        #[cfg(all(windows, feature = "integration"))]
+        if self
+            .inner
+            .plain_pending
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .contains(&key)
+        {
+            return Err(Error::Busy);
+        }
         if let Some(entry) = entries.get(&key) {
+            #[cfg(all(windows, feature = "integration"))]
+            if entry.session.plain_custody.is_some() {
+                return Err(Error::Conflict);
+            }
             if entry.fingerprint != fingerprint {
                 return Err(Error::Conflict);
             }
@@ -166,8 +187,21 @@ impl Pool {
                 old.session.close().await;
             }
         }
-        if entries.len() >= self.inner.capacity {
+        #[cfg(all(windows, feature = "integration"))]
+        let reserved = self
+            .inner
+            .plain_pending
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .len();
+        #[cfg(not(all(windows, feature = "integration")))]
+        let reserved = 0;
+        if entries.len() + reserved >= self.inner.capacity {
             let idle = entries.iter().find_map(|(k, e)| {
+                #[cfg(all(windows, feature = "integration"))]
+                if e.session.plain_custody.is_some() {
+                    return None;
+                }
                 if Arc::strong_count(&e.session) == 1 || e.session.claim_suspended_eviction() {
                     Some(k.clone())
                 } else {
@@ -238,8 +272,13 @@ impl Pool {
     }
     /// Remove one execution's connection and wait for its OS child to be reaped.
     pub(crate) async fn close_key(&self, key: (&str, &str)) {
-        let mut entries = self.inner.entries.lock().await;
-        if let Some(entry) = entries.remove(&(key.0.to_owned(), key.1.to_owned())) {
+        let entry = self
+            .inner
+            .entries
+            .lock()
+            .await
+            .remove(&(key.0.to_owned(), key.1.to_owned()));
+        if let Some(entry) = entry {
             entry.session.close().await;
         }
     }
@@ -250,16 +289,19 @@ impl Pool {
         })
     }
     pub(crate) async fn close_flow(&self, flow: &str) {
-        let mut entries = self.inner.entries.lock().await;
-        let keys = entries
-            .iter()
-            .filter(|(_, entry)| entry.flow_id.as_deref() == Some(flow))
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
-        for key in keys {
-            if let Some(entry) = entries.remove(&key) {
-                entry.session.close().await;
-            }
+        let removed = {
+            let mut entries = self.inner.entries.lock().await;
+            let keys = entries
+                .iter()
+                .filter(|(_, entry)| entry.flow_id.as_deref() == Some(flow))
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            keys.into_iter()
+                .filter_map(|key| entries.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        for entry in removed {
+            entry.session.close().await;
         }
     }
     pub async fn reap_idle(&self) {
@@ -279,19 +321,23 @@ impl Pool {
     }
 }
 async fn reap(inner: &Inner, all: bool) {
-    let mut entries = inner.entries.lock().await;
-    let keys: Vec<_> = entries
-        .iter()
-        .filter(|(_, e)| {
-            all || (!e.session.healthy())
-                || (e.session.idle_expired()
-                    && (Arc::strong_count(&e.session) == 1 || e.session.claim_suspended_eviction()))
-        })
-        .map(|(k, _)| k.clone())
-        .collect();
-    for key in keys {
-        if let Some(entry) = entries.remove(&key) {
-            entry.session.close().await;
-        }
+    let removed = {
+        let mut entries = inner.entries.lock().await;
+        let keys: Vec<_> = entries
+            .iter()
+            .filter(|(_, e)| {
+                all || (!e.session.healthy())
+                    || (e.session.idle_expired()
+                        && (Arc::strong_count(&e.session) == 1
+                            || e.session.claim_suspended_eviction()))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| entries.remove(&key))
+            .collect::<Vec<_>>()
+    };
+    for entry in removed {
+        entry.session.close().await;
     }
 }

@@ -1,4 +1,6 @@
 //! Independent real ACP wire tests; no demo/parser/root-test reuse or provider calls.
+#[path = "m3_plain_engine_independent.rs"]
+mod engine;
 use super::*;
 use crate::{
     acp::{EventSink, Session, SessionReady},

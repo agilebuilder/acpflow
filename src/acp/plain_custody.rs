@@ -49,19 +49,84 @@ pub(crate) struct Context {
     sink: EventSink,
     retiring: AtomicBool,
     closed: AtomicBool,
-    exit_attempted: AtomicBool,
+    observations: Mutex<(bool, bool)>,
 }
 fn registry() -> &'static Mutex<BTreeMap<String, Arc<Context>>> {
     static VALUE: OnceLock<Mutex<BTreeMap<String, Arc<Context>>>> = OnceLock::new();
     VALUE.get_or_init(Mutex::default)
 }
 impl Context {
+    pub(crate) fn publish_spawn(&self, sink: &EventSink) -> Result<()> {
+        let mut observations = self.observations.lock().map_err(|_| Error::Storage)?;
+        if observations.0
+            || self.retiring.load(Ordering::Acquire)
+            || self.closed.load(Ordering::Acquire)
+        {
+            return Err(Error::AgentCancelled);
+        }
+        sink("process_spawned", self.owner.process_observation()?)?;
+        observations.0 = true;
+        Ok(())
+    }
+    pub(crate) fn validate_cached(
+        &self,
+        integration: &Integration,
+        caller: &Caller,
+        physical_node: &str,
+    ) -> Result<()> {
+        // A read-only metadata preview is not the live controller capability.
+        // Serialize this admission check with revocation, as on fresh launch.
+        let _gate = self
+            .write_fence
+            .authority
+            .callback_gate
+            .lock()
+            .map_err(|_| Error::Storage)?;
+        if !self.write_fence.authority.live.load(Ordering::Acquire) {
+            return Err(Error::PermissionDenied);
+        }
+        let operation = self
+            .write_fence
+            .authority
+            .lock
+            .lock()
+            .map_err(|_| Error::Storage)?;
+        if !operation.as_ref().is_some_and(|lock| {
+            lock.proves(
+                integration.store.database_path(),
+                &self.write_fence.authority.operation,
+            )
+        }) {
+            return Err(Error::PermissionDenied);
+        }
+        let request = self.owner.request();
+        if physical_node != request.origin.physical_node_id
+            || !self.owner.matches_controller(integration)?
+            || self.retiring.load(Ordering::Acquire)
+            || self.closed.load(Ordering::Acquire)
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let metadata = integration.plain_request_metadata(
+            caller,
+            &request.origin.operation_id,
+            physical_node,
+            &self.nonce,
+        )?;
+        if crate::event::canonical_encode(metadata.wire_metadata())?
+            != crate::event::canonical_encode(request)?
+        {
+            return Err(Error::Conflict);
+        }
+        self.scope.while_open(|| Ok(()))
+    }
     fn register(
         integration: &Integration,
         caller: &Caller,
         owner: Arc<PlainOwner>,
         sink: EventSink,
     ) -> Result<Arc<Self>> {
+        owner.ensure_started()?;
         if !owner.matches_controller(integration)? {
             return Err(Error::PermissionDenied);
         }
@@ -139,7 +204,7 @@ impl Context {
             sink,
             retiring: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            exit_attempted: AtomicBool::new(false),
+            observations: Mutex::new((false, false)),
         });
         let mut retained = registry().lock().map_err(|_| Error::Storage)?;
         if retained.contains_key(&context.nonce) {
@@ -242,7 +307,7 @@ impl Context {
         }
         Ok(())
     }
-    async fn retire(&self, integration: &mut Integration) -> Result<()> {
+    pub(crate) async fn retire(&self, integration: &mut Integration) -> Result<()> {
         if !self.owner.matches_controller(integration)? {
             return Err(Error::PermissionDenied);
         }
@@ -254,10 +319,19 @@ impl Context {
         // Unused leased endpoints must die before asking Scope for a receipt.
         self.streams.lock().map_err(|_| Error::Storage)?.take();
         self.owner.retire_origin(integration).await?;
-        if let Some(diagnostic) = self.diagnostic.lock().map_err(|_| Error::Storage)?.as_ref()
-            && !self.exit_attempted.swap(true, Ordering::AcqRel)
         {
-            super::client::emit_exit(true, self.owner.pid()?, diagnostic, &self.sink);
+            let mut observations = self.observations.lock().map_err(|_| Error::Storage)?;
+            if observations.0 && !observations.1 {
+                let mut payload = self.owner.process_observation()?;
+                if let Some(diagnostic) =
+                    self.diagnostic.lock().map_err(|_| Error::Storage)?.as_ref()
+                    && let Ok(diagnostic) = diagnostic.payload()
+                {
+                    payload["connection_diagnostic"] = diagnostic;
+                }
+                observations.1 = true;
+                let _ = (self.sink)("process_exit", payload);
+            }
         }
         registry()
             .lock()
@@ -298,8 +372,30 @@ impl Integration {
     /// Includes initialization cancelled before return and sessions never pooled.
     /// This is a result-bearing cleanup, not an operation-wide quarantine.
     pub async fn retire_plain_agent_connections(&mut self) -> Result<()> {
+        self.retire_plain_matching(None, &std::collections::BTreeSet::new())
+            .await
+    }
+    pub(crate) async fn retire_plain_agent_flow(
+        &mut self,
+        flow: &str,
+        preserved: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        self.retire_plain_matching(Some(flow), preserved).await
+    }
+    async fn retire_plain_matching(
+        &mut self,
+        flow: Option<&str>,
+        preserved: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
         // Validate the private controller capability even when no contexts exist.
-        let owners = PlainOwner::retained(self)?;
+        let selected = |owner: &PlainOwner| {
+            flow.is_none_or(|flow| owner.request().origin.birth_flow_id == flow)
+                && !preserved.contains(&owner.request().nonce)
+        };
+        let owners = PlainOwner::retained(self)?
+            .into_iter()
+            .filter(|owner| selected(owner))
+            .collect::<Vec<_>>();
         let all = registry()
             .lock()
             .map_err(|_| Error::Storage)?
@@ -308,7 +404,7 @@ impl Integration {
             .collect::<Vec<_>>();
         let mut contexts = Vec::new();
         for context in all {
-            if context.owner.matches_controller(self)? {
+            if selected(&context.owner) && context.owner.matches_controller(self)? {
                 contexts.push(context);
             }
         }
