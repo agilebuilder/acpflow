@@ -105,7 +105,7 @@ With `integration` on Windows, `agent_process::plain_custody::PlainPrepared`
 prepares an actual private controller endpoint and continuously held empty
 lifetime credential from checked request metadata. It does not open a Runtime,
 start a helper, read authentication or pin a launcher asset. Actual asset
-pinning remains mandatory before the later, still-disabled helper spawn.
+pinning is performed by the separate helper owner below before helper spawn.
 
 A trusted Rust host with the real connection-private driver Authority may call
 `Integration::commit_plain_prepared`. This is a staging API, not a runnable
@@ -148,11 +148,15 @@ credential, purpose and Job membership/limits. Only that path creates sealed
 This helper stage cannot launch a Runtime or consume an authorization payload.
 Original secret helpers and transports keep their separate protocol and types.
 
-`retire` seals callbacks and fences the driver, retires the exact owned helper,
-and requires actual Job exit, exclusive empty-credential vacancy and callback
+Ready acceptance retains a non-inheritable handle to the original authenticated
+Job. `retire` seals callbacks and fences the driver, terminates that exact Job,
+and requires its ActiveProcesses count to reach zero, the owned helper to exit,
+exclusive empty-credential vacancy and callback
 drain before writing Closed. Its proof stays held across the exact cleanup
-transaction and uncertain-outcome readback. Callback drain has a30-second bound;
-a timeout retains the owner and outstanding responsibility. Dropping the caller
+transaction and uncertain-outcome readback. Callback drain and subsequent
+asynchronous helper/tree polling each have a30-second bound; a timeout retains
+the owner and outstanding responsibility. No resource mutex is held while
+polling sleeps. Dropping the caller
 handle does not publish Closed: a process-private registry retains incurred
 resources until confirmed retirement. No registry/cache/child-join observation
 can substitute for the native proof. Actual business callbacks, Runtime/send,

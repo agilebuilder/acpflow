@@ -310,20 +310,47 @@ impl PlainOwner {
             tokio::time::timeout(std::time::Duration::from_secs(30), self.0.scope.drain())
                 .await
                 .map_err(|_| Error::Busy)??;
-        let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
-        resources.control.revoke()?;
-        if let Some(child) = &mut resources.child {
-            // The authenticated private endpoint has been revoked. This exact
-            // owned child handle may be killed too; a reused PID/name is never
-            // accepted as process-kill authority.
-            if child.try_wait().map_err(|_| Error::Storage)?.is_none()
-                && child.kill().is_err()
-                && child.try_wait().map_err(|_| Error::Storage)?.is_none()
-            {
-                return Err(Error::Storage);
+        {
+            let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
+            resources.control.revoke()?;
+            if let Some(accepted) = &accepted {
+                accepted.checked.terminate_tree()?;
+            } else if let Some(child) = &mut resources.child {
+                // The authenticated private endpoint has been revoked. This exact
+                // owned child handle may be killed too; a reused PID/name is never
+                // accepted as process-kill authority.
+                if child.try_wait().map_err(|_| Error::Storage)?.is_none()
+                    && child.kill().is_err()
+                    && child.try_wait().map_err(|_| Error::Storage)?.is_none()
+                {
+                    return Err(Error::Storage);
+                }
             }
-            child.wait().map_err(|_| Error::Storage)?;
         }
+        // Never block a Tokio worker in Child::wait or hold the resource mutex
+        // across an await. Retain the owner/proofs on any timeout or query error.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let child_exited = {
+                let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
+                match resources.child.as_mut() {
+                    Some(child) => child.try_wait().map_err(|_| Error::Storage)?.is_some(),
+                    None => true,
+                }
+            };
+            let tree_empty = match &accepted {
+                Some(accepted) => accepted.checked.tree_empty()?,
+                None => true, // Before authenticated Ready, no Runtime is sent.
+            };
+            if child_exited && tree_empty {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Busy);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
         drop(resources.credential.take());
         if resources.proof.is_none() {
             let record = integration
@@ -343,7 +370,10 @@ impl PlainOwner {
                 .cloned();
             let vacancy = credential::vacant(&self.0.database, &self.0.request.nonce)?;
             if windows_control::credential_identity(&vacancy.file)? != self.0.origin.0.credential
-                || !windows_control::confirm_plain_exit(&self.0.origin, ready.as_ref())?
+                || match &accepted {
+                    Some(accepted) => !accepted.checked.tree_empty()?,
+                    None => !windows_control::confirm_plain_exit(&self.0.origin, ready.as_ref())?,
+                }
             {
                 return Err(Error::Busy);
             }

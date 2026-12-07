@@ -15,6 +15,10 @@ use windows_sys::Win32::{
 
 const IO_TIMEOUT_MS: u32 = 30_000;
 const JOB_QUERY: u32 = 4;
+#[cfg(all(test, feature = "integration"))]
+#[path = "../../tests/support/m3_plain_original_job_independent.rs"]
+mod original_job_independent;
+
 fn checked(value: i32) -> std::io::Result<()> {
     if value == 0 {
         Err(std::io::Error::last_os_error())
@@ -383,6 +387,25 @@ pub(super) struct CheckedPlainReady {
     pub(super) controller_pid: u32,
     pub(super) controller_creation: String,
     _process: OwnedHandle,
+    // Continuous identity witness, not a later lookup by the reusable Job name.
+    job: OwnedHandle,
+}
+#[cfg(feature = "integration")]
+impl CheckedPlainReady {
+    pub(super) fn terminate_tree(&self) -> Result<()> {
+        if job_empty(&self.job)? {
+            return Ok(());
+        }
+        // This is the same object on which membership and limits were checked.
+        if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
+            return Err(Error::Storage);
+        }
+        Ok(())
+    }
+
+    pub(super) fn tree_empty(&self) -> Result<bool> {
+        job_empty(&self.job)
+    }
 }
 #[cfg(feature = "integration")]
 impl Control {
@@ -435,7 +458,14 @@ impl Control {
         {
             return Err(Error::Corrupt);
         }
-        let job = named_job(&self.nonce)?.ok_or(Error::Corrupt)?;
+        // Request terminate rights only for the purpose-separated live owner.
+        // The handle is non-inheritable and retained after authentication.
+        let name = wide(&format!("Global\\acpflow-agent-{}", self.nonce));
+        let handle = unsafe { OpenJobObjectW(JOB_QUERY | 0x8, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(Error::Storage);
+        }
+        let job = unsafe { OwnedHandle::from_raw_handle(handle) };
         let mut member = 0;
         if unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut member) } == 0
             || member == 0
@@ -466,6 +496,7 @@ impl Control {
             controller_pid: unsafe { GetCurrentProcessId() },
             controller_creation: process_creation(unsafe { GetCurrentProcess() })?,
             _process: process,
+            job,
         })
     }
 }

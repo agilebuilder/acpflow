@@ -234,7 +234,8 @@ pub(super) fn run_plain(nonce: &str, parent: u32) -> Result<()> {
     };
     ready.write_frame(&mut control)?;
     // No plain Authorized/send stage exists yet. EOF or any attempted grant
-    // exits this trusted helper and drops its last kill-on-close Job handle.
+    // exits this trusted helper. A qualified controller may retain the original
+    // Job handle and must explicitly terminate/confirm it during retirement.
     let mut byte = [0u8; 1];
     let _ = control.read(&mut byte);
     Err(Error::Transition)
