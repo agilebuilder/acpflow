@@ -134,6 +134,8 @@ pub struct Control {
     identity: Option<Ready>,
     #[cfg(feature = "integration")]
     plain: bool,
+    #[cfg(feature = "integration")]
+    plain_ready: Option<plain_protocol::PlainReady>,
 }
 impl Control {
     pub fn new(nonce: &str) -> Result<Self> {
@@ -169,6 +171,8 @@ impl Control {
             identity: None,
             #[cfg(feature = "integration")]
             plain: false,
+            #[cfg(feature = "integration")]
+            plain_ready: None,
         })
     }
     /// Sample metadata before helper creation. The trusted caller must supply
@@ -392,6 +396,13 @@ pub(super) struct CheckedPlainReady {
 }
 #[cfg(feature = "integration")]
 impl CheckedPlainReady {
+    pub(super) fn helper_alive(&self) -> Result<bool> {
+        match unsafe { WaitForSingleObject(self._process.as_raw_handle(), 0) } {
+            WAIT_TIMEOUT => Ok(true),
+            WAIT_OBJECT_0 => Ok(false),
+            _ => Err(Error::Storage),
+        }
+    }
     pub(super) fn terminate_tree(&self) -> Result<()> {
         if job_empty(&self.job)? {
             return Ok(());
@@ -442,7 +453,13 @@ impl Control {
         {
             return Err(Error::Corrupt);
         }
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, actual) };
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                actual,
+            )
+        };
         if handle.is_null() {
             return Err(Error::Storage);
         }
@@ -491,6 +508,7 @@ impl Control {
         {
             return Err(Error::Corrupt);
         }
+        self.plain_ready = Some(ready.clone());
         Ok(CheckedPlainReady {
             ready,
             controller_pid: unsafe { GetCurrentProcessId() },
@@ -498,6 +516,61 @@ impl Control {
             _process: process,
             job,
         })
+    }
+
+    pub(super) fn prepare_plain_send(
+        &self,
+        permit: &super::plain_custody::PlainLaunchPermit,
+        payload: &plain_protocol::PlainAuthorization,
+    ) -> Result<()> {
+        payload.validate()?;
+        if !self.plain
+            || self.authorized
+            || self.sending
+            || self.plain_ready.as_ref() != Some(permit.accepted.ready())
+            || payload.nonce != self.nonce
+            || payload.origin != permit.accepted.ready().purpose
+            || payload.request_hash != permit.request_hash
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub(super) fn mark_plain_sending(&mut self) -> Result<()> {
+        if !self.plain || self.plain_ready.is_none() || self.authorized || self.sending {
+            return Err(Error::Transition);
+        }
+        self.sending = true;
+        Ok(())
+    }
+    pub(super) fn send_plain(
+        &mut self,
+        payload: &plain_protocol::PlainAuthorization,
+        committed: super::plain_custody::PlainSendingCommitted,
+    ) -> Result<()> {
+        if !self.plain
+            || !self.sending
+            || self.authorized
+            || self.plain_ready.as_ref() != Some(committed.accepted.ready())
+            || payload.request_hash != committed.request_hash
+            || payload.nonce != self.nonce
+            || payload.origin != committed.accepted.ready().purpose
+        {
+            return Err(Error::Conflict);
+        }
+        // A partial write is a consumed send, never a reusable capability.
+        self.authorized = true;
+        payload.write_frame(&mut self.pipe)
+    }
+    #[cfg(test)]
+    pub(super) fn write_invalid_plain_frame_for_test(
+        &mut self,
+        value: &serde_json::Value,
+    ) -> Result<()> {
+        if !self.plain || self.plain_ready.is_none() || self.sending || self.authorized {
+            return Err(Error::Transition);
+        }
+        write_frame(&mut self.pipe, value)
     }
 }
 

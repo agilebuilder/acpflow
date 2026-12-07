@@ -189,12 +189,12 @@ pub(super) fn run(nonce: &str, parent: u32) -> Result<()> {
     job.terminate()
 }
 
-/// Plain pre-authorization stage. Every path retains the inherited credential
-/// and kill-on-close Job. This stage deliberately cannot launch any Runtime.
+/// Separate plain payload, inherited authentication environment and native Job.
+/// Natural Runtime exit preserves custody until explicit control retirement.
 #[cfg(feature = "integration")]
 pub(super) fn run_plain(nonce: &str, parent: u32) -> Result<()> {
     let (_credential, volume, index) = credential()?;
-    let _job = Job::enter(nonce)?;
+    let job = Arc::new(Job::enter(nonce)?);
     let endpoint = format!("\\\\.\\pipe\\acpflow-agent-{nonce}");
     let mut control = io(OpenOptions::new()
         .read(true)
@@ -233,10 +233,53 @@ pub(super) fn run_plain(nonce: &str, parent: u32) -> Result<()> {
         },
     };
     ready.write_frame(&mut control)?;
-    // No plain Authorized/send stage exists yet. EOF or any attempted grant
-    // exits this trusted helper. A qualified controller may retain the original
-    // Job handle and must explicitly terminate/confirm it during retirement.
-    let mut byte = [0u8; 1];
-    let _ = control.read(&mut byte);
-    Err(Error::Transition)
+    let payload = match plain_protocol::PlainAuthorization::read_frame(&mut control) {
+        Ok(payload) => payload,
+        Err(_) => job.terminate(),
+    };
+    if payload.protocol != ready.protocol
+        || payload.nonce != ready.nonce
+        || payload.origin != ready.purpose
+    {
+        job.terminate();
+    }
+    let monitor_job = job.clone();
+    let monitor = std::thread::Builder::new()
+        .name("plain-agent-owner-liveness".into())
+        .spawn(move || {
+            let mut byte = [0u8; 1];
+            let _ = control.read(&mut byte);
+            // EOF, error and any unsolicited data revoke the original tree,
+            // even while the controller retains a second handle to this Job.
+            monitor_job.terminate();
+        })
+        .map_err(|_| Error::Storage)?;
+    let mut command = Command::new(&payload.execution_runtime.command);
+    command
+        .args(&payload.execution_runtime.args)
+        .current_dir(&payload.execution_workspace)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => job.terminate(),
+    };
+    drop(command);
+    // The verified helper belongs to this original Job; neither the Job nor
+    // CreateProcess permits breakaway. Kernel inheritance contains the Runtime
+    // at creation, before its first instruction. Do not infer failed custody
+    // from a post-spawn membership query racing a Runtime's natural exit.
+    drop(payload);
+    if child.wait().is_err() {
+        job.terminate();
+    }
+    // The completed Runtime handle is no longer a custody witness. Release it
+    // before parking; helper/credential/original Job remain continuously held.
+    drop(child);
+    // Do not close the credential/Job on natural Runtime completion. The
+    // control monitor owns explicit retirement; join cannot release custody.
+    let _ = monitor.join();
+    job.terminate()
 }

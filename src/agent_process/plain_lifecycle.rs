@@ -30,7 +30,6 @@ impl PlainFact<'_> {
                     || birth != record.origin.parent_creation
                     || record.closed
                     || record.revoked
-                    || record.authorized
                 {
                     return Err(Error::Corrupt);
                 }
@@ -41,6 +40,11 @@ impl PlainFact<'_> {
                     .transpose()?;
                 if previous.is_some_and(|old| old != ready) {
                     return Err(Error::Conflict);
+                }
+                // Already-owned custody remains recordable during retirement
+                // after authorization. Never manufacture a first Own afterward.
+                if record.authorized && previous.is_none() {
+                    return Err(Error::Corrupt);
                 }
                 Ok((
                     previous.is_some(),

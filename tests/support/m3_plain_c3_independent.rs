@@ -1,5 +1,8 @@
 //! Independent Windows helper-only native oracle. Authored, not executed here.
 //! One serial fail-first batch; external executor watchdog is mandatory.
+#[path = "m3_plain_c41_independent.rs"]
+mod c41;
+
 use super::*;
 use crate::agent_process::{
     credential,

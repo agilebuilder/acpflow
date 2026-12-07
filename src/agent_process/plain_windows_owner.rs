@@ -1,6 +1,6 @@
 //! Resource ownership for the separate plain helper. Registry entries retain
 //! incurred obligations; neither registry emptiness nor Drop is a Close proof.
-use super::{PlainPrepared, PlainStartedCommitted};
+use super::{PlainLaunchPermit, PlainPrepared, PlainStartedCommitted};
 use crate::{
     Error, Result,
     acp::callback_scope::{Drained, Scope},
@@ -28,6 +28,8 @@ struct Resources {
     child: Option<Child>,
     launcher: Option<PinnedLauncher>,
     spawn_attempted: bool,
+    authorization_attempted: bool,
+    send_attempted: bool,
     retiring: bool,
     closed: bool,
     proof: Option<PlainCleanupReceipt>,
@@ -80,7 +82,7 @@ impl PlainCleanupReceipt {
         self._drained.kind()
     }
 }
-/// Explicit trusted Rust helper lifecycle. This stage has no Runtime/send API.
+/// Trusted Rust custody lifecycle, separate from public Engine admission.
 pub struct PlainOwner(Arc<Core>);
 impl PlainOwner {
     pub fn adopt(
@@ -154,6 +156,8 @@ impl PlainOwner {
                 child: None,
                 launcher: None,
                 spawn_attempted: false,
+                authorization_attempted: false,
+                send_attempted: false,
                 retiring: false,
                 closed: false,
                 proof: None,
@@ -271,6 +275,115 @@ impl PlainOwner {
             &self.0.request.origin.birth_flow_id,
             &accepted,
         )
+    }
+    /// Issue at most one fresh known-commit permission for this actual owner.
+    /// Any failed or uncertain attempt remains consumed; retain and retire it.
+    pub fn authorize(
+        &self,
+        integration: &mut Integration,
+        caller: &Caller,
+    ) -> Result<Option<PlainLaunchPermit>> {
+        self.database(integration)?;
+        let accepted = self
+            .0
+            .accepted
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone()
+            .ok_or(Error::Transition)?;
+        let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
+        if resources.retiring || resources.closed {
+            return Err(Error::Transition);
+        }
+        if resources.authorization_attempted {
+            return Ok(None);
+        }
+        resources.authorization_attempted = true;
+        if !accepted.checked.helper_alive()? || accepted.checked.tree_empty()? {
+            return Err(Error::AgentCancelled);
+        }
+        integration.store.authorize_plain_launch(
+            &self.0.authority,
+            caller,
+            accepted,
+            &self.0.request.request_hash,
+            || self.0.scope.while_open(|| Ok(())),
+        )
+    }
+    /// Consume this owner's permission; private IPC follows only a fresh final
+    /// committed Sending gate. No caller-supplied replacement payload is used.
+    pub fn send(
+        &self,
+        integration: &Integration,
+        caller: &Caller,
+        permit: PlainLaunchPermit,
+    ) -> Result<()> {
+        self.database(integration)?;
+        let accepted = self
+            .0
+            .accepted
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone()
+            .ok_or(Error::Transition)?;
+        let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
+        if resources.retiring || resources.closed || resources.send_attempted {
+            return Err(Error::Transition);
+        }
+        resources.send_attempted = true;
+        if !Arc::ptr_eq(&accepted, &permit.accepted)
+            || permit.request_hash != self.0.request.request_hash
+        {
+            return Err(Error::Conflict);
+        }
+        if !accepted.checked.helper_alive()? || accepted.checked.tree_empty()? {
+            return Err(Error::AgentCancelled);
+        }
+        resources
+            .control
+            .prepare_plain_send(&permit, &self.0.request)?;
+        let committed = integration.store.with_plain_send_authority(
+            &self.0.authority,
+            caller,
+            &permit,
+            || {
+                self.0
+                    .scope
+                    .while_open(|| resources.control.mark_plain_sending())
+            },
+        )?;
+        resources.control.send_plain(&self.0.request, committed)
+    }
+    #[cfg(test)]
+    pub(crate) fn seal_scope_for_test(&self) -> Result<()> {
+        self.0.scope.seal()
+    }
+    #[cfg(test)]
+    pub(crate) fn disconnect_for_test(&self) -> Result<()> {
+        self.0
+            .resources
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .control
+            .revoke()
+    }
+    #[cfg(test)]
+    pub(crate) fn write_invalid_frame_for_test(&self, value: &serde_json::Value) -> Result<()> {
+        let bytes = serde_json::to_vec(value).map_err(|_| Error::Corrupt)?;
+        // This negative-test seam cannot send a valid matching authorization.
+        if plain_protocol::PlainAuthorization::parse(&bytes).is_ok_and(|request| {
+            request.origin == self.0.request.origin
+                && request.nonce == self.0.request.nonce
+                && request.protocol == self.0.request.protocol
+        }) {
+            return Err(Error::PermissionDenied);
+        }
+        self.0
+            .resources
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .control
+            .write_invalid_plain_frame_for_test(value)
     }
     /// Fence admission, retire the exact child/tree and persist only typed
     /// cleanup. A failed/unknown write keeps its proof in the retained owner.

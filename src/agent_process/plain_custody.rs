@@ -12,6 +12,17 @@ mod owner;
 pub(crate) use owner::PlainCleanupReceipt;
 pub use owner::{PlainAccepted, PlainOwner};
 
+/// One fresh committed authorization bound to actual live native custody.
+/// Parsing/readback cannot construct it; consuming it never authorizes twice.
+pub struct PlainLaunchPermit {
+    pub(in crate::agent_process) accepted: Arc<PlainAccepted>,
+    pub(in crate::agent_process) request_hash: String,
+}
+pub(crate) struct PlainSendingCommitted {
+    pub(in crate::agent_process) accepted: Arc<PlainAccepted>,
+    pub(in crate::agent_process) request_hash: String,
+}
+
 /// Actual private endpoint and continuously held empty lifetime credential.
 /// The endpoint cannot receive a helper or authorize a payload through this API.
 /// Preparing resources is distinct from committing responsibility for them.

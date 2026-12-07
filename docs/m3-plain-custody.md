@@ -124,8 +124,9 @@ Plain Pending history is verified separately from current authorization. It
 remains readable after principal/session revocation, quiescing or cancellation;
 revoking permission does not erase an incurred responsibility. Dropping Prepared
 or observing Ready absence does not close the record. Windows Owned/Closed
-writes use the sealed native proof path below; Plain
-Authorized/send and durable Revoke remain refused. Public marked Start/dispatch, Detached and attach stay
+writes use the sealed native proof path below. The trusted owner provides the
+separate fresh Authorized/send staging methods below; durable Revoke remains
+refused for Windows. Public marked Start/dispatch, Detached and attach stay
 closed. Linux resource preparation, macOS authentication, real helper/native
 retirement and whole-family recovery require their separate actual evidence.
 
@@ -145,7 +146,8 @@ The distinct `--plain` helper mode runs inside its kill-on-close Job, exchanges
 closed Prepare/PlainReady frames and is authenticated by kernel peer, birth,
 credential, purpose and Job membership/limits. Only that path creates sealed
 `PlainAccepted`; `record_owned` persists custody without granting execution.
-This helper stage cannot launch a Runtime or consume an authorization payload.
+An unauthorised owner cannot launch a Runtime. The distinct plain payload is
+accepted only through the owner's fresh authorization and final send gates.
 Original secret helpers and transports keep their separate protocol and types.
 
 Ready acceptance retains a non-inheritable handle to the original authenticated
@@ -159,6 +161,32 @@ the owner and outstanding responsibility. No resource mutex is held while
 polling sleeps. Dropping the caller
 handle does not publish Closed: a process-private registry retains incurred
 resources until confirmed retirement. No registry/cache/child-join observation
-can substitute for the native proof. Actual business callbacks, Runtime/send,
+can substitute for the native proof. Actual business callbacks, ACP transport,
 Linux/Mac, family cleanup, active attach and cold/double-death recovery remain
 separate implementation and qualification gates.
+
+## Windows one-use Runtime staging
+
+After recording actual Owned, a trusted Rust host can call
+`PlainOwner::authorize` with the same current integration caller. It rechecks
+the live native helper and the actual operation lock, authority, frozen request,
+node/attempt and exact Ready under the callback gate and an immediate write
+transaction. Only a fresh known-success Authorize commit returns a sealed
+`PlainLaunchPermit`. A failed/uncertain attempt is consumed; neither duplicate
+calls nor historical readback recreate permission.
+
+`PlainOwner::send` consumes that owner's permit and rechecks current authority
+and state under a final immediate transaction. The short callback Scope mark
+performs no I/O. Only a known successful final commit precedes the private
+authorization frame. Failed or partial sends remain consumed and retained for
+explicit retirement; a caller cannot replace the frozen request payload.
+
+The helper validates the closed plain frame against its authenticated Prepare,
+then creates the frozen Runtime command/args/workspace in the original Job.
+Authentication is inherited through the existing environment; no Vault grant,
+secret value injection or environment clearing is used. Private control EOF,
+error or unsolicited bytes explicitly terminate the original Job. Natural
+Runtime exit keeps the helper, credential and Job alive until actual retirement.
+Current staging uses null stdio and is not an ACP/Engine execution endpoint.
+Owned asynchronous transport, callbacks, driver integration and all previously
+listed family/recovery/platform gates remain mandatory before marked execution.

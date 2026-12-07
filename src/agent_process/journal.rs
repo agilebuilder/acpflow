@@ -14,11 +14,18 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 #[cfg(all(feature = "integration", windows))]
+#[path = "plain_authorized.rs"]
+mod plain_authorized;
+#[cfg(all(feature = "integration", windows))]
 #[path = "plain_lifecycle.rs"]
 mod plain_lifecycle;
 #[cfg(all(feature = "integration", windows))]
 #[path = "plain_started.rs"]
 mod plain_started;
+#[cfg(all(feature = "integration", windows, test))]
+pub(crate) use plain_authorized::{
+    lose_plain_authorize_observation, lose_plain_sending_observation,
+};
 #[cfg(all(feature = "integration", windows))]
 pub(crate) use plain_lifecycle::PlainFact;
 #[cfg(all(feature = "integration", windows, test))]
@@ -293,7 +300,7 @@ impl TryFrom<LaunchRecordFields> for LaunchRecord {
                             || ready.protocol != super::plain_protocol::WINDOWS_PROTOCOL || ready.native.pid == value.origin.parent_pid,
                         Err(_) => true,
                     })
-                    || value.authorized
+                    || (value.authorized && value.ready.is_none())
                     || value.revoked
                     || (value.closed && (value.origin.linux.is_some() || value.origin.macos.is_some()))
             })
@@ -887,8 +894,41 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
             }
             Change::Authorize { nonce } => {
                 let record = records.get_mut(&nonce).ok_or(Error::Corrupt)?;
-                if record.purpose.is_some()
-                    || record.birth_node_id != node_id
+                if let Some(purpose) = &record.purpose {
+                    #[cfg(feature = "integration")]
+                    {
+                        let request = crate::integration::plain_history::request(
+                            connection, purpose, &nonce,
+                        )?;
+                        validate_plain_origin(&record.origin, &request)?;
+                        validate_plain_ready(
+                            record,
+                            record.ready.as_ref().ok_or(Error::Corrupt)?.plain()?,
+                        )?;
+                        if request.request_hash != record.request_hash
+                            || events.iter().any(|previous| {
+                                previous.seq < event.seq
+                                    && previous.flow_instance_id == purpose.root_flow_id
+                                    && matches!(
+                                        previous.kind.as_str(),
+                                        "IntegrationDriverQuiescing" | "IntegrationDriverDetached"
+                                    )
+                                    && previous.payload["operation_id"].as_str()
+                                        == Some(purpose.operation_id.as_str())
+                                    && previous.payload["controller_epoch"].as_u64()
+                                        == Some(purpose.controller_epoch)
+                            })
+                        {
+                            return Err(Error::Corrupt);
+                        }
+                    }
+                    #[cfg(not(feature = "integration"))]
+                    {
+                        let _ = purpose;
+                        return Err(Error::Corrupt);
+                    }
+                }
+                if record.birth_node_id != node_id
                     || record.ready.is_none()
                     || record.authorized
                     || record.revoked
