@@ -166,6 +166,15 @@ impl PlainIo {
             parent: Some((PlainParentWrite(input), PlainParentRead(output))),
         })
     }
+    /// Custody may accept only a complete, unused pair. Previously extracted
+    /// endpoints cannot be retroactively enrolled in callback/producer leases.
+    pub(super) fn check_pristine(&self) -> Result<()> {
+        self.ensure_open()?;
+        if self.child.is_none() || self.parent.is_none() {
+            return Err(Error::Transition);
+        }
+        Ok(())
+    }
     /// One-shot synchronous child stdin/read and stdout/write endpoints.
     pub fn take_child_stdio(&mut self) -> Result<(File, File)> {
         self.ensure_open()?;

@@ -267,6 +267,12 @@ pub(super) fn run_plain(nonce: &str, parent: u32) -> Result<()> {
         Err(_) => job.terminate(),
     };
     drop(command);
+    // Runtime already owns duplicated child stdio. Release the helper copies
+    // through their CRT owners, not borrowed Win32 handles. Fail closed before
+    // waiting/parking if either ownership table cannot be synchronized.
+    if release_plain_stdio(&_credential).is_err() {
+        job.terminate();
+    }
     // The verified helper belongs to this original Job; neither the Job nor
     // CreateProcess permits breakaway. Kernel inheritance contains the Runtime
     // at creation, before its first instruction. Do not infer failed custody
@@ -282,4 +288,76 @@ pub(super) fn run_plain(nonce: &str, parent: u32) -> Result<()> {
     // control monitor owns explicit retirement; join cannot release custody.
     let _ = monitor.join();
     job.terminate()
+}
+
+/// Redirect only the plain helper's own standard descriptors after inheritance.
+/// CRT owns fd0/fd1: closing GetStdHandle directly would leave stale CRT owners.
+#[cfg(feature = "integration")]
+fn release_plain_stdio(credential: &File) -> Result<()> {
+    use std::ffi::{c_char, c_int};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    // Resolve against the target's existing C runtime, never a second CRT.
+    unsafe extern "C" {
+        fn _get_osfhandle(fd: c_int) -> isize;
+        fn _open(path: *const c_char, flags: c_int, ...) -> c_int;
+        fn _dup2(source: c_int, destination: c_int) -> c_int;
+        fn _close(fd: c_int) -> c_int;
+    }
+    struct NullFd(c_int);
+    impl Drop for NullFd {
+        fn drop(&mut self) {
+            unsafe {
+                _close(self.0);
+            }
+        }
+    }
+    // No Rust stdio locks/readers/writers are created by the plain helper.
+    // Validate all aliases before replacing either descriptor. Never touch fd2.
+    let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    let error = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if input.is_null()
+        || output.is_null()
+        || input == INVALID_HANDLE_VALUE
+        || output == INVALID_HANDLE_VALUE
+        || input == output
+        || input == error
+        || output == error
+        || input == credential.as_raw_handle()
+        || output == credential.as_raw_handle()
+        || unsafe { _get_osfhandle(0) } != input as isize
+        || unsafe { _get_osfhandle(1) } != output as isize
+    {
+        return Err(Error::Corrupt);
+    }
+    // _O_RDWR | _O_BINARY | _O_NOINHERIT. No creation mode argument is used.
+    let fd = unsafe { _open(c"\\\\.\\NUL".as_ptr(), 0x0002 | 0x8000 | 0x0080) };
+    if fd < 0 {
+        return Err(Error::Storage);
+    }
+    let null = NullFd(fd);
+    if null.0 < 3 {
+        return Err(Error::Corrupt);
+    }
+    if unsafe { SetStdHandle(STD_INPUT_HANDLE, std::ptr::null_mut()) } == 0
+        || unsafe { SetStdHandle(STD_OUTPUT_HANDLE, std::ptr::null_mut()) } == 0
+        || unsafe { _dup2(null.0, 0) } != 0
+        || unsafe { _dup2(null.0, 1) } != 0
+    {
+        return Err(Error::Storage);
+    }
+    let input = unsafe { _get_osfhandle(0) };
+    let output = unsafe { _get_osfhandle(1) };
+    if input == -1
+        || input == -2
+        || output == -1
+        || output == -2
+        || unsafe { SetStdHandle(STD_INPUT_HANDLE, input as _) } == 0
+        || unsafe { SetStdHandle(STD_OUTPUT_HANDLE, output as _) } == 0
+    {
+        return Err(Error::Storage);
+    }
+    Ok(())
 }

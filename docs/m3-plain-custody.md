@@ -213,3 +213,23 @@ It is not wired into public marked execution or the ACP driver yet. Integrating
 these streams with Runtime custody, retained supervisor ownership and business
 callbacks requires complete execution evidence. All family/recovery/platform
 gates remain separate.
+
+## Retained transport staging
+
+Windows trusted-Rust start_with_io retains an explicitly prepared PlainIo in
+the same owner that claims and spawns the helper. Legacy start keeps null
+stdio; it cannot consume another call's reserved IO. take_transport requires
+fresh caller/controller/operation authority and successful known complete
+sending, and hands out each direction once. The private wrappers retain Scope
+leases until their inner endpoints are destroyed.
+
+Retirement seals/fences and revokes same-object IO/control/native custody
+before draining. A live wrapper prevents Closed, even after cancellation or
+shutdown; errors retain ownership. The separate plain helper redirects its own
+CRT stdin/stdout descriptors to NUL after Runtime inheritance, synchronizes
+Win32 standard handles, and terminates its original Job on failure. Credential
+stderr and control/Job custody remain held on natural Runtime exit.
+
+These transport APIs are not actual ACP session/Engine admission or recovery
+enablement. Their finite source/native qualification and final consumer
+integration are separate gates; no public marked route is opened here.

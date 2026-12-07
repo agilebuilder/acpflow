@@ -2,6 +2,8 @@
 //! One serial fail-first batch; external executor watchdog is mandatory.
 #[path = "m3_plain_c41_independent.rs"]
 mod c41;
+#[path = "m3_plain_c42_transport_independent.rs"]
+mod c42;
 
 use super::*;
 use crate::agent_process::{

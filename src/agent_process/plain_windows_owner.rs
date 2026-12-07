@@ -1,9 +1,12 @@
 //! Resource ownership for the separate plain helper. Registry entries retain
 //! incurred obligations; neither registry emptiness nor Drop is a Close proof.
-use super::{PlainLaunchPermit, PlainPrepared, PlainStartedCommitted};
+use super::{
+    PlainIo, PlainLaunchPermit, PlainParentRead, PlainParentWrite, PlainPrepared,
+    PlainStartedCommitted,
+};
 use crate::{
     Error, Result,
-    acp::callback_scope::{Drained, Scope},
+    acp::callback_scope::{Drained, Lease, Scope},
     agent_process::{
         self, LaunchOrigin, credential, plain_protocol, plain_windows_asset::PinnedLauncher,
         windows_control,
@@ -17,8 +20,10 @@ use std::{
     collections::BTreeMap,
     os::windows::process::CommandExt,
     path::PathBuf,
+    pin::Pin,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, OnceLock, atomic::Ordering},
+    task::{Context, Poll},
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -26,6 +31,8 @@ struct Resources {
     control: agent_process::Control,
     credential: Option<credential::Guard>,
     child: Option<Child>,
+    io: Option<PlainIo>,
+    sent: bool,
     launcher: Option<PinnedLauncher>,
     spawn_attempted: bool,
     authorization_attempted: bool,
@@ -154,6 +161,8 @@ impl PlainOwner {
                 control: prepared._control,
                 credential: Some(prepared._credential),
                 child: None,
+                io: None,
+                sent: false,
                 launcher: None,
                 spawn_attempted: false,
                 authorization_attempted: false,
@@ -168,14 +177,108 @@ impl PlainOwner {
         owners.insert(core.request.nonce.clone(), core.clone());
         Ok(Self(core))
     }
+    /// Retain both directions before creating the helper. This explicit path
+    /// never falls back to null stdio. A later failure retains IO and custody.
+    pub fn start_with_io(
+        &self,
+        integration: &Integration,
+        caller: &Caller,
+        io: PlainIo,
+    ) -> Result<Arc<PlainAccepted>> {
+        self.start_inner(integration, caller, Some(io))
+    }
+    /// One-use streams after actual successful sending. Each stream retains a
+    /// Scope lease until destroyed; cancellation alone cannot certify its exit.
+    pub fn take_transport(
+        &self,
+        integration: &Integration,
+        caller: &Caller,
+    ) -> Result<(PlainTransportWrite, PlainTransportRead)> {
+        self.database(integration)?;
+        let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
+        let _gate = self
+            .0
+            .authority
+            .callback_gate
+            .lock()
+            .map_err(|_| Error::Storage)?;
+        if !self.0.authority.live.load(Ordering::Acquire) {
+            return Err(Error::PermissionDenied);
+        }
+        let operation = self.0.authority.lock.lock().map_err(|_| Error::Storage)?;
+        if !operation.as_ref().is_some_and(|lock| {
+            lock.proves(
+                integration.store.database_path(),
+                &self.0.authority.operation,
+            )
+        }) {
+            return Err(Error::PermissionDenied);
+        }
+        integration.store.consistent_read(|store| {
+            crate::integration::plain_history::current(
+                &store.connection,
+                caller,
+                &self.0.request.origin,
+            )?;
+            if !store
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .as_ref()
+                .is_some_and(|authority| Arc::ptr_eq(authority, &self.0.authority))
+            {
+                return Err(Error::PermissionDenied);
+            }
+            Ok(())
+        })?;
+
+        if !resources.sent || resources.retiring || resources.closed {
+            return Err(Error::Transition);
+        }
+        let write_lease = self.0.scope.enter()?;
+        let read_lease = self.0.scope.enter()?;
+        let (write, read) = resources
+            .io
+            .as_mut()
+            .ok_or(Error::Transition)?
+            .take_parent_streams()?;
+        Ok((
+            PlainTransportWrite {
+                inner: write,
+                _lease: write_lease,
+            },
+            PlainTransportRead {
+                inner: read,
+                _lease: read_lease,
+            },
+        ))
+    }
     /// Create only the pinned trusted helper; no payload or third-party Runtime.
     /// Failure retains the owner and any child for explicit typed retirement.
     pub fn start(&self, integration: &Integration, caller: &Caller) -> Result<Arc<PlainAccepted>> {
+        self.start_inner(integration, caller, None)
+    }
+    fn start_inner(
+        &self,
+        integration: &Integration,
+        caller: &Caller,
+        io: Option<PlainIo>,
+    ) -> Result<Arc<PlainAccepted>> {
         self.database(integration)?;
         let pinned = PinnedLauncher::open(self.0.request.deployment.launcher())?;
         let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
-        if resources.spawn_attempted || resources.retiring || resources.closed {
+        if resources.spawn_attempted
+            || resources.retiring
+            || resources.closed
+            || resources.io.is_some()
+        {
             return Err(Error::Transition);
+        }
+        // Claim the mode and its endpoints under the same lock as spawn. A
+        // competing null start cannot borrow IO reserved by this invocation.
+        resources.io = io;
+        if let Some(io) = &resources.io {
+            io.check_pristine()?;
         }
         {
             let _gate = self
@@ -225,8 +328,6 @@ impl PlainOwner {
                     &std::process::id().to_string(),
                 ])
                 .current_dir(&self.0.request.execution_workspace)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
                 .stderr(Stdio::from(
                     resources
                         .credential
@@ -237,6 +338,14 @@ impl PlainOwner {
                         .map_err(|_| Error::Storage)?,
                 ))
                 .creation_flags(CREATE_NO_WINDOW);
+            if let Some(io) = resources.io.as_mut() {
+                let (input, output) = io.take_child_stdio()?;
+                command
+                    .stdin(Stdio::from(input))
+                    .stdout(Stdio::from(output));
+            } else {
+                command.stdin(Stdio::null()).stdout(Stdio::null());
+            }
             resources.spawn_attempted = true;
             resources.launcher = Some(pinned);
             let child = command.spawn().map_err(|_| Error::Storage)?;
@@ -352,7 +461,9 @@ impl PlainOwner {
                     .while_open(|| resources.control.mark_plain_sending())
             },
         )?;
-        resources.control.send_plain(&self.0.request, committed)
+        resources.control.send_plain(&self.0.request, committed)?;
+        resources.sent = true;
+        Ok(())
     }
     #[cfg(test)]
     pub(crate) fn seal_scope_for_test(&self) -> Result<()> {
@@ -419,13 +530,16 @@ impl PlainOwner {
         if accepted.is_some() && !already_closed {
             self.record_owned(integration)?;
         }
-        let drained =
-            tokio::time::timeout(std::time::Duration::from_secs(30), self.0.scope.drain())
-                .await
-                .map_err(|_| Error::Busy)??;
         {
             let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
-            resources.control.revoke()?;
+            // Stop blocked producers before asking their leases to drain.
+            // Keep all ownership on any error; Closed remains unavailable.
+            let io_result = resources
+                .io
+                .as_ref()
+                .map(|io| io.revoker().revoke())
+                .transpose();
+            let control_result = resources.control.revoke();
             if let Some(accepted) = &accepted {
                 accepted.checked.terminate_tree()?;
             } else if let Some(child) = &mut resources.child {
@@ -439,7 +553,13 @@ impl PlainOwner {
                     return Err(Error::Storage);
                 }
             }
+            control_result?;
+            io_result?;
         }
+        let drained =
+            tokio::time::timeout(std::time::Duration::from_secs(30), self.0.scope.drain())
+                .await
+                .map_err(|_| Error::Busy)??;
         // Never block a Tokio worker in Child::wait or hold the resource mutex
         // across an await. Retain the owner/proofs on any timeout or query error.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -504,6 +624,7 @@ impl PlainOwner {
         )?;
         self.0.scope.unregister()?;
         resources.closed = true;
+        drop(resources.io.take());
         drop(resources.launcher.take());
         drop(resources.proof.take());
         registry()
@@ -519,5 +640,40 @@ impl PlainOwner {
             return Err(Error::PermissionDenied);
         }
         Ok(())
+    }
+}
+
+/// Leased read endpoint. No inner-handle/lease extraction or cloning.
+pub struct PlainTransportRead {
+    inner: PlainParentRead,
+    _lease: Lease,
+}
+/// Leased write endpoint. Destruction, not shutdown, releases the producer.
+pub struct PlainTransportWrite {
+    inner: PlainParentWrite,
+    _lease: Lease,
+}
+impl tokio::io::AsyncRead for PlainTransportRead {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buffer)
+    }
+}
+impl tokio::io::AsyncWrite for PlainTransportWrite {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

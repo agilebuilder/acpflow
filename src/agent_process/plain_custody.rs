@@ -11,7 +11,7 @@ use std::{
 mod owner;
 pub use super::plain_windows_io::{PlainIo, PlainIoRevoker, PlainParentRead, PlainParentWrite};
 pub(crate) use owner::PlainCleanupReceipt;
-pub use owner::{PlainAccepted, PlainOwner};
+pub use owner::{PlainAccepted, PlainOwner, PlainTransportRead, PlainTransportWrite};
 
 /// One fresh committed authorization bound to actual live native custody.
 /// Parsing/readback cannot construct it; consuming it never authorizes twice.
