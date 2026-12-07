@@ -254,3 +254,31 @@ No local retirement publishes Detached or releases operation pins.
 Before waiting for callback/producer drain, actual stop is attempted even when
 an ordinary guard/Fence persistence error occurs. Missing durable authority or
 native proof still forbids Closed. Actual ACP/Engine admission remains gated.
+
+## Known-owner ACP connection
+
+Trusted Rust Integration.connect_plain_agent accepts a real Arc<PlainOwner>
+adopted from a known Started receipt, actual Caller, EventSink and shared slot
+semaphore. It derives the frozen configuration, registers a separate retained
+PlainContext before its first await, performs native start/own/authorize/send,
+and connects the official ACP client through the leased overlapped endpoints.
+Callback Scope and the integration filesystem write fence exist before any
+initialize callback. Question advertisement uses actual declared authority.
+
+Plain SessionReady carries the actual nonce, tagged Ready and matching
+purpose/descriptor/snapshot/birth/physical attempt; a legacy missing nonce is
+refused. Current controller epoch/guard are checked on writes; replay uses the
+historical event-prefix record, preserving history after retirement. Unqualified
+role transfer is refused rather than accepted by equal Runtime names.
+
+Session.close requests actual stop and joins the retained protocol worker, but
+is not a native Closed receipt. Integration.retire_plain_agent_connections is
+the result-bearing same-controller cleanup, including failed initialization,
+dropped readiness futures, never-pooled contexts and early adopted owners. It
+does not quarantine an operation by itself. Caller cancellation/timeouts retain
+worker handles and proof; no failed supervisor is bypassed by direct retirement.
+Process-exit diagnostics follow actual typed closure only.
+
+This is a known-adopted-owner ACP interface, not public marked Engine admission.
+Upstream unknown Started ownership, actual Pool/Engine integration and the full
+platform/family/recovery gates remain required.

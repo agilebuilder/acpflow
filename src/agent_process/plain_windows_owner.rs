@@ -667,6 +667,71 @@ impl PlainOwner {
             .remove(&self.0.request.nonce);
         Ok(())
     }
+    pub(crate) fn request(&self) -> &plain_protocol::PlainAuthorization {
+        &self.0.request
+    }
+    pub(crate) fn scope(&self) -> Arc<Scope> {
+        self.0.scope.clone()
+    }
+    pub(crate) fn matches_controller(&self, integration: &Integration) -> Result<bool> {
+        if dunce::canonicalize(integration.store.database_path()).map_err(|_| Error::Storage)?
+            != self.0.database
+        {
+            return Ok(false);
+        }
+        let current = integration
+            .store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)?;
+        Ok(current
+            .as_ref()
+            .is_some_and(|value| Arc::ptr_eq(value, &self.0.authority)))
+    }
+    pub(crate) fn retained(integration: &Integration) -> Result<Vec<Arc<Self>>> {
+        let database =
+            dunce::canonicalize(integration.store.database_path()).map_err(|_| Error::Storage)?;
+        let authority = integration
+            .store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone()
+            .ok_or(Error::PermissionDenied)?;
+        // Clone immutable bindings only under the registry lock. Never acquire
+        // a resource/worker mutex here or retain this lock across an await.
+        Ok(registry()
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .values()
+            .filter(|core| core.database == database && Arc::ptr_eq(&core.authority, &authority))
+            .map(|core| Arc::new(Self(core.clone())))
+            .collect())
+    }
+    pub(crate) async fn wait_helper(&self) -> Result<()> {
+        loop {
+            let exited = {
+                let mut resources = self.0.resources.lock().map_err(|_| Error::Storage)?;
+                match resources.child.as_mut() {
+                    Some(child) => child.try_wait().map_err(|_| Error::Storage)?.is_some(),
+                    None => return Err(Error::Transition),
+                }
+            };
+            if exited {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+    pub(crate) fn pid(&self) -> Result<u32> {
+        self.0
+            .accepted
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .as_ref()
+            .map(|value| value.ready().native.pid)
+            .ok_or(Error::Transition)
+    }
     fn database(&self, integration: &Integration) -> Result<()> {
         if dunce::canonicalize(integration.store.database_path()).map_err(|_| Error::Storage)?
             != self.0.database

@@ -68,6 +68,8 @@ pub(crate) struct Capture {
 }
 
 pub struct Session {
+    #[cfg(all(windows, feature = "integration"))]
+    pub(crate) plain_custody: Option<Arc<super::plain_custody::Context>>,
     pub(crate) connection_id: uuid::Uuid,
     pub(crate) callbacks: Option<Arc<super::callback_scope::Scope>>,
     pub(crate) native_nonce: Option<String>,
@@ -433,6 +435,14 @@ impl Session {
     }
     pub async fn close(&self) {
         self.stop.cancel();
+        #[cfg(all(windows, feature = "integration"))]
+        if let Some(context) = &self.plain_custody {
+            if let Err(error) = context.stop_and_join().await {
+                self.capture.lock().unwrap().failure = Some(error);
+            }
+            self.coordination.lock().unwrap().take();
+            return; // Stop/join is not a native Closed acknowledgement.
+        }
         self.exited.cancelled().await;
         self.coordination.lock().unwrap().take();
     }

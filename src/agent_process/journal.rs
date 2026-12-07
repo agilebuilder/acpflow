@@ -19,6 +19,9 @@ mod plain_authorized;
 #[cfg(all(feature = "integration", windows))]
 #[path = "plain_lifecycle.rs"]
 mod plain_lifecycle;
+#[cfg(feature = "integration")]
+#[path = "plain_session.rs"]
+mod plain_session;
 #[cfg(all(feature = "integration", windows))]
 #[path = "plain_started.rs"]
 mod plain_started;
@@ -994,6 +997,13 @@ fn validate_record_link(
     record: &LaunchRecord,
     historical: bool,
 ) -> Result<()> {
+    #[cfg(feature = "integration")]
+    if record.purpose.is_some() {
+        return plain_session::record_link(connection, node, attempt, record, historical);
+    }
+    if requires_plain_session_link(connection, node)? {
+        return Err(Error::Corrupt);
+    }
     if !record.authorized
         || record.ready.is_none()
         || ((record.closed || record.revoked) && !historical)
@@ -1020,7 +1030,7 @@ fn validate_record_link(
     }
     Ok(())
 }
-fn requires_session_link(
+fn requires_secret_session_link(
     connection: &Connection,
     node: &crate::store::NodeInstance,
 ) -> Result<bool> {
@@ -1028,6 +1038,25 @@ fn requires_session_link(
     Ok(flow.definition.event_privacy.as_deref()==Some(super::privacy::FORMAT)
         && flow.definition.definition.nodes.iter().any(|kind|matches!(kind,Node::Agent(agent) if agent.id==node.node_id&&!agent.secrets.is_empty())))
 }
+fn requires_plain_session_link(
+    connection: &Connection,
+    node: &crate::store::NodeInstance,
+) -> Result<bool> {
+    let flow = store::get_flow(connection, &node.flow_instance_id)?;
+    Ok(flow
+        .definition
+        .plain_agent_custody
+        .as_ref()
+        .is_some_and(|descriptor| descriptor.nodes.contains_key(&node.node_id)))
+}
+fn requires_session_link(
+    connection: &Connection,
+    node: &crate::store::NodeInstance,
+) -> Result<bool> {
+    Ok(requires_secret_session_link(connection, node)?
+        || requires_plain_session_link(connection, node)?)
+}
+
 pub(crate) fn validate_session_link(
     connection: &Connection,
     node: &crate::store::NodeInstance,
@@ -1043,14 +1072,19 @@ pub(crate) fn validate_session_link(
     let nonce = nonce.ok_or(Error::Transition)?;
     let history = replay(connection, &node.flow_instance_id)?;
     let record = history.records.get(nonce).ok_or(Error::Corrupt)?;
-    validate_record_link(connection, node, node.attempt, record, false)
+    validate_record_link(connection, node, node.attempt, record, false)?;
+    #[cfg(feature = "integration")]
+    if record.purpose.is_some() {
+        plain_session::current(connection, node, record)?;
+    }
+    Ok(())
 }
 fn guard_event(
     connection: &Connection,
     node: &crate::store::NodeInstance,
     attempt: u32,
 ) -> Result<NewEvent> {
-    if !requires_session_link(connection, node)? {
+    if !requires_secret_session_link(connection, node)? {
         return Err(Error::Corrupt);
     }
     let flow = store::get_flow(connection, &node.flow_instance_id)?;
@@ -1415,7 +1449,7 @@ pub(crate) fn verify_events(connection: &Connection, events: &[Event]) -> Result
         if event.kind != "NodeFailed"
             || event.payload["secret_preparation_failed"] != true
             || event.payload["code"] != "secret_preparation"
-            || !requires_session_link(connection, &node)?
+            || !requires_secret_session_link(connection, &node)?
             || events.iter().any(|old| {
                 old.flow_instance_id == event.flow_instance_id
                     && old.seq < event.seq
@@ -1449,13 +1483,11 @@ pub(crate) fn verify_events(connection: &Connection, events: &[Event]) -> Result
         if event.kind == "SessionReady" && event.payload.get("agent_launch_nonce").is_some() {
             flows.insert(event.flow_instance_id.as_str());
         }
-        if event.kind == "Start"
-            && store::get_flow(connection, &event.flow_instance_id)?
-                .definition
-                .event_privacy
-                .is_some()
-        {
-            flows.insert(event.flow_instance_id.as_str());
+        if event.kind == "Start" {
+            let frozen = store::get_flow(connection, &event.flow_instance_id)?.definition;
+            if frozen.event_privacy.is_some() || frozen.plain_agent_custody.is_some() {
+                flows.insert(event.flow_instance_id.as_str());
+            }
         }
     }
     for flow in flows {

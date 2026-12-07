@@ -87,6 +87,8 @@ pub(crate) async fn spawn(
         slots,
         Mode {
             context: None,
+            #[cfg(all(windows, feature = "integration"))]
+            plain: None,
             #[cfg(feature = "integration")]
             questions: false,
         },
@@ -107,6 +109,8 @@ pub(crate) async fn spawn_injected(
         slots,
         Mode {
             context: Some(context.clone()),
+            #[cfg(all(windows, feature = "integration"))]
+            plain: None,
             #[cfg(feature = "integration")]
             questions: false,
         },
@@ -115,6 +119,8 @@ pub(crate) async fn spawn_injected(
 }
 struct Mode {
     context: Option<Arc<super::injected::Context>>,
+    #[cfg(all(windows, feature = "integration"))]
+    plain: Option<Arc<super::plain_custody::Context>>,
     #[cfg(feature = "integration")]
     questions: bool,
 }
@@ -137,12 +143,37 @@ pub(crate) async fn spawn_questions(
         slots,
         Mode {
             context,
+            #[cfg(windows)]
+            plain: None,
             questions: true,
         },
     )
     .await
 }
+#[cfg(all(windows, feature = "integration"))]
+pub(crate) async fn spawn_plain_custody(
+    context: Arc<super::plain_custody::Context>,
+    sink: EventSink,
+    slots: Arc<tokio::sync::Semaphore>,
+) -> Result<Session> {
+    spawn_inner(
+        &context.runtime,
+        &context.workspace,
+        &context.deny,
+        &context.permission,
+        sink,
+        slots,
+        Mode {
+            context: None,
+            plain: Some(context.clone()),
+            questions: context.questions,
+        },
+    )
+    .await
+}
 enum Process {
+    #[cfg(all(windows, feature = "integration"))]
+    PlainCustody(Arc<super::plain_custody::Context>),
     Plain(Box<tokio::process::Child>),
     #[cfg(any(windows, target_os = "linux"))]
     Native(Box<super::injected::Native>),
@@ -157,6 +188,8 @@ struct Transport {
 impl Process {
     fn child(&mut self) -> Result<&mut tokio::process::Child> {
         match self {
+            #[cfg(all(windows, feature = "integration"))]
+            Self::PlainCustody(_) => Err(Error::Configuration),
             Self::Plain(child) => Ok(child),
             #[cfg(any(windows, target_os = "linux"))]
             Self::Native(native) => native.child(),
@@ -165,6 +198,10 @@ impl Process {
         }
     }
     fn pid(&mut self) -> Result<u32> {
+        #[cfg(all(windows, feature = "integration"))]
+        if let Self::PlainCustody(context) = self {
+            return context.pid();
+        }
         #[cfg(target_os = "macos")]
         if let Self::Mac(native) = self {
             return Ok(native.pid());
@@ -172,6 +209,15 @@ impl Process {
         self.child()?.id().ok_or(Error::Agent)
     }
     fn streams(&mut self) -> Result<Transport> {
+        #[cfg(all(windows, feature = "integration"))]
+        if let Self::PlainCustody(context) = self {
+            let (stdin, stdout) = context.take_streams()?;
+            return Ok(Transport {
+                stdin: Box::new(stdin),
+                stdout: Box::new(stdout),
+                stderr: None,
+            });
+        }
         #[cfg(target_os = "macos")]
         if let Self::Mac(native) = self {
             let (stdout, stdin) = native.take_stream()?.into_split();
@@ -189,6 +235,11 @@ impl Process {
         })
     }
     async fn wait(&mut self) -> Result<()> {
+        #[cfg(all(windows, feature = "integration"))]
+        if let Self::PlainCustody(context) = self {
+            // Observe the actual helper child, never our own worker join/token.
+            return context.wait_helper().await;
+        }
         #[cfg(target_os = "macos")]
         if let Self::Mac(native) = self {
             return native.wait().await;
@@ -214,9 +265,16 @@ async fn spawn_inner(
     mode: Mode,
 ) -> Result<Session> {
     let context = mode.context;
+    #[cfg(all(windows, feature = "integration"))]
+    let plain = mode.plain;
     #[cfg(feature = "integration")]
     let questions = mode.questions;
     let callbacks = context.as_ref().map(|context| context.scope.clone());
+    #[cfg(all(windows, feature = "integration"))]
+    let callbacks = plain
+        .as_ref()
+        .map(|context| context.scope.clone())
+        .or(callbacks);
     let connection_id = uuid::Uuid::new_v4();
     let diagnostic_sink = sink.clone();
     let exit_sink = sink.clone();
@@ -242,7 +300,15 @@ async fn spawn_inner(
     let policy = Arc::new(Workspace::new(workspace, &rules)?);
     let writable = matches!(permission, Permission::AutoApprove);
     let write_capable = writable || matches!(permission, Permission::RequireApproval);
-    let mut process = if let Some(context) = &context {
+    #[cfg(all(windows, feature = "integration"))]
+    let plain_process = plain
+        .as_ref()
+        .map(|context| Process::PlainCustody(context.clone()));
+    #[cfg(not(all(windows, feature = "integration")))]
+    let plain_process: Option<Process> = None;
+    let mut process = if let Some(process) = plain_process {
+        process
+    } else if let Some(context) = &context {
         #[cfg(any(windows, target_os = "linux"))]
         {
             Process::Native(Box::new(super::injected::spawn(context.clone()).await?))
@@ -299,7 +365,16 @@ async fn spawn_inner(
         failure: None,
         permission_handler: None,
         #[cfg(feature = "integration")]
-        integration_write_fence: None,
+        integration_write_fence: {
+            #[cfg(windows)]
+            {
+                plain.as_ref().map(|context| context.write_fence.clone())
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        },
         #[cfg(feature = "integration")]
         question_handler: None,
         #[cfg(feature = "integration")]
@@ -314,6 +389,11 @@ async fn spawn_inner(
     let permission_capture = capture.clone();
     let write_capture = capture.clone();
     let stop = CancellationToken::new();
+    #[cfg(all(windows, feature = "integration"))]
+    let stop = plain
+        .as_ref()
+        .map(|context| context.stop.clone())
+        .unwrap_or(stop);
     let mut initialization = SpawnCancellation {
         stop: stop.clone(),
         armed: true,
@@ -321,10 +401,20 @@ async fn spawn_inner(
     let foreground_stop = stop.clone();
     let driver_stop = stop.clone();
     let dead = Arc::new(AtomicBool::new(false));
+    #[cfg(all(windows, feature = "integration"))]
+    let dead = plain
+        .as_ref()
+        .map(|context| context.dead.clone())
+        .unwrap_or(dead);
     let driver_dead = dead.clone();
     let update_stop = stop.clone();
     let update_dead = dead.clone();
     let exited = CancellationToken::new();
+    #[cfg(all(windows, feature = "integration"))]
+    let exited = plain
+        .as_ref()
+        .map(|context| context.stopped.clone())
+        .unwrap_or(exited);
     let driver_exited = exited.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -339,7 +429,7 @@ async fn spawn_inner(
     let initialize_capture = capture.clone();
     #[cfg(feature = "integration")]
     let question_scope = callbacks.clone();
-    tokio::spawn(async move {
+    let driver = async move {
         let initialized = Arc::new(AtomicBool::new(false));
         let initialized_request = initialized.clone();
         #[cfg(feature = "integration")]
@@ -581,6 +671,13 @@ async fn spawn_inner(
         };
         driver_dead.store(true, Ordering::Release);
         let native_cleanup = match process {
+            #[cfg(all(windows, feature = "integration"))]
+            Process::PlainCustody(context) => {
+                if let Err(error) = context.finished(owner_diagnostic.clone()) {
+                    cleanup_capture.lock().unwrap().failure = Some(error);
+                }
+                false // Only the external supervisor may persist native Closed.
+            }
             #[cfg(target_os = "macos")]
             Process::Mac(native) => match (*native).finish().await {
                 Ok(()) => true,
@@ -642,7 +739,15 @@ async fn spawn_inner(
         }
         emit_exit(native_cleanup, pid, &owner_diagnostic, &exit_sink);
         driver_exited.cancel();
-    });
+    };
+    #[cfg(all(windows, feature = "integration"))]
+    if let Some(context) = &plain {
+        context.start_worker(driver)?;
+    } else {
+        tokio::spawn(driver);
+    }
+    #[cfg(not(all(windows, feature = "integration")))]
+    tokio::spawn(driver);
     let cx = match wait_ready(ready_rx).await {
         Ok(cx) => cx,
         Err(category) => {
@@ -652,6 +757,11 @@ async fn spawn_inner(
                 category,
             );
             stop.cancel();
+            #[cfg(all(windows, feature = "integration"))]
+            if plain.is_none() {
+                exited.cancelled().await;
+            }
+            #[cfg(not(all(windows, feature = "integration")))]
             exited.cancelled().await;
             super::diagnostic::resolve(
                 &capture,
@@ -662,6 +772,12 @@ async fn spawn_inner(
             return Err(Error::Agent);
         }
     };
+    let native_nonce = context.as_ref().map(|context| context.nonce.clone());
+    #[cfg(all(windows, feature = "integration"))]
+    let native_nonce = plain
+        .as_ref()
+        .map(|context| context.nonce.clone())
+        .or(native_nonce);
     let session = Session {
         connection_id,
         #[cfg(feature = "test-hooks")]
@@ -673,15 +789,29 @@ async fn spawn_inner(
         id: Mutex::new(None),
         coordination: Mutex::new(None),
         namespace: crate::event::digest(
-            if let Some(context) = &context {
-                context.fingerprint(runtime, policy.root(), deny, permission)?
-            } else {
-                crate::event::canonical_encode(&(&runtime.command, &runtime.args, policy.root()))?
+            {
+                #[cfg(all(windows, feature = "integration"))]
+                let plain_fingerprint = plain.as_ref().map(|context| context.fingerprint.clone());
+                #[cfg(not(all(windows, feature = "integration")))]
+                let plain_fingerprint: Option<String> = None;
+                if let Some(fingerprint) = plain_fingerprint {
+                    fingerprint
+                } else if let Some(context) = &context {
+                    context.fingerprint(runtime, policy.root(), deny, permission)?
+                } else {
+                    crate::event::canonical_encode(&(
+                        &runtime.command,
+                        &runtime.args,
+                        policy.root(),
+                    ))?
+                }
             }
             .as_bytes(),
         ),
         callbacks,
-        native_nonce: context.as_ref().map(|context| context.nonce.clone()),
+        native_nonce,
+        #[cfg(all(windows, feature = "integration"))]
+        plain_custody: plain.clone(),
         #[cfg(target_os = "macos")]
         privacy,
         capture,

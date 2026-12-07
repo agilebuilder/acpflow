@@ -1,5 +1,7 @@
 //! Independent Windows helper-only native oracle. Authored, not executed here.
 //! One serial fail-first batch; external executor watchdog is mandatory.
+#[path = "m3_plain_acp_independent.rs"]
+mod acp;
 #[path = "m3_plain_c41_independent.rs"]
 mod c41;
 #[path = "m3_plain_c42_transport_independent.rs"]
