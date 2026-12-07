@@ -6,6 +6,8 @@ mod acp;
 mod c41;
 #[path = "m3_plain_c42_transport_independent.rs"]
 mod c42;
+#[path = "m3_plain_cold_independent.rs"]
+mod cold;
 #[path = "m3_plain_retirement_independent.rs"]
 mod retirement;
 

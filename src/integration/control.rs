@@ -156,6 +156,11 @@ impl Control {
                 let mut store = self.store()?;
                 if super::guard::version(&store.connection)? == 2 {
                     self.authority.live.store(false, Ordering::Release);
+                    #[cfg(windows)]
+                    crate::agent_process::plain_custody::resume_cold_records(
+                        &mut store,
+                        &self.authority,
+                    )?;
                     return super::cleanup::fence(&mut store, &self.authority);
                 }
             }
@@ -199,6 +204,11 @@ impl Control {
         if self.authority.live.load(Ordering::Acquire) {
             return Err(Error::Transition);
         }
+        #[cfg(windows)]
+        crate::agent_process::plain_custody::resume_cold_records(
+            &mut self.store()?,
+            &self.authority,
+        )?;
         if let Some(engine) = engine {
             engine.stop_quarantined_driver().await?;
             // An earlier fence may have been Busy on this driver's flow lock.

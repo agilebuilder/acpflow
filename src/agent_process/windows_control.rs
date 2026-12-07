@@ -584,6 +584,19 @@ pub(super) fn plain_parent_birth(pid: u32) -> Result<String> {
     process_creation(process.as_raw_handle())
 }
 
+/// Purpose-specific read-only callback-parent proof. Shape projection is only
+/// for the unchanged OS birth/exit query; it creates no legacy permission.
+#[cfg(feature = "integration")]
+pub(super) fn plain_parent_exited(origin: &LaunchOrigin) -> Result<bool> {
+    plain_protocol::PlainPrepare::new(origin)?.validate()?;
+    if origin.0.linux.is_some() || origin.0.macos.is_some() {
+        return Err(Error::Corrupt);
+    }
+    let mut query_origin = origin.0.clone();
+    query_origin.purpose = None;
+    parent_exited(&query_origin)
+}
+
 #[cfg(feature = "integration")]
 pub(super) fn confirm_plain_exit(
     origin: &LaunchOrigin,

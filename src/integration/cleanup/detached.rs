@@ -324,7 +324,7 @@ enum Confirmation {
     Committed,
     Unchanged,
 }
-fn verify_unchanged(connection: &Connection, receipt: &Receipt) -> Result<()> {
+pub(super) fn verify_unchanged(connection: &Connection, receipt: &Receipt) -> Result<()> {
     let reversed = receipt
         .0
         .iter()

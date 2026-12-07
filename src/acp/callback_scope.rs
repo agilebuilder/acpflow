@@ -45,6 +45,15 @@ impl Drained {
     pub(crate) fn kind(&self) -> &'static str {
         self.kind
     }
+    #[cfg(all(windows, feature = "integration"))]
+    pub(crate) fn plain_parent_exited(
+        record: &crate::agent_process::journal::LaunchRecord,
+    ) -> Result<Self> {
+        Ok(Self {
+            origin: Some(crate::agent_process::plain_custody::dead_plain_callback_origin(record)?),
+            kind: "parent_exited",
+        })
+    }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) fn parent_exited(
         record: &crate::agent_process::journal::LaunchRecord,

@@ -27,6 +27,10 @@ use std::{
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+#[path = "plain_windows_cold.rs"]
+mod cold;
+pub(crate) use cold::{dead_plain_callback_origin, resume_cold_records, retire_cold_record};
+
 struct Resources {
     known_started: bool,
     preparing: bool,

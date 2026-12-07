@@ -2167,6 +2167,20 @@ impl Engine {
     }
     #[cfg(any(windows, target_os = "linux"))]
     async fn cleanup_native_records(&self, flow: &str, keep_cached: bool) -> Result<()> {
+        #[cfg(all(windows, feature = "integration"))]
+        {
+            let mut store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            let authority = store
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .clone();
+            if let Some(authority) = authority
+                && !authority.live.load(std::sync::atomic::Ordering::Acquire)
+            {
+                crate::agent_process::plain_custody::resume_cold_records(&mut store, &authority)?;
+            }
+        }
         let database = self.state.store.lock().unwrap().database_path().to_owned();
         let records = self.state.store.lock().unwrap().agent_launches(flow)?;
         #[cfg(all(windows, feature = "integration"))]
@@ -2216,6 +2230,23 @@ impl Engine {
             if record.closed {
                 #[cfg(target_os = "linux")]
                 let _ = crate::agent_process::cleanup_closed_record(&record);
+                continue;
+            }
+            #[cfg(all(windows, feature = "integration"))]
+            if record.purpose.is_some() {
+                let mut store = self.state.store.lock().map_err(|_| Error::Storage)?;
+                let authority = store
+                    .integration_context
+                    .lock()
+                    .map_err(|_| Error::Storage)?
+                    .clone()
+                    .ok_or(Error::PermissionDenied)?;
+                crate::agent_process::plain_custody::retire_cold_record(
+                    &mut store,
+                    &authority,
+                    flow,
+                    &record.nonce,
+                )?;
                 continue;
             }
             if let Some(scope) = crate::acp::callback_scope::Scope::registered(&record.nonce)? {
@@ -2336,6 +2367,11 @@ impl Engine {
         &self,
         authority: &Arc<crate::integration::guard::Authority>,
     ) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let mut store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            crate::agent_process::plain_custody::resume_cold_records(&mut store, authority)?;
+        }
         let flows = {
             let store = self.state.store.lock().map_err(|_| Error::Storage)?;
             let current = store

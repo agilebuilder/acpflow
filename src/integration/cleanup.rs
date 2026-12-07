@@ -1,5 +1,10 @@
 //! Connection-private cleanup rows. No public SQL/event/callback grant exists.
 use super::guard::Authority;
+#[cfg(windows)]
+#[path = "cleanup/cold_plain.rs"]
+mod cold_plain;
+#[cfg(windows)]
+pub(crate) use cold_plain::{ColdPlainClose, close as cold_plain_close};
 #[path = "cleanup/detached.rs"]
 mod detached;
 use crate::{
