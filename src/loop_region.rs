@@ -11,6 +11,8 @@ pub(crate) use journal::{
     AdvancePlan, LoopAdvance, next_key, plan_advance, register_pending, verify,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "integration")]
+pub(crate) use session::plain_link::{NativeRoleBinding, NativeRoleLink, native_role_link};
 pub(crate) use session::{Grant, mark_failed_role, register_session};
 use std::collections::BTreeSet;
 

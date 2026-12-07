@@ -106,6 +106,8 @@ pub struct Store {
     pub(crate) integration_context: crate::integration::guard::Context,
     #[cfg(feature = "integration")]
     pub(crate) integration_cleanup: crate::integration::cleanup::Context,
+    #[cfg(feature = "integration")]
+    pub(crate) integration_birth: crate::integration::birth::Context,
     #[cfg(feature = "test-hooks")]
     before_projection: Option<ProjectionHook>,
 }
@@ -487,7 +489,7 @@ pub(crate) fn prepare_uncommitted(
             "rejected_output_hash",
             "rejected_finished_at",
         ],
-        "FanOutChildStarted" => &["index", "child_flow_id"],
+        "FanOutChildStarted" => &["index", "child_flow_id", "plain_binding"],
         "FanOutFailed" => &["error_class"],
         "FanOutWaiting" | "FanOutResumed" => &["generation"],
         "LoopSessionTransfer" => &[
@@ -714,7 +716,7 @@ impl Store {
         crate::code::compat::preflight(&connection, true)?;
         crate::integration::guard::verify(&connection)?;
         sql(connection.execute_batch("COMMIT"))?;
-        let (integration_context, integration_cleanup) =
+        let (integration_context, integration_cleanup, integration_birth) =
             crate::integration::guard::register(&connection)?;
         let store = Self {
             connection,
@@ -725,6 +727,8 @@ impl Store {
             agent_privacy: Default::default(),
             integration_context,
             integration_cleanup,
+            #[cfg(feature = "integration")]
+            integration_birth,
             #[cfg(feature = "test-hooks")]
             before_projection: None,
         };
@@ -784,7 +788,7 @@ impl Store {
         }
         sql(connection.execute_batch("COMMIT"))?;
         #[cfg(feature = "integration")]
-        let (integration_context, integration_cleanup) =
+        let (integration_context, integration_cleanup, integration_birth) =
             crate::integration::guard::register(&connection)?;
         let result = Self {
             connection,
@@ -797,6 +801,8 @@ impl Store {
             integration_context,
             #[cfg(feature = "integration")]
             integration_cleanup,
+            #[cfg(feature = "integration")]
+            integration_birth,
             #[cfg(feature = "test-hooks")]
             before_projection: None,
         };
@@ -840,7 +846,7 @@ impl Store {
         }
         crate::code::compat::preflight(&connection, false)?;
         #[cfg(feature = "integration")]
-        let (integration_context, integration_cleanup) =
+        let (integration_context, integration_cleanup, integration_birth) =
             crate::integration::guard::register(&connection)?;
         let store = Self {
             connection,
@@ -853,6 +859,8 @@ impl Store {
             integration_context,
             #[cfg(feature = "integration")]
             integration_cleanup,
+            #[cfg(feature = "integration")]
+            integration_birth,
             #[cfg(feature = "test-hooks")]
             before_projection: None,
         };
@@ -1162,7 +1170,11 @@ impl Store {
         }
         let events = batch
             .iter()
-            .map(|new| append_uncommitted(&tx, new, create_secrets.as_deref()))
+            .map(|new| {
+                #[cfg(feature = "integration")]
+                self.integration_birth.before_event(&tx, new)?;
+                append_uncommitted(&tx, new, create_secrets.as_deref())
+            })
             .collect::<Result<Vec<_>>>()?;
         #[cfg(feature = "test-hooks")]
         if let Some(hook) = hook {

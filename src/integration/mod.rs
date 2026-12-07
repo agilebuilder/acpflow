@@ -3,6 +3,7 @@
 //! Request types alone do not enable dispatch, migration or controller recovery.
 pub mod acp;
 pub(crate) mod admission;
+pub(crate) mod birth;
 pub mod bootstrap;
 pub(crate) mod cleanup;
 pub mod control;

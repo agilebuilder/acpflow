@@ -6,6 +6,8 @@ mod independent_owned_code;
 #[path = "../tests/support/independent_renew_parent.rs"]
 mod independent_renew_parent;
 mod owned_code;
+#[cfg(feature = "integration")]
+mod owned_family;
 
 #[cfg(test)]
 #[path = "../tests/support/independent_startup_admission.rs"]
@@ -585,8 +587,12 @@ pub struct Engine {
     code_slots: Arc<tokio::sync::Semaphore>,
     code_startup: Arc<tokio::sync::Semaphore>,
     owned_code: Arc<owned_code::OwnedCode>,
+    #[cfg(feature = "integration")]
+    owned_family: Arc<owned_family::OwnedFamily>,
     #[cfg(all(windows, feature = "integration"))]
     plain_custody_checkpoint: bool,
+    #[cfg(feature = "integration")]
+    native_authority: Option<Arc<crate::integration::guard::Authority>>,
 }
 pub struct Outcome {
     pub id: String,
@@ -595,6 +601,12 @@ pub struct Outcome {
 }
 impl Engine {
     pub fn new(store: Store, observer: Observer) -> Self {
+        #[cfg(feature = "integration")]
+        let native_authority = store
+            .integration_context
+            .lock()
+            .ok()
+            .and_then(|value| value.clone());
         Self {
             state: Arc::new(State {
                 store: Mutex::new(store),
@@ -643,8 +655,12 @@ impl Engine {
             code_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             code_startup: Arc::new(tokio::sync::Semaphore::new(1)),
             owned_code: Arc::default(),
+            #[cfg(feature = "integration")]
+            owned_family: Arc::default(),
             #[cfg(all(windows, feature = "integration"))]
             plain_custody_checkpoint: false,
+            #[cfg(feature = "integration")]
+            native_authority,
         }
     }
     /// Internal checkpoint only. Public marked admission remains gated.
@@ -886,10 +902,43 @@ impl Engine {
     /// native closure, ledger settlement or controller release is inferred.
     #[cfg(feature = "integration")]
     pub(crate) async fn stop_quarantined_driver(&self) -> Result<()> {
+        let mut failure = self.owned_code.request_stop().err();
+        if let Err(error) = self.owned_family.request_stop() {
+            failure.get_or_insert(error);
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(authority) = &self.native_authority {
+            match crate::acp::callback_scope::Scope::retained_scopes(authority) {
+                Ok(scopes) => {
+                    for scope in scopes {
+                        if let Err(error) = scope.seal() {
+                            failure.get_or_insert(error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+            #[cfg(windows)]
+            if let Err(error) = crate::acp::plain_custody::request_stop_retained(authority) {
+                failure.get_or_insert(error);
+            }
+        }
         // Poll both branches: a blocked Code join must not prevent Runtime
         // shutdown from starting within the transport's bounded wait.
-        let (joined, ()) = tokio::join!(self.owned_code.interrupt_and_join(), self.shutdown());
-        joined
+        let (joined, (), family) = tokio::join!(
+            self.owned_code.interrupt_and_join(),
+            self.shutdown(),
+            self.owned_family.join()
+        );
+        if let Err(error) = family {
+            failure.get_or_insert(error);
+        }
+        if let Err(error) = joined {
+            failure.get_or_insert(error);
+        }
+        failure.map_or(Ok(()), Err)
     }
     pub fn drive<'a>(
         &'a self,
@@ -2279,28 +2328,60 @@ impl Engine {
                 return Err(Error::PermissionDenied);
             }
             let flow = store.flow(&authority.flow)?;
-            if !crate::integration::native::has_secrets(&flow.definition) {
+            if !crate::integration::native::has_secrets(&flow.definition)
+                && flow.definition.plain_agent_custody.is_none()
+            {
                 return Ok(());
             }
             crate::integration::cleanup::native_flows(&store, authority)?
         };
-        // No Store/transaction/scope guard survives a native wait. Each sealed
-        // receipt is authenticated again by its own exact cleanup transaction.
-        for scope in crate::acp::callback_scope::Scope::retained_scopes(authority)? {
-            if let Some(custody) = crate::acp::native_retained::Custody::take(scope.clone())? {
-                custody.finish().await?;
-            } else {
-                scope.seal()?;
-                tokio::time::timeout(Duration::from_secs(30), scope.drain())
-                    .await
-                    .map_err(|_| Error::Busy)??;
-                scope.unregister()?;
+        let mut failure = None;
+        #[cfg(windows)]
+        {
+            let result = async {
+                let (mut api, _) = self.plain_integration()?;
+                api.retire_plain_agent_connections().await
+            }
+            .await;
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        // Try the entire responsibility union even if one origin cannot settle.
+        // An error is retained; no failed proof becomes Closed or Detached.
+        match crate::acp::callback_scope::Scope::retained_scopes(authority) {
+            Ok(scopes) => {
+                for scope in scopes {
+                    let result = async {
+                        if let Some(custody) =
+                            crate::acp::native_retained::Custody::take(scope.clone())?
+                        {
+                            custody.finish().await?;
+                        } else {
+                            scope.seal()?;
+                            tokio::time::timeout(Duration::from_secs(30), scope.drain())
+                                .await
+                                .map_err(|_| Error::Busy)??;
+                            scope.unregister()?;
+                        }
+                        Ok::<(), Error>(())
+                    }
+                    .await;
+                    if let Err(error) = result {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+            Err(error) => {
+                failure.get_or_insert(error);
             }
         }
         for flow in flows {
-            self.cleanup_native_records(&flow, false).await?;
+            if let Err(error) = self.cleanup_native_records(&flow, false).await {
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
     #[cfg(target_os = "macos")]
     async fn cleanup_native_records(&self, flow: &str, keep_cached: bool) -> Result<()> {
@@ -2545,21 +2626,33 @@ impl Engine {
         }
         let policy = flow.definition.execution_policy.clone();
         #[cfg(all(windows, feature = "integration"))]
-        let plain_dispatch = if let Some(descriptor) = &flow.definition.plain_agent_custody {
-            // This internal vertical slice cannot silently dispatch unsupported
-            // fan-out/loop/recovery roles through the legacy host-command path.
-            if !self.plain_custody_checkpoint
-                || !descriptor.nodes.contains_key(&agent.id)
-                || !agent.secrets.is_empty()
-                || agent.fan_out.is_some()
-                || node.region_id.is_some()
-                || recovering
-            {
+        let plain_dispatch = {
+            let family_marked = if let Some(authority) = &self.native_authority {
+                self.state
+                    .store
+                    .lock()
+                    .map_err(|_| Error::Storage)?
+                    .flow(&authority.flow)?
+                    .definition
+                    .plain_agent_custody
+                    .is_some()
+            } else {
+                flow.definition.plain_agent_custody.is_some()
+            };
+            if family_marked && !self.plain_custody_checkpoint {
                 return Err(Error::PermissionDenied);
             }
-            true
-        } else {
-            false
+            match &flow.definition.plain_agent_custody {
+                Some(descriptor) if descriptor.nodes.contains_key(&agent.id) => {
+                    if !agent.secrets.is_empty() || agent.fan_out.is_some() || recovering {
+                        return Err(Error::PermissionDenied);
+                    }
+                    true
+                }
+                _ if !agent.secrets.is_empty() => false,
+                _ if family_marked => return Err(Error::PermissionDenied),
+                _ => false,
+            }
         };
         let transport_permission = match (&agent.permission, &policy) {
             (crate::definition::Permission::AutoApprove, _) => {

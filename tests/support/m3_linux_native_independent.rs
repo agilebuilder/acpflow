@@ -465,9 +465,11 @@ pub async fn group2_real_custody_boundaries() {
         let pending_parent = if boundary == "agent-native-pre-started" {
             let state = std::future::poll_fn(|cx| {
                 std::task::Poll::Ready(std::future::Future::poll(
-                    std::pin::Pin::new(&mut driver), cx,
+                    std::pin::Pin::new(&mut driver),
+                    cx,
                 ))
-            }).await;
+            })
+            .await;
             assert!(state.is_pending());
             Some(driver)
         } else {
@@ -493,7 +495,9 @@ pub async fn group2_real_custody_boundaries() {
         let closer = tokio::spawn(async move { control.stop_retained_runtime(Some(engine)).await });
         hook.release();
         if let Some(parent) = pending_parent {
-            let _ = tokio::time::timeout(Duration::from_secs(12), parent).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(12), parent)
+                .await
+                .unwrap();
         }
         tokio::time::timeout(Duration::from_secs(12), closer)
             .await

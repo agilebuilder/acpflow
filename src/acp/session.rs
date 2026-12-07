@@ -434,7 +434,7 @@ impl Session {
         })
     }
     pub async fn close(&self) {
-        self.stop.cancel();
+        self.request_stop();
         #[cfg(all(windows, feature = "integration"))]
         if let Some(context) = &self.plain_custody {
             if let Err(error) = context.stop_and_join().await {
@@ -445,6 +445,9 @@ impl Session {
         }
         self.exited.cancelled().await;
         self.coordination.lock().unwrap().take();
+    }
+    pub(crate) fn request_stop(&self) {
+        self.stop.cancel();
     }
 }
 struct ClearWriteGrants {

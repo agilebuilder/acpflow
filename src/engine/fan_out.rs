@@ -106,7 +106,11 @@ impl Engine {
                     launched.insert(id.clone());
                     let engine = self.clone();
                     let id = id.clone();
-                    running.spawn(async move { engine.drive_child(&id).await });
+                    let work = async move { engine.drive_child(&id).await };
+                    #[cfg(feature = "integration")]
+                    self.owned_family.spawn(&mut running, work)?;
+                    #[cfg(not(feature = "integration"))]
+                    running.spawn(work);
                 }
                 while running.len() < spec.concurrency
                     && children.len() + launched.iter().filter(|id| !children.contains(id)).count()
@@ -122,9 +126,30 @@ impl Engine {
                     if count >= batch.items.len() {
                         break;
                     }
-                    let created = self.state.write(|store| {
-                        store.create_fan_out_child(parent, count, &child_definition)
-                    });
+                    // Match callback fence ordering: never wait for the gate
+                    // while holding Engine's Store mutex.
+                    let created = {
+                        #[cfg(feature = "integration")]
+                        if let Some(authority) = &self.native_authority {
+                            let gate = crate::integration::birth::Gate::lock(authority)?;
+                            self.state.write(|store| {
+                                store.create_guarded_fan_out_child(
+                                    parent,
+                                    count,
+                                    &child_definition,
+                                    &gate,
+                                )
+                            })
+                        } else {
+                            self.state.write(|store| {
+                                store.create_fan_out_child(parent, count, &child_definition)
+                            })
+                        }
+                        #[cfg(not(feature = "integration"))]
+                        self.state.write(|store| {
+                            store.create_fan_out_child(parent, count, &child_definition)
+                        })
+                    };
                     let id = match created {
                         Ok(id) => id,
                         Err(Error::Transition) => {
@@ -166,7 +191,11 @@ impl Engine {
                     };
                     launched.insert(id.clone());
                     let engine = self.clone();
-                    running.spawn(async move { engine.drive_child(&id).await });
+                    let work = async move { engine.drive_child(&id).await };
+                    #[cfg(feature = "integration")]
+                    self.owned_family.spawn(&mut running, work)?;
+                    #[cfg(not(feature = "integration"))]
+                    running.spawn(work);
                 }
             }
             if running.is_empty() {

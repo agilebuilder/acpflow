@@ -54,7 +54,9 @@ impl WriteFence {
         write()
     }
 }
-pub(crate) fn register(connection: &Connection) -> Result<(Context, super::cleanup::Context)> {
+pub(crate) fn register(
+    connection: &Connection,
+) -> Result<(Context, super::cleanup::Context, super::birth::Context)> {
     let state: Context = Arc::default();
     let captured = state.clone();
     sql(connection.create_scalar_function(
@@ -80,7 +82,8 @@ pub(crate) fn register(connection: &Connection) -> Result<(Context, super::clean
         },
     ))?;
     let cleanup = super::guard2::register(connection)?;
-    Ok((state, cleanup))
+    let birth = super::birth::register(connection, &state)?;
+    Ok((state, cleanup, birth))
 }
 pub(crate) fn call(flow: &str) -> String {
     format!(

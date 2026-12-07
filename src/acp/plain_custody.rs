@@ -55,6 +55,24 @@ fn registry() -> &'static Mutex<BTreeMap<String, Arc<Context>>> {
     static VALUE: OnceLock<Mutex<BTreeMap<String, Arc<Context>>>> = OnceLock::new();
     VALUE.get_or_init(Mutex::default)
 }
+/// Cancellation/native-stop request on actual retained ownership only. This
+/// cannot persist Closed, settle Code, release pins or publish Detached.
+pub(crate) fn request_stop_retained(
+    authority: &Arc<crate::integration::guard::Authority>,
+) -> Result<()> {
+    let contexts = registry()
+        .lock()
+        .map_err(|_| Error::Storage)?
+        .values()
+        .filter(|context| Arc::ptr_eq(&context.write_fence.authority, authority))
+        .cloned()
+        .collect::<Vec<_>>();
+    for context in contexts {
+        context.retiring.store(true, Ordering::Release);
+        context.stop.cancel();
+    }
+    PlainOwner::request_stop_retained(authority)
+}
 impl Context {
     pub(crate) fn publish_spawn(&self, sink: &EventSink) -> Result<()> {
         let mut observations = self.observations.lock().map_err(|_| Error::Storage)?;
@@ -73,6 +91,23 @@ impl Context {
         integration: &Integration,
         caller: &Caller,
         physical_node: &str,
+    ) -> Result<()> {
+        self.validate_role(integration, caller, physical_node, true)
+    }
+    pub(crate) fn validate_retirement(
+        &self,
+        integration: &Integration,
+        caller: &Caller,
+        physical_node: &str,
+    ) -> Result<()> {
+        self.validate_role(integration, caller, physical_node, false)
+    }
+    fn validate_role(
+        &self,
+        integration: &Integration,
+        caller: &Caller,
+        physical_node: &str,
+        require_live_scope: bool,
     ) -> Result<()> {
         // A read-only metadata preview is not the live controller capability.
         // Serialize this admission check with revocation, as on fresh launch.
@@ -100,11 +135,7 @@ impl Context {
             return Err(Error::PermissionDenied);
         }
         let request = self.owner.request();
-        if physical_node != request.origin.physical_node_id
-            || !self.owner.matches_controller(integration)?
-            || self.retiring.load(Ordering::Acquire)
-            || self.closed.load(Ordering::Acquire)
-        {
+        if !self.owner.matches_controller(integration)? {
             return Err(Error::PermissionDenied);
         }
         let metadata = integration.plain_request_metadata(
@@ -113,12 +144,50 @@ impl Context {
             physical_node,
             &self.nonce,
         )?;
+        let mut eligible = request.clone();
+        if physical_node != request.origin.physical_node_id {
+            let born = integration.store.node(&request.origin.physical_node_id)?;
+            let current = integration.store.node(physical_node)?;
+            let events = integration.store.events(Some(&current.flow_instance_id))?;
+            let link: crate::loop_region::NativeRoleLink = crate::loop_region::native_role_link(
+                &integration.store.connection,
+                &events,
+                crate::loop_region::NativeRoleBinding {
+                    born: &born,
+                    birth_attempt: request.origin.attempt,
+                    current: &current,
+                    attempt: current.attempt,
+                    nonce: &self.nonce,
+                },
+                i64::MAX,
+            )?;
+            if !link.matches(
+                &current.flow_instance_id,
+                (&born.id, request.origin.attempt),
+                (&current.id, current.attempt),
+                &self.nonce,
+            ) {
+                return Err(Error::PermissionDenied);
+            }
+            // Compare the current eligible configuration without mutating the
+            // immutable native birth identity or issuing a new launch permit.
+            eligible.origin.physical_node_id = current.id;
+            eligible.origin.attempt = current.attempt;
+            eligible.request_hash = eligible.fingerprint()?;
+        }
         if crate::event::canonical_encode(metadata.wire_metadata())?
-            != crate::event::canonical_encode(request)?
+            != crate::event::canonical_encode(&eligible)?
         {
             return Err(Error::Conflict);
         }
-        self.scope.while_open(|| Ok(()))
+        if require_live_scope {
+            if self.retiring.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
+                return Err(Error::PermissionDenied);
+            }
+            self.scope.while_open(|| Ok(()))
+        } else {
+            Ok(())
+        }
     }
     fn register(
         integration: &Integration,
@@ -372,7 +441,7 @@ impl Integration {
     /// Includes initialization cancelled before return and sessions never pooled.
     /// This is a result-bearing cleanup, not an operation-wide quarantine.
     pub async fn retire_plain_agent_connections(&mut self) -> Result<()> {
-        self.retire_plain_matching(None, &std::collections::BTreeSet::new())
+        self.retire_plain_matching(None, &std::collections::BTreeSet::new(), None)
             .await
     }
     pub(crate) async fn retire_plain_agent_flow(
@@ -380,17 +449,74 @@ impl Integration {
         flow: &str,
         preserved: &std::collections::BTreeSet<String>,
     ) -> Result<()> {
-        self.retire_plain_matching(Some(flow), preserved).await
+        self.retire_plain_matching(Some(flow), preserved, None)
+            .await
+    }
+    pub(crate) async fn retire_plain_role(
+        &mut self,
+        caller: &Caller,
+        physical_node: &str,
+    ) -> Result<()> {
+        let authority = self
+            .store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone()
+            .ok_or(Error::PermissionDenied)?;
+        let preview_nonce = uuid::Uuid::new_v4().to_string();
+        self.plain_request_metadata(caller, &authority.operation, physical_node, &preview_nonce)?;
+        let current = self.store.node(physical_node)?;
+        let mut owners = PlainOwner::retained(self)?;
+        let contexts = registry()
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for context in contexts {
+            if context.owner.matches_controller(self)? {
+                owners.push(context.owner.clone());
+            }
+        }
+        let mut selected = std::collections::BTreeSet::new();
+        for owner in owners {
+            if owner.request().origin.birth_flow_id != current.flow_instance_id {
+                continue;
+            }
+            let born = self.store.node(&owner.request().origin.physical_node_id)?;
+            if born.node_id != current.node_id {
+                continue;
+            }
+            if born.region_id != current.region_id
+                || match (born.iteration, current.iteration) {
+                    (Some(old), Some(next)) => old > next,
+                    (None, None) => false,
+                    _ => true,
+                }
+            {
+                return Err(Error::Conflict);
+            }
+            selected.insert(owner.request().nonce.clone());
+        }
+        self.retire_plain_matching(
+            Some(&current.flow_instance_id),
+            &std::collections::BTreeSet::new(),
+            Some(&selected),
+        )
+        .await
     }
     async fn retire_plain_matching(
         &mut self,
         flow: Option<&str>,
         preserved: &std::collections::BTreeSet<String>,
+        only: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<()> {
         // Validate the private controller capability even when no contexts exist.
         let selected = |owner: &PlainOwner| {
             flow.is_none_or(|flow| owner.request().origin.birth_flow_id == flow)
                 && !preserved.contains(&owner.request().nonce)
+                && only.is_none_or(|only| only.contains(&owner.request().nonce))
         };
         let owners = PlainOwner::retained(self)?
             .into_iter()
@@ -414,6 +540,12 @@ impl Integration {
             context.retiring.store(true, Ordering::Release);
             context.stop.cancel();
             if let Err(error) = context.owner.stop_origin() {
+                failure.get_or_insert(error);
+            }
+        }
+        // Early adopted/uncached owners are also stopped before the first join.
+        for owner in &owners {
+            if let Err(error) = owner.stop_origin() {
                 failure.get_or_insert(error);
             }
         }

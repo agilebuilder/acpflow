@@ -747,7 +747,9 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
                     } else {
                         false
                     };
-                    validate_record_link(connection, &node, *attempt, record, historical)?;
+                    validate_record_link(
+                        connection, &node, *attempt, record, historical, events, event.seq,
+                    )?;
                 }
             }
             if event.payload["_engine_audit_only"] != true {
@@ -996,10 +998,16 @@ fn validate_record_link(
     attempt: u32,
     record: &LaunchRecord,
     historical: bool,
+    events: &[Event],
+    through: i64,
 ) -> Result<()> {
+    #[cfg(not(feature = "integration"))]
+    let _ = (events, through);
     #[cfg(feature = "integration")]
     if record.purpose.is_some() {
-        return plain_session::record_link(connection, node, attempt, record, historical);
+        return plain_session::record_link(
+            connection, node, attempt, record, historical, events, through,
+        );
     }
     if requires_plain_session_link(connection, node)? {
         return Err(Error::Corrupt);
@@ -1072,7 +1080,16 @@ pub(crate) fn validate_session_link(
     let nonce = nonce.ok_or(Error::Transition)?;
     let history = replay(connection, &node.flow_instance_id)?;
     let record = history.records.get(nonce).ok_or(Error::Corrupt)?;
-    validate_record_link(connection, node, node.attempt, record, false)?;
+    let events = store::events_for(connection, &node.flow_instance_id)?;
+    validate_record_link(
+        connection,
+        node,
+        node.attempt,
+        record,
+        false,
+        &events,
+        i64::MAX,
+    )?;
     #[cfg(feature = "integration")]
     if record.purpose.is_some() {
         plain_session::current(connection, node, record)?;

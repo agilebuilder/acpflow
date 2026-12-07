@@ -121,7 +121,7 @@ pub(crate) fn verify(connection: &Connection) -> Result<()> {
     super::conversation::verify(connection)?;
     for (operation, flow, workflow, revision, protected, principal, key, session) in bindings {
         let frozen = crate::store::get_flow(connection, &flow)?;
-        let bundle = Bundle::read(connection, &workflow, &revision)?;
+        let bundle = Bundle::read_historical(connection, &workflow, &revision)?;
         if fingerprint(&workflow, &bundle, &frozen.input, &principal, &key)? != protected
             || !derived_snapshot(connection, &bundle, &frozen)?
             || frozen.workspace != bundle.workspace

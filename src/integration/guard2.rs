@@ -72,14 +72,6 @@ pub(super) fn register(connection: &Connection) -> Result<super::cleanup::Contex
         FunctionFlags::SQLITE_UTF8,
         |ctx| Ok(crate::event::digest(ctx.get_raw(0).as_str()?.as_bytes())),
     ))?;
-    // No API currently mints birth/cleanup authority. Merely knowing a function
-    // name or opening a capable connection can never acquire either scope.
-    sql(connection.create_scalar_function(
-        "acpflow_birth_expected",
-        4,
-        FunctionFlags::SQLITE_UTF8,
-        |_| Ok(false),
-    ))?;
     super::cleanup::register(connection)
 }
 fn chain(flow: &str) -> String {

@@ -798,6 +798,22 @@ impl PlainOwner {
             .map(|core| Arc::new(Self(core.clone())))
             .collect())
     }
+    pub(crate) fn request_stop_retained(authority: &Arc<Authority>) -> Result<()> {
+        let owners = registry()
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .values()
+            .filter(|core| Arc::ptr_eq(&core.authority, authority))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut failure = None;
+        for owner in owners {
+            if let Err(error) = Self(owner).stop_origin() {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
     pub(crate) async fn wait_helper(&self) -> Result<()> {
         loop {
             let exited = {

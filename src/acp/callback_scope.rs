@@ -30,6 +30,8 @@ pub(crate) struct Scope {
     #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     native_inflight: std::sync::atomic::AtomicUsize,
     cancel: Option<CancellationToken>,
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+    runtime_stop: Mutex<Option<CancellationToken>>,
 }
 pub(crate) struct Lease(Arc<Scope>);
 pub(crate) struct Drained {
@@ -80,6 +82,8 @@ impl Scope {
             #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             native_inflight: std::sync::atomic::AtomicUsize::new(0),
             cancel,
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+            runtime_stop: Mutex::new(None),
         });
         let mut registry = registry().lock().map_err(|_| Error::Storage)?;
         if registry.contains_key(&nonce) {
@@ -304,9 +308,47 @@ impl Scope {
         if let Some(cancel) = &self.cancel {
             cancel.cancel();
         }
+        #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+        if let Some(stop) = self
+            .runtime_stop
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .as_ref()
+        {
+            stop.cancel();
+        }
         state.closed = true;
         self.changed.send_replace(state.active);
         Ok(())
+    }
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+    pub(crate) fn bind_runtime_stop(&self, stop: CancellationToken) -> Result<()> {
+        let state = self.state.lock().map_err(|_| Error::Storage)?;
+        let mut slot = self.runtime_stop.lock().map_err(|_| Error::Storage)?;
+        if state.closed {
+            stop.cancel();
+            return Err(Error::AgentCancelled);
+        }
+        if slot.is_some() {
+            return Err(Error::Conflict);
+        }
+        *slot = Some(stop);
+        Ok(())
+    }
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+    pub(crate) fn write_fence(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Option<crate::integration::guard::WriteFence>> {
+        Ok(self
+            .native_owner
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .as_ref()
+            .map(|authority| crate::integration::guard::WriteFence {
+                authority: authority.clone(),
+                path: path.to_owned(),
+            }))
     }
     pub(crate) async fn drain(&self) -> Result<Drained> {
         let mut receiver = self.changed.subscribe();

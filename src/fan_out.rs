@@ -63,6 +63,10 @@ pub(crate) fn child_id(parent: &NodeInstance, index: usize) -> String {
     )
 }
 
+// Only this module's real creation factory can construct the minting key.
+#[cfg(feature = "integration")]
+pub(crate) struct BirthKey(());
+
 impl Store {
     pub fn fan_out_parent(&self, flow: &str) -> Result<Option<String>> {
         if self.schema_version < 6 {
@@ -101,6 +105,31 @@ impl Store {
         index: usize,
         definition: &LoadedDefinition,
     ) -> Result<String> {
+        self.create_fan_out_child_inner(
+            parent,
+            index,
+            definition,
+            #[cfg(feature = "integration")]
+            None,
+        )
+    }
+    #[cfg(feature = "integration")]
+    pub(crate) fn create_guarded_fan_out_child(
+        &mut self,
+        parent: &NodeInstance,
+        index: usize,
+        definition: &LoadedDefinition,
+        gate: &crate::integration::birth::Gate<'_>,
+    ) -> Result<String> {
+        self.create_fan_out_child_inner(parent, index, definition, Some(gate))
+    }
+    fn create_fan_out_child_inner(
+        &mut self,
+        parent: &NodeInstance,
+        index: usize,
+        definition: &LoadedDefinition,
+        #[cfg(feature = "integration")] gate: Option<&crate::integration::birth::Gate<'_>>,
+    ) -> Result<String> {
         let batch = FrozenBatch::read(parent)?;
         let prompt = batch.prompts.get(index).ok_or(Error::Corrupt)?;
         let id = child_id(parent, index);
@@ -112,6 +141,12 @@ impl Store {
         snapshot.engine_semantics = flow.definition.engine_semantics.clone();
         crate::vault::bindings::inherit(&flow.definition, &mut snapshot)?;
         crate::agent_process::macos_bindings::inherit(&flow.definition, &mut snapshot)?;
+        crate::agent_process::plain_bindings::inherit_fan_out(
+            &flow.definition,
+            &mut snapshot,
+            &parent.node_id,
+            &flow.workspace,
+        )?;
         let frozen = event::encode(&snapshot)?;
         let entry = definition
             .definition
@@ -126,6 +161,21 @@ impl Store {
             "FanOutChildStarted",
             json!({"index":index,"child_flow_id":id}),
         );
+        if flow.definition.plain_agent_custody.is_some() {
+            let parent_start = store::find_event(&self.connection, &format!("{}:start", flow.id))?
+                .ok_or(Error::Corrupt)?;
+            if let Some(binding) = crate::agent_process::plain_bindings::fan_out_binding(
+                &flow.definition,
+                &snapshot,
+                &parent.node_id,
+                parent_start.payload["snapshot_hash"]
+                    .as_str()
+                    .ok_or(Error::Corrupt)?,
+                &event::digest(frozen.as_bytes()),
+            )? {
+                authorization.payload["plain_binding"] = binding;
+            }
+        }
         authorization.event_id.push_str(&format!(":{index}"));
         let start = NewEvent {
             event_id: format!("{id}:start"),
@@ -134,11 +184,20 @@ impl Store {
             kind: "Start".into(),
             payload: json!({"def_version":definition.def_version,"input_hash":event::digest(input_json.as_bytes()),"snapshot_hash":event::digest(frozen.as_bytes()),"entry":entry,"workspace_hash":event::digest(workspace.as_bytes())}),
         };
+        #[cfg(feature = "integration")]
+        let birth_context = self.integration_birth.clone();
+        #[cfg(feature = "integration")]
+        let birth_scope = std::cell::RefCell::new(None);
+        #[cfg(feature = "integration")]
+        let birth_database = self.database_path().to_path_buf();
+        #[cfg(feature = "integration")]
+        let guarded = self.schema_version >= 10;
         self.apply_events(|tx| {
             let current = store::get_node(tx,&parent.id)?;
             let current_flow = store::get_flow(tx,&parent.flow_instance_id)?;
             if current_flow.status != FlowStatus::Running || current.status != NodeStatus::Running
-                || current.attempt != parent.attempt { return Err(Error::AgentCancelled); }
+                || current.attempt != parent.attempt || current.input_snapshot != parent.input_snapshot
+                || current.flow_instance_id != parent.flow_instance_id { return Err(Error::AgentCancelled); }
             let failed: bool = sql(tx.query_row("SELECT EXISTS(SELECT 1 FROM fan_out_failures WHERE parent_node_id=?1 AND parent_attempt=?2)",params![parent.id,parent.attempt],|r|r.get(0)))?;
             let bad_child: bool = sql(tx.query_row("SELECT EXISTS(SELECT 1 FROM fan_out_children c JOIN flow_instances f ON f.id=c.child_flow_id JOIN node_instances n ON n.flow_instance_id=f.id WHERE c.parent_node_id=?1 AND c.parent_attempt=?2 AND (f.status IN ('failed','cancelled') OR n.status='failed'))",params![parent.id,parent.attempt],|r|r.get(0)))?;
             let parent_definition = store::get_flow(tx,&parent.flow_instance_id)?;
@@ -147,13 +206,35 @@ impl Store {
             crate::vault::bindings::verify(tx,&current_flow)?;
             let mut events = vec![authorization,start];
             if let Some(event) = crate::vault::bindings::frozen_event(&id,&snapshot)? { events.push(event); }
+            #[cfg(feature = "integration")]
+            if guarded {
+                let input = crate::integration::birth::Input {
+                    database: birth_database, parent: current, index, child: id.clone(), node: instance.clone(),
+                    snapshot_hash: event::digest(frozen.as_bytes()), input_hash: event::digest(input_json.as_bytes()),
+                    workspace_hash: event::digest(workspace.as_bytes()),
+                    events: events.iter().map(|event| Ok((event.event_id.clone(), event.content_hash()?))).collect::<Result<Vec<_>>>()?,
+                };
+                *birth_scope.borrow_mut() = crate::integration::birth::Scope::begin(tx, &birth_context, gate, input, BirthKey(()))?;
+            }
             Ok(events)
         },Some(event::secret_values(&input)),|tx,events| {
+            #[cfg(feature = "integration")]
+            let scoped = birth_scope.borrow();
+            #[cfg(feature = "integration")]
+            if let Some(scope) = scoped.as_ref() { scope.events(tx, events)?; }
             let event = &events[1];
             sql(tx.execute("INSERT INTO flow_instances(id,def_id,def_version,contract_version,definition_snapshot,input,workspace,status,current_node_ids,started_at,updated_at,last_event_seq,last_event_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,'running',?8,?9,?9,?10,?11)",params![id,definition.definition.flow.id,definition.def_version,definition.definition.flow.contract_version,frozen,input_json,workspace,event::encode(&vec![&instance])?,event.ts,event.seq,event.hash]))?;
+            #[cfg(feature = "integration")]
+            if let Some(scope) = scoped.as_ref() { scope.check(tx)?; }
             crate::vault::bindings::insert(tx,&id,&snapshot)?;
+            #[cfg(feature = "integration")]
+            if let Some(scope) = scoped.as_ref() { scope.check(tx)?; }
             store::insert_pending(tx,&id,entry,&instance,event.seq)?;
+            #[cfg(feature = "integration")]
+            if let Some(scope) = scoped.as_ref() { scope.arm_link(tx)?; }
             sql(tx.execute("INSERT INTO fan_out_children VALUES(?1,?2,?3,?4)",params![parent.id,parent.attempt,i64::try_from(index).map_err(|_|Error::Corrupt)?,id]))?;
+            #[cfg(feature = "integration")]
+            if let Some(scope) = scoped.as_ref() { scope.verify(tx)?; }
             Ok(true)
         })?;
         Ok(id)
@@ -283,6 +364,45 @@ pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
                     })
                     .ok_or(Error::Corrupt)?;
                 let expected_definition = original.fan_out_child(agent)?;
+                let parent_flow = store.flow(flow_id)?;
+                if parent_flow.definition.plain_agent_custody.is_some() {
+                    let mut projected = expected_definition.freeze();
+                    projected.execution_policy = parent_flow.definition.execution_policy.clone();
+                    projected.engine_semantics = parent_flow.definition.engine_semantics.clone();
+                    crate::vault::bindings::inherit(&parent_flow.definition, &mut projected)?;
+                    crate::agent_process::macos_bindings::inherit(
+                        &parent_flow.definition,
+                        &mut projected,
+                    )?;
+                    crate::agent_process::plain_bindings::inherit_fan_out(
+                        &parent_flow.definition,
+                        &mut projected,
+                        &node.node_id,
+                        &parent_flow.workspace,
+                    )?;
+                    let parent_start =
+                        store::find_event(&store.connection, &format!("{flow_id}:start"))?
+                            .ok_or(Error::Corrupt)?;
+                    let child_start = store::find_event(&store.connection, &format!("{id}:start"))?
+                        .ok_or(Error::Corrupt)?;
+                    let binding = crate::agent_process::plain_bindings::fan_out_binding(
+                        &parent_flow.definition,
+                        &projected,
+                        &node.node_id,
+                        parent_start.payload["snapshot_hash"]
+                            .as_str()
+                            .ok_or(Error::Corrupt)?,
+                        child_start.payload["snapshot_hash"]
+                            .as_str()
+                            .ok_or(Error::Corrupt)?,
+                    )?;
+                    if crate::event::canonical_encode(&projected)?
+                        != crate::event::canonical_encode(&child.definition)?
+                        || event.payload.get("plain_binding") != binding.as_ref()
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                }
                 let frozen = FrozenBatch::read(&node)?;
                 if child.definition.engine_semantics
                     != store.flow(flow_id)?.definition.engine_semantics

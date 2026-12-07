@@ -9,6 +9,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+#[cfg(feature = "integration")]
+#[path = "plain_link.rs"]
+pub(crate) mod plain_link;
 
 struct Role {
     key: String,

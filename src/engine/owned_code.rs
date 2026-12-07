@@ -22,7 +22,7 @@ impl OwnedCode {
         let receive = {
             // Closing admission and registering the join owner are indivisible.
             let stopped = self.stopped.lock().map_err(|_| Error::Storage)?;
-            if *stopped {
+            if *stopped || self.stop.is_cancelled() {
                 return Err(Error::Busy);
             }
             let blocking = tokio::task::spawn_blocking(work);
@@ -44,13 +44,20 @@ impl OwnedCode {
     }
 
     #[cfg(feature = "integration")]
-    pub(super) async fn interrupt_and_join(&self) -> Result<()> {
+    pub(super) fn request_stop(&self) -> Result<()> {
+        // Revocation still reaches running work if a later bookkeeping lock
+        // is poisoned. A failed join remains unconfirmed and retains its owner.
+        self.stop.cancel();
         {
             let mut stopped = self.stopped.lock().map_err(|_| Error::Storage)?;
             *stopped = true;
-            self.stop.cancel();
             self.joins.close();
         }
+        Ok(())
+    }
+    #[cfg(feature = "integration")]
+    pub(super) async fn interrupt_and_join(&self) -> Result<()> {
+        self.request_stop()?;
         // Cancellation-safe: a timeout drops only this wait, never its owners.
         // This proves task completion, not native closure or durable settlement.
         self.joins.wait().await;

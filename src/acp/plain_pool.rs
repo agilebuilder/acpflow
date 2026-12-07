@@ -43,13 +43,14 @@ impl Pool {
                     .plain_custody
                     .as_ref()
                     .ok_or(Error::Conflict)?;
-                context.validate_cached(integration, caller, physical_node)?;
                 if entry.fingerprint != context.fingerprint {
                     return Err(Error::Conflict);
                 }
                 if entry.session.healthy() {
+                    context.validate_cached(integration, caller, physical_node)?;
                     return Ok(entry.session.clone());
                 }
+                context.validate_retirement(integration, caller, physical_node)?;
             }
             let old = entries.remove(&key);
             if self.inner.capacity == 0 || entries.len() + pending.len() >= self.inner.capacity {
@@ -77,6 +78,9 @@ impl Pool {
                 .retire(integration)
                 .await?;
         }
+        // A miss/reset/TTL can leave a retained obligation outside Pool. Close
+        // only this exact logical role before attempting a replacement origin.
+        integration.retire_plain_role(caller, physical_node).await?;
         let slot = self
             .inner
             .slots

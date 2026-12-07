@@ -8,22 +8,45 @@ pub(super) fn record_link(
     attempt: u32,
     record: &LaunchRecord,
     transferred: bool,
+    events: &[crate::event::Event],
+    through: i64,
 ) -> Result<()> {
     let purpose = record.purpose.as_ref().ok_or(Error::Corrupt)?;
-    // A later checkpoint must validate the complete typed role-transfer chain;
-    // equal Runtime/role strings or a boolean transfer do not authorize reuse.
-    if transferred
-        || !record.authorized
-        || record.closed
-        || record.revoked
-        || record.birth_node_id != node.id
-        || record.birth_attempt != attempt
-        || purpose.physical_node_id != node.id
-        || purpose.attempt != attempt
+    if !record.authorized
+        || ((record.closed || record.revoked) && !transferred)
+        || purpose.physical_node_id != record.birth_node_id
+        || purpose.attempt != record.birth_attempt
         || purpose.birth_flow_id != node.flow_instance_id
         || !requires_plain_session_link(connection, node)?
     {
         return Err(Error::Corrupt);
+    }
+    if record.birth_node_id == node.id {
+        if record.birth_attempt != attempt || transferred {
+            return Err(Error::Corrupt);
+        }
+    } else {
+        let born = store::get_node(connection, &record.birth_node_id)?;
+        let link: crate::loop_region::NativeRoleLink = crate::loop_region::native_role_link(
+            connection,
+            events,
+            crate::loop_region::NativeRoleBinding {
+                born: &born,
+                birth_attempt: record.birth_attempt,
+                current: node,
+                attempt,
+                nonce: &record.nonce,
+            },
+            through,
+        )?;
+        if !link.matches(
+            &node.flow_instance_id,
+            (&record.birth_node_id, record.birth_attempt),
+            (&node.id, attempt),
+            &record.nonce,
+        ) {
+            return Err(Error::Corrupt);
+        }
     }
     let request = crate::integration::plain_history::request(connection, purpose, &record.nonce)?;
     validate_plain_origin(&record.origin, &request)?;

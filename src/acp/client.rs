@@ -364,6 +364,12 @@ async fn spawn_inner(
             while matches!(stderr.read(&mut bytes).await,Ok(n) if n>0) {}
         })
     });
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+    let native_write_fence = context
+        .as_ref()
+        .map(|context| context.scope.write_fence(&context.database))
+        .transpose()?
+        .flatten();
     let capture = Arc::new(Mutex::new(Capture {
         sink: sink.clone(),
         text: String::new(),
@@ -375,9 +381,16 @@ async fn spawn_inner(
         integration_write_fence: {
             #[cfg(windows)]
             {
-                plain.as_ref().map(|context| context.write_fence.clone())
+                plain
+                    .as_ref()
+                    .map(|context| context.write_fence.clone())
+                    .or(native_write_fence)
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            {
+                native_write_fence
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 None
             }
@@ -401,6 +414,12 @@ async fn spawn_inner(
         .as_ref()
         .map(|context| context.stop.clone())
         .unwrap_or(stop);
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+    if let Some(context) = &context {
+        // Register before starting initialization, including connections that
+        // fail or are abandoned before they can enter Pool.
+        context.scope.bind_runtime_stop(stop.clone())?;
+    }
     let mut initialization = SpawnCancellation {
         stop: stop.clone(),
         armed: true,

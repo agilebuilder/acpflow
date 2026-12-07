@@ -300,6 +300,9 @@ impl Pool {
                 .filter_map(|key| entries.remove(&key))
                 .collect::<Vec<_>>()
         };
+        for entry in &removed {
+            entry.session.request_stop();
+        }
         for entry in removed {
             entry.session.close().await;
         }
@@ -337,6 +340,9 @@ async fn reap(inner: &Inner, all: bool) {
             .filter_map(|key| entries.remove(&key))
             .collect::<Vec<_>>()
     };
+    for entry in &removed {
+        entry.session.request_stop();
+    }
     for entry in removed {
         entry.session.close().await;
     }

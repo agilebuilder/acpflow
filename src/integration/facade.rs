@@ -37,6 +37,31 @@ pub(crate) struct Bundle {
 }
 impl Bundle {
     pub(crate) fn read(connection: &Connection, workflow: &str, revision: &str) -> Result<Self> {
+        Self::read_checked(connection, workflow, revision, false)
+    }
+    // Authenticate an already-persisted catalog/birth association. This returns
+    // static metadata only and cannot grant Start, dispatch or a fresh epoch.
+    pub(crate) fn read_historical(
+        connection: &Connection,
+        workflow: &str,
+        revision: &str,
+    ) -> Result<Self> {
+        Self::read_checked(connection, workflow, revision, true)
+    }
+    #[cfg(all(test, windows))]
+    pub(crate) fn read_plain_family_checkpoint(
+        connection: &Connection,
+        workflow: &str,
+        revision: &str,
+    ) -> Result<Self> {
+        Self::read_checked(connection, workflow, revision, true)
+    }
+    fn read_checked(
+        connection: &Connection,
+        workflow: &str,
+        revision: &str,
+        family_checkpoint: bool,
+    ) -> Result<Self> {
         let raw: String = sql(connection.query_row(
             "SELECT bundle FROM integration_catalog WHERE workflow_id=?1 AND revision=?2",
             params![workflow, revision],
@@ -55,18 +80,25 @@ impl Bundle {
         {
             return Err(Error::Corrupt);
         }
-        bundle.loaded()?;
+        bundle.loaded_checked(family_checkpoint)?;
         Ok(bundle)
     }
     fn revision(&self) -> Result<String> {
         Ok(event::digest(event::canonical_encode(self)?.as_bytes()))
     }
     fn loaded(&self) -> Result<LoadedDefinition> {
+        self.loaded_checked(false)
+    }
+    fn loaded_checked(&self, family_checkpoint: bool) -> Result<LoadedDefinition> {
+        // This flag only relaxes static family shape in the private test path.
+        // Public catalog reads and all public Start paths always pass false.
+        let family_checkpoint = family_checkpoint && self.definition.plain_agent_custody.is_some();
         let loaded = LoadedDefinition::from_frozen(self.definition.clone())?;
         crate::agent_process::plain_bindings::validate_scope(&self.definition, &self.workspace)?;
         if self.definition.secret_bindings.is_some()
             || (super::native::has_secrets(&self.definition)
-                && !super::native::secret_only(&self.definition))
+                && !super::native::secret_only(&self.definition)
+                && !family_checkpoint)
         {
             return Err(Error::PermissionDenied);
         }
@@ -79,10 +111,26 @@ impl Bundle {
             ("interactive_v1", None) | (_, Some(_)) => return Err(Error::Corrupt),
             _ => {}
         }
-        if loaded.definition.loop_region.is_some()
+        if family_checkpoint
+            && loaded.definition.nodes.iter().any(|node| match node {
+                Node::Agent(agent) => {
+                    agent.secrets.is_empty()
+                        && !self
+                            .definition
+                            .plain_agent_custody
+                            .as_ref()
+                            .is_some_and(|descriptor| descriptor.nodes.contains_key(&agent.id))
+                }
+                _ => false,
+            })
+        {
+            return Err(Error::PermissionDenied);
+        }
+        if (!family_checkpoint && loaded.definition.loop_region.is_some())
             || loaded.definition.nodes.iter().any(|node| match node {
                 Node::Agent(a) => {
-                    a.fan_out.is_some() || matches!(a.permission, Permission::AutoApprove)
+                    (!family_checkpoint && a.fan_out.is_some())
+                        || matches!(a.permission, Permission::AutoApprove)
                 }
                 Node::Code(c) => !c.secrets.is_empty(),
                 Node::Approval(_) => !matches!(
@@ -473,6 +521,38 @@ impl Integration {
         profile: &str,
         questions: Option<Value>,
     ) -> Result<String> {
+        self.register_profile_questions_checked(
+            id, definition, workspace, profile, questions, false,
+        )
+    }
+    #[cfg(all(test, windows))]
+    pub(crate) fn register_plain_family_checkpoint(
+        &mut self,
+        id: &str,
+        definition: &LoadedDefinition,
+        workspace: &Path,
+    ) -> Result<String> {
+        if self.plain_selection.is_none() {
+            return Err(Error::PermissionDenied);
+        }
+        self.register_profile_questions_checked(
+            id,
+            definition,
+            workspace,
+            "permission_v1",
+            None,
+            true,
+        )
+    }
+    fn register_profile_questions_checked(
+        &mut self,
+        id: &str,
+        definition: &LoadedDefinition,
+        workspace: &Path,
+        profile: &str,
+        questions: Option<Value>,
+        family_checkpoint: bool,
+    ) -> Result<String> {
         // Reuse the exact public command's workflow syntax.
         Request::try_from(Command::Start {
             v: 1,
@@ -501,7 +581,16 @@ impl Integration {
             profile: profile.into(),
             questions,
         };
-        bundle.loaded()?;
+        bundle.loaded_checked(family_checkpoint)?;
+        if family_checkpoint && super::native::has_secrets(&bundle.definition) {
+            if guard::version(&self.store.connection)? != 2 {
+                return Err(Error::PermissionDenied);
+            }
+            self.native_host
+                .as_ref()
+                .ok_or(Error::PermissionDenied)?
+                .matches(self.store.database_path())?;
+        }
         if bundle.definition.plain_agent_custody.is_none() {
             self.native_owner(&bundle.definition)?;
         }
@@ -513,7 +602,7 @@ impl Integration {
             "INSERT OR IGNORE INTO integration_catalog VALUES(?1,?2,?3)",
             params![id, revision, event::canonical_encode(&bundle)?],
         ))?;
-        Bundle::read(&self.store.connection, id, &revision)?;
+        Bundle::read_checked(&self.store.connection, id, &revision, family_checkpoint)?;
         Ok(revision)
     }
     pub(crate) fn catalog_profile(

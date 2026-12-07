@@ -849,16 +849,41 @@ fn native_identity(connection: &Connection, authority: &Authority, ids: &[String
     {
         return Err(Error::Corrupt);
     }
+    let root_flow = crate::store::get_flow(connection, &authority.flow)?;
+    let marked = root_flow.definition.plain_agent_custody.is_some();
+    if marked && !super::native::marked_cleanup_family(&root_flow.definition, &root_flow.workspace)?
+    {
+        return Err(Error::PermissionDenied);
+    }
     for id in ids {
         let flow = crate::store::get_flow(connection, id)?;
-        if !super::native::secret_only(&flow.definition) {
+        let allowed = if marked {
+            super::native::marked_cleanup_family(&flow.definition, &flow.workspace)?
+                || (flow.definition.plain_agent_custody.is_none()
+                    && super::native::secret_only(&flow.definition))
+        } else {
+            super::native::secret_only(&flow.definition)
+        };
+        if !allowed {
             return Err(Error::PermissionDenied);
         }
-        crate::vault::bindings::verify(connection, &flow)?;
-        let code:bool=sql(connection.query_row("SELECT EXISTS(SELECT 1 FROM code_runs c JOIN node_instances n ON n.id=c.node_instance_id WHERE n.flow_instance_id=?1)",[id],|row|row.get(0)))?;
-        if code {
-            return Err(Error::Busy);
+        if marked {
+            let loaded =
+                crate::definition::LoadedDefinition::from_frozen_audit(flow.definition.clone())?;
+            if loaded.def_version != flow.def_version {
+                return Err(Error::Corrupt);
+            }
         }
+        crate::vault::bindings::verify(connection, &flow)?;
+        if !marked {
+            // Preserve the pre-existing unmarked Secret-only restriction.
+            let code:bool=sql(connection.query_row("SELECT EXISTS(SELECT 1 FROM code_runs c JOIN node_instances n ON n.id=c.node_instance_id WHERE n.flow_instance_id=?1)",[id],|row|row.get(0)))?;
+            if code {
+                return Err(Error::Busy);
+            }
+        }
+        // Coexistence is not Code settlement. Native facts still consume only
+        // sealed kind-specific proofs; recover_code remains a separate duty.
     }
     Ok(())
 }
@@ -877,7 +902,20 @@ pub(crate) fn native_flows(store: &Store, authority: &Arc<Authority>) -> Result<
         .iter()
         .map(|id| Store::maintenance_lock(store.database_path(), id))
         .collect::<Result<Vec<_>>>()?;
-    store.consistent_read(|store| native_identity(&store.connection, authority, &ids))?;
+    store.consistent_read(|store| {
+        native_identity(&store.connection, authority, &ids)?;
+        if store
+            .flow(&authority.flow)?
+            .definition
+            .plain_agent_custody
+            .is_some()
+        {
+            for id in &ids {
+                crate::recovery::validate_snapshot(store, &store.flow(id)?)?;
+            }
+        }
+        Ok(())
+    })?;
     Ok(ids)
 }
 

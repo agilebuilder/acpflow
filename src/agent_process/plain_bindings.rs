@@ -1,14 +1,15 @@
 //! Frozen plain metadata validation. This module does not admit execution.
-use super::plain_model::{self, Descriptor};
+use super::plain_model::{self, Descriptor, ScopeInput};
 #[cfg(feature = "integration")]
-use super::plain_model::{Deployment, Environment, NodeBinding, ScopeInput, Workspace};
+use super::plain_model::{Deployment, Environment, NodeBinding, Workspace};
 use crate::{
     Error, Result,
     definition::{FrozenDefinition, Node},
 };
 use serde::{Deserialize, Deserializer, de::Error as _};
 #[cfg(feature = "integration")]
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Absence preserves legacy bytes; explicit null is never an opt-out.
 pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
@@ -116,7 +117,6 @@ pub(crate) fn validate_shape(frozen: &FrozenDefinition) -> Result<()> {
 
 /// Recompute against the persisted canonical workspace, without reopening assets
 /// or requiring the workspace/deployment to remain present during cold cleanup.
-#[cfg(feature = "integration")]
 pub(crate) fn validate_scope(frozen: &FrozenDefinition, workspace: &Path) -> Result<()> {
     validate_shape(frozen)?;
     let Some(descriptor) = &frozen.plain_agent_custody else {
@@ -143,6 +143,103 @@ pub(crate) fn validate_scope(frozen: &FrozenDefinition, workspace: &Path) -> Res
         }
     }
     Ok(())
+}
+
+/// Derive only the actual single-Agent fan-out entry from its immutable parent.
+/// This never reopens a current deployment or registers a new operator profile.
+pub(crate) fn inherit_fan_out(
+    parent: &FrozenDefinition,
+    child: &mut FrozenDefinition,
+    role: &str,
+    workspace: &Path,
+) -> Result<()> {
+    if child.plain_agent_custody.is_some() {
+        return Err(Error::Conflict);
+    }
+    let Some(descriptor) = &parent.plain_agent_custody else {
+        return Ok(());
+    };
+    validate_scope(parent, workspace)?;
+    let loaded = crate::definition::LoadedDefinition::from_frozen_audit(parent.clone())?;
+    let collector = loaded
+        .definition
+        .nodes
+        .iter()
+        .find_map(|node| match node {
+            Node::Agent(agent) if agent.id == role && agent.fan_out.is_some() => Some(agent),
+            _ => None,
+        })
+        .ok_or(Error::Corrupt)?;
+    let mut expected = loaded.fan_out_child(collector)?.freeze();
+    expected.execution_policy = parent.execution_policy.clone();
+    expected.engine_semantics = parent.engine_semantics.clone();
+    crate::vault::bindings::inherit(parent, &mut expected)?;
+    super::macos_bindings::inherit(parent, &mut expected)?;
+    if crate::event::canonical_encode(child)? != crate::event::canonical_encode(&expected)? {
+        return Err(Error::Conflict);
+    }
+    let Some(original) = descriptor.nodes.get(role) else {
+        // A secret/unselected entry gains no plain descriptor through derivation.
+        return Ok(());
+    };
+    let agent = selected_agent(child, role)?;
+    let runtime = child.runtimes.get(&agent.runtime).ok_or(Error::Corrupt)?;
+    let mut binding = original.clone();
+    binding.runtime_sha256 = plain_model::runtime_fingerprint(runtime)?;
+    binding.scope_sha256 = ScopeInput {
+        executor: binding.executor,
+        runtime_sha256: &binding.runtime_sha256,
+        deployment_sha256: &binding.deployment_sha256,
+        environment: binding.environment,
+        workspace: binding.workspace,
+        workspace_path: workspace.to_str().ok_or(Error::Workspace)?,
+        workdir_policy: &agent.workdir_policy,
+        permission: &agent.permission,
+        execution_policy: &child.execution_policy,
+    }
+    .fingerprint()?;
+    let deployment = descriptor
+        .deployments
+        .get(&binding.deployment_sha256)
+        .ok_or(Error::Corrupt)?
+        .clone();
+    child.plain_agent_custody = Some(Descriptor {
+        v: descriptor.v,
+        nodes: [(role.to_owned(), binding.clone())].into_iter().collect(),
+        deployments: [(binding.deployment_sha256, deployment)]
+            .into_iter()
+            .collect(),
+    });
+    validate_scope(child, workspace)
+}
+
+/// Value-free child-birth facts. The event is authenticated by the existing
+/// family writer; these hashes are never a launch or transfer capability.
+pub(crate) fn fan_out_binding(
+    parent: &FrozenDefinition,
+    child: &FrozenDefinition,
+    role: &str,
+    parent_snapshot_hash: &str,
+    child_snapshot_hash: &str,
+) -> Result<Option<serde_json::Value>> {
+    let Some(parent_descriptor) = &parent.plain_agent_custody else {
+        return Ok(None);
+    };
+    if !super::macos_model::valid_digest(parent_snapshot_hash)
+        || !super::macos_model::valid_digest(child_snapshot_hash)
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(Some(serde_json::json!({
+        "version": 1,
+        "parent_snapshot_hash": parent_snapshot_hash,
+        "child_snapshot_hash": child_snapshot_hash,
+        "parent_descriptor_hash": parent_descriptor.nodes.get(role)
+            .map(plain_model::NodeBinding::fingerprint).transpose()?,
+        "child_descriptor_hash": child.plain_agent_custody.as_ref()
+            .and_then(|descriptor| descriptor.nodes.get(role))
+            .map(plain_model::NodeBinding::fingerprint).transpose()?,
+    })))
 }
 
 #[cfg(test)]

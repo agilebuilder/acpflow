@@ -94,6 +94,27 @@ pub(crate) fn secret_only(frozen: &FrozenDefinition) -> bool {
         })
 }
 
+/// Closed cleanup shape for an authenticated marked family, not a Start grant.
+/// Secret-only derived children keep the original separate profile.
+pub(crate) fn marked_cleanup_family(frozen: &FrozenDefinition, workspace: &Path) -> Result<bool> {
+    let Some(descriptor) = &frozen.plain_agent_custody else {
+        return Ok(false);
+    };
+    crate::agent_process::plain_bindings::validate_scope(frozen, workspace)?;
+    Ok(frozen.definition.nodes.iter().all(|node| match node {
+        Node::Agent(agent) => {
+            !matches!(agent.permission, crate::definition::Permission::AutoApprove)
+                && if agent.secrets.is_empty() {
+                    descriptor.nodes.contains_key(&agent.id)
+                } else {
+                    !descriptor.nodes.contains_key(&agent.id)
+                }
+        }
+        Node::Code(code) => code.secrets.is_empty(),
+        Node::Approval(_) | Node::Gate(_) => true,
+    }))
+}
+
 /// Operator-selected immutable metadata, not a native host or launch grant.
 /// Marked catalogs remain non-executable until their native dispatcher is enabled.
 pub struct PlainAgentSelection {
