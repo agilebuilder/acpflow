@@ -395,6 +395,28 @@ impl Drop for Controller {
         self.authority.live.store(false, Ordering::Release);
     }
 }
+/// Trusted staging handle; no transport capability or native recovery claim.
+/// Failed/unknown confirmation retains its actual lock and no business rights.
+#[doc(hidden)]
+pub struct DetachedAcquisition {
+    pending: Arc<super::cleanup::acquisition::Pending>,
+}
+impl DetachedAcquisition {
+    #[cfg(all(test, windows, feature = "test-hooks"))]
+    pub(crate) fn pending_for_test(&self) -> &Arc<super::cleanup::acquisition::Pending> {
+        &self.pending
+    }
+    pub fn confirm(&self, caller: &Caller) -> Result<Controller> {
+        let (authority, path) = super::cleanup::acquisition::confirm(&self.pending, caller)?;
+        Ok(Controller {
+            authority,
+            path,
+            engine: Arc::default(),
+            started: false,
+            native_host: None,
+        })
+    }
+}
 pub struct StartReceipt {
     pub view: OperationView,
     pub controller: Option<Controller>,
@@ -698,6 +720,34 @@ impl Integration {
             installation,
             principal: principal.into(),
             session,
+        })
+    }
+    /// Internal staging for an already proven nonterminal Detached checkpoint.
+    /// Native workflows remain gated pending per-platform recovery qualification.
+    /// Attach itself never prompts, decides, unlocks a Vault or continues work.
+    #[doc(hidden)]
+    pub fn begin_detached_acquisition(
+        &self,
+        caller: &Caller,
+        request: &Request,
+    ) -> Result<DetachedAcquisition> {
+        let Command::Attach { operation_id, .. } = request.command() else {
+            return Err(Error::Transition);
+        };
+        let flow = self.inspect(caller, operation_id)?.flow_id;
+        if self
+            .store
+            .flow(&flow)?
+            .definition
+            .definition
+            .nodes
+            .iter()
+            .any(|node| matches!(node, Node::Agent(_)))
+        {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(DetachedAcquisition {
+            pending: super::cleanup::acquisition::begin(&self.store, caller, request)?,
         })
     }
     pub fn inspect(&self, caller: &Caller, operation: &str) -> Result<OperationView> {

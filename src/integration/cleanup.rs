@@ -1,5 +1,6 @@
 //! Connection-private cleanup rows. No public SQL/event/callback grant exists.
 use super::guard::Authority;
+pub(crate) mod acquisition;
 #[cfg(windows)]
 #[path = "cleanup/cold_plain.rs"]
 mod cold_plain;
@@ -94,13 +95,41 @@ impl Change {
         RowKey(values)
     }
 }
-struct Plan {
+struct Rows {
+    token: Arc<()>,
     remaining: BTreeMap<RowKey, usize>,
     changes: Vec<Change>,
     failed: bool,
 }
+impl Rows {
+    fn new(changes: Vec<Change>) -> Self {
+        let mut remaining = BTreeMap::new();
+        for change in &changes {
+            *remaining.entry(change.key()).or_insert(0) += 1;
+        }
+        Self {
+            token: Arc::new(()),
+            remaining,
+            changes,
+            failed: false,
+        }
+    }
+}
+struct CleanupPlan(Rows);
+enum Domain {
+    Cleanup(CleanupPlan),
+    Acquisition(acquisition::Plan),
+}
+impl Domain {
+    fn rows_mut(&mut self) -> &mut Rows {
+        match self {
+            Self::Cleanup(plan) => &mut plan.0,
+            Self::Acquisition(plan) => &mut plan.rows,
+        }
+    }
+}
 #[derive(Clone, Default)]
-pub(crate) struct Context(Arc<Mutex<Option<Plan>>>);
+pub(crate) struct Context(Arc<Mutex<Option<Domain>>>);
 pub(super) fn register(connection: &Connection) -> Result<Context> {
     let context = Context::default();
     let mode = context.clone();
@@ -135,9 +164,10 @@ pub(super) fn register(connection: &Connection) -> Result<Context> {
                     .0
                     .lock()
                     .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                let Some(plan) = state.as_mut() else {
+                let Some(domain) = state.as_mut() else {
                     return Ok(false);
                 };
+                let plan = domain.rows_mut();
                 let Some(left) = plan.remaining.get_mut(&key) else {
                     plan.failed = true;
                     return Ok(false);
@@ -155,40 +185,51 @@ pub(super) fn register(connection: &Connection) -> Result<Context> {
     }
     Ok(context)
 }
-struct Scope(Context);
+struct Scope {
+    context: Context,
+    token: Arc<()>,
+}
 impl Scope {
     fn install(context: &Context, changes: Vec<Change>) -> Result<Self> {
         let mut state = context.0.lock().map_err(|_| Error::Storage)?;
-        if let Some(plan) = state.as_mut() {
-            plan.failed = true;
+        if let Some(domain) = state.as_mut() {
+            domain.rows_mut().failed = true;
             return Err(Error::Busy);
         }
-        let mut remaining = BTreeMap::new();
-        for change in &changes {
-            *remaining.entry(change.key()).or_insert(0) += 1;
-        }
-        *state = Some(Plan {
-            remaining,
-            changes,
-            failed: false,
-        });
-        Ok(Self(context.clone()))
+        let rows = Rows::new(changes);
+        let token = rows.token.clone();
+        *state = Some(Domain::Cleanup(CleanupPlan(rows)));
+        Ok(Self {
+            context: context.clone(),
+            token,
+        })
     }
     fn verify(&self, connection: &Connection) -> Result<()> {
-        let state = self.0.0.lock().map_err(|_| Error::Storage)?;
-        let plan = state.as_ref().ok_or(Error::Corrupt)?;
-        if plan.failed || plan.remaining.values().any(|left| *left != 0) {
+        let state = self.context.0.lock().map_err(|_| Error::Storage)?;
+        let Some(Domain::Cleanup(plan)) = state.as_ref() else {
+            return Err(Error::Corrupt);
+        };
+        if !Arc::ptr_eq(&plan.0.token, &self.token) {
+            return Err(Error::Corrupt);
+        }
+        if plan.0.failed || plan.0.remaining.values().any(|left| *left != 0) {
             return Err(Error::PermissionDenied);
         }
-        verify_rows(connection, &plan.changes)
+        verify_rows(connection, &plan.0.changes)
     }
     fn receipt(self) -> Result<Receipt> {
-        let mut state = self.0.0.lock().map_err(|_| Error::Storage)?;
-        let plan = state.take().ok_or(Error::Corrupt)?;
-        if plan.failed || plan.remaining.values().any(|left| *left != 0) {
+        let mut state = self.context.0.lock().map_err(|_| Error::Storage)?;
+        if !matches!(state.as_ref(), Some(Domain::Cleanup(plan)) if Arc::ptr_eq(&plan.0.token, &self.token))
+        {
+            return Err(Error::Corrupt);
+        }
+        let Some(Domain::Cleanup(plan)) = state.take() else {
+            return Err(Error::Corrupt);
+        };
+        if plan.0.failed || plan.0.remaining.values().any(|left| *left != 0) {
             return Err(Error::PermissionDenied);
         }
-        Ok(Receipt(plan.changes))
+        Ok(Receipt(plan.0.changes))
     }
 }
 struct Receipt(Vec<Change>);
@@ -261,9 +302,14 @@ fn verify_rows(connection: &Connection, changes: &[Change]) -> Result<()> {
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        match self.0.0.lock() {
-            Ok(mut state) => *state = None,
-            Err(poison) => *poison.into_inner() = None,
+        let mut state = match self.context.0.lock() {
+            Ok(state) => state,
+            Err(poison) => poison.into_inner(),
+        };
+        // An old scope must never clear a newer or differently typed domain.
+        if matches!(state.as_ref(), Some(Domain::Cleanup(plan)) if Arc::ptr_eq(&plan.0.token, &self.token))
+        {
+            *state = None;
         }
     }
 }
