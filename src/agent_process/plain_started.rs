@@ -55,9 +55,9 @@ impl Store {
         prepared.attempted = true;
         let result = self.apply_events(
             |tx| {
-                crate::integration::plain_history::current(tx, caller, purpose)?;
-                let request = crate::integration::plain_history::request(
+                let request = crate::integration::plain_history::fresh_request(
                     tx,
+                    caller,
                     purpose,
                     &prepared.request.nonce,
                 )?;

@@ -31,7 +31,8 @@ impl PlainRequestMetadata {
 impl Integration {
     /// Inspect the current declared plain Agent's exact database-bound request.
     /// This Rust-only preview does not admit marked Start or core dispatch.
-    /// Epoch transitions remain unavailable until attach history is implemented.
+    /// Latest acquisition history authenticates the current caller; this preview
+    /// still creates no native identity or execution authority.
     pub fn plain_request_metadata(
         &self,
         caller: &Caller,
@@ -56,10 +57,7 @@ fn build(
     }
     let view = read_view(&store.connection, caller, operation)?;
     caller.check(&store.connection, Some((&view.workflow, &view.revision)))?;
-    if view.status != FlowStatus::Running
-        || view.controller_phase != ControllerPhase::Active
-        || view.controller_epoch != 1
-    {
+    if view.status != FlowStatus::Running || view.controller_phase != ControllerPhase::Active {
         return Err(Error::Transition);
     }
     let controller_session: String = sql(store.connection.query_row(
@@ -87,14 +85,6 @@ fn build(
         |row| row.get(0),
     ))?;
     if root.as_deref() != Some(view.flow_id.as_str()) {
-        return Err(Error::PermissionDenied);
-    }
-    let binding = store::find_event(
-        &store.connection,
-        &format!("{}:integration-bound", view.flow_id),
-    )?
-    .ok_or(Error::Corrupt)?;
-    if binding.payload["session_id"].as_str() != Some(caller.session.as_str()) {
         return Err(Error::PermissionDenied);
     }
     let flow = store.flow(&node.flow_instance_id)?;

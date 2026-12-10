@@ -53,6 +53,28 @@ pub(crate) struct Current {
     pub session: String,
     pub phase: ControllerPhase,
 }
+struct Interval {
+    epoch: u64,
+    session: String,
+    start: i64,
+    end: Option<i64>,
+}
+struct History {
+    current: Current,
+    intervals: Vec<Interval>,
+}
+fn close_interval(intervals: &mut [Interval], epoch: u64, seq: i64) -> Result<()> {
+    let interval = intervals.last_mut().ok_or(Error::Corrupt)?;
+    if interval.epoch != epoch || seq <= interval.start {
+        return Err(Error::Corrupt);
+    }
+    // Terminal flow history can end business eligibility before its later
+    // administrative Quiescing/Detached transition. Never extend it again.
+    if interval.end.is_none() {
+        interval.end = Some(seq);
+    }
+    Ok(())
+}
 struct Replay<'a> {
     root: &'a str,
     operation: &'a str,
@@ -62,6 +84,8 @@ struct Replay<'a> {
     current: Option<Current>,
     detached: Option<String>,
     terminal: bool,
+    intervals: Vec<Interval>,
+    last_seq: i64,
 }
 fn payload<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     // Deserialize the original SQL JSON directly: Value would erase duplicate
@@ -70,9 +94,10 @@ fn payload<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
 }
 impl Replay<'_> {
     fn step(&mut self, event: &Event, raw: &str) -> Result<()> {
-        if event.flow_instance_id != self.root {
+        if event.seq <= self.last_seq || event.flow_instance_id != self.root {
             return Err(Error::Corrupt);
         }
+        self.last_seq = event.seq;
         let control = matches!(
             event.kind.as_str(),
             "IntegrationOperationBound"
@@ -89,7 +114,11 @@ impl Replay<'_> {
                     event.kind.as_str(),
                     "CancelRequested" | "FlowFailed" | "FlowOutputsEvaluated" | "FlowOutputFailed"
                 )
+                && !self.terminal
             {
+                if let Some(owner) = &self.current {
+                    close_interval(&mut self.intervals, owner.epoch, event.seq)?;
+                }
                 self.terminal = true;
             }
             return Ok(());
@@ -110,6 +139,12 @@ impl Replay<'_> {
             {
                 return Err(Error::Corrupt);
             }
+            self.intervals.push(Interval {
+                epoch: 1,
+                session: bound.session_id.clone(),
+                start: event.seq,
+                end: None,
+            });
             self.current = Some(Current {
                 epoch: 1,
                 session: bound.session_id,
@@ -143,6 +178,12 @@ impl Replay<'_> {
             {
                 return Err(Error::Corrupt);
             }
+            self.intervals.push(Interval {
+                epoch: attached.controller_epoch,
+                session: attached.session_id.clone(),
+                start: event.seq,
+                end: None,
+            });
             current.epoch = attached.controller_epoch;
             current.session = attached.session_id;
             current.phase = ControllerPhase::Active;
@@ -164,6 +205,7 @@ impl Replay<'_> {
             {
                 return Err(Error::Corrupt);
             }
+            close_interval(&mut self.intervals, current.epoch, event.seq)?;
             current.phase = ControllerPhase::Quiescing;
         } else {
             let legacy_terminal = self.terminal
@@ -180,6 +222,7 @@ impl Replay<'_> {
             {
                 return Err(Error::Corrupt);
             }
+            close_interval(&mut self.intervals, current.epoch, event.seq)?;
             current.phase = ControllerPhase::Detached;
             self.detached = Some(event.event_id.clone());
         }
@@ -189,7 +232,7 @@ impl Replay<'_> {
 
 /// The caller must authenticate the chain/admission in the same read or write
 /// snapshot. Deliberately do not recursively invoke Agent journal verification.
-pub(crate) fn read(connection: &Connection, operation: &str) -> Result<Current> {
+fn history(connection: &Connection, operation: &str) -> Result<History> {
     let (root, principal, creation_session, revision): (String,String,String,String) = sql(connection.query_row(
         "SELECT flow_id,principal_id,session_id,revision FROM integration_operations WHERE operation_id=?1", [operation],
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))))?;
@@ -202,6 +245,8 @@ pub(crate) fn read(connection: &Connection, operation: &str) -> Result<Current> 
         current: None,
         detached: None,
         terminal: false,
+        intervals: Vec::new(),
+        last_seq: 0,
     };
     let events = store::events_for(connection, &root)?;
     if events.first().is_none_or(|e| e.kind != "Start") {
@@ -250,7 +295,46 @@ pub(crate) fn read(connection: &Connection, operation: &str) -> Result<Current> 
     {
         return Err(Error::Corrupt);
     }
-    Ok(current)
+    Ok(History {
+        current,
+        intervals: replay.intervals,
+    })
+}
+
+pub(crate) fn read(connection: &Connection, operation: &str) -> Result<Current> {
+    Ok(history(connection, operation)?.current)
+}
+
+/// Historical metadata only, under the caller's authenticated SQL snapshot.
+/// This cannot mint a native identity, Started receipt, grant or send permit.
+pub(crate) fn birth_owner(
+    connection: &Connection,
+    operation: &str,
+    epoch: u64,
+    seq: i64,
+) -> Result<Current> {
+    let history = history(connection, operation)?;
+    let exists: bool = sql(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM event_log WHERE seq=?1)",
+        [seq],
+        |row| row.get(0),
+    ))?;
+    if !exists {
+        return Err(Error::Corrupt);
+    }
+    let interval = history
+        .intervals
+        .iter()
+        .find(|window| window.epoch == epoch)
+        .ok_or(Error::Corrupt)?;
+    if seq <= interval.start || interval.end.is_some_and(|end| seq >= end) {
+        return Err(Error::Corrupt);
+    }
+    Ok(Current {
+        epoch,
+        session: interval.session.clone(),
+        phase: ControllerPhase::Active,
+    })
 }
 
 #[cfg(test)]
@@ -275,3 +359,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../tests/support/m3_birth_history_independent.rs"]
+mod independent;

@@ -8,13 +8,13 @@ use crate::{
 };
 use rusqlite::Connection;
 
-pub(crate) fn request(
+fn frozen_request(
     connection: &Connection,
     purpose: &plain_protocol::PlainOriginBinding,
     nonce: &str,
 ) -> Result<plain_protocol::PlainAuthorization> {
     purpose.validate()?;
-    if purpose.controller_epoch != 1 || super::guard::version(connection)? != 2 {
+    if super::guard::version(connection)? != 2 {
         return Err(Error::Corrupt);
     }
     let flow = store::get_flow(connection, &purpose.birth_flow_id)?;
@@ -120,6 +120,48 @@ pub(crate) fn request(
     Ok(request)
 }
 
+/// Read an actual recorded birth, never a pre-spawn authorization constructor.
+pub(crate) fn request(
+    connection: &Connection,
+    purpose: &plain_protocol::PlainOriginBinding,
+    nonce: &str,
+) -> Result<plain_protocol::PlainAuthorization> {
+    let request = frozen_request(connection, purpose, nonce)?;
+    let birth = store::find_event(connection, &format!("agent:{nonce}:AgentLaunchStarted"))?
+        .ok_or(Error::Corrupt)?;
+    if birth.kind != "AgentLaunchStarted"
+        || birth.flow_instance_id != purpose.birth_flow_id
+        || birth.node_instance_id.as_deref() != Some(purpose.physical_node_id.as_str())
+        || birth.payload["_engine_audit_only"] == true
+        || birth.payload["agent_control"]["action"] != "start"
+        || birth.payload["agent_control"]["record"]["nonce"].as_str() != Some(nonce)
+        || birth.payload["agent_control"]["record"]["purpose"]
+            != serde_json::to_value(purpose).map_err(|_| Error::Corrupt)?
+    {
+        return Err(Error::Corrupt);
+    }
+    super::controller_history::birth_owner(
+        connection,
+        &purpose.operation_id,
+        purpose.controller_epoch,
+        birth.seq,
+    )?;
+    Ok(request)
+}
+
+/// Fresh metadata for the separately authenticated real pre-Started barrier.
+/// It does not reconstruct any prior commit or native execution capability.
+#[cfg(windows)]
+pub(crate) fn fresh_request(
+    connection: &Connection,
+    caller: &super::facade::Caller,
+    purpose: &plain_protocol::PlainOriginBinding,
+    nonce: &str,
+) -> Result<plain_protocol::PlainAuthorization> {
+    current(connection, caller, purpose)?;
+    frozen_request(connection, purpose, nonce)
+}
+
 #[cfg(windows)]
 pub(crate) fn current(
     connection: &Connection,
@@ -129,20 +171,12 @@ pub(crate) fn current(
     caller.check(connection, None)?;
     let view = super::facade::read_view(connection, caller, &purpose.operation_id)?;
     caller.check(connection, Some((&view.workflow, &view.revision)))?;
-    let session: String = sql(connection.query_row(
-        "SELECT session_id FROM integration_controllers WHERE operation_id=?1",
-        [&purpose.operation_id],
-        |row| row.get(0),
-    ))?;
-    let creation_session: String = sql(connection.query_row(
-        "SELECT session_id FROM integration_operations WHERE operation_id=?1",
-        [&purpose.operation_id],
-        |row| row.get(0),
-    ))?;
+    let owner = super::controller_history::read(connection, &purpose.operation_id)?;
     let flow = store::get_flow(connection, &purpose.birth_flow_id)?;
     let node = store::get_node(connection, &purpose.physical_node_id)?;
-    if session != caller.session
-        || creation_session != caller.session
+    if owner.session != caller.session
+        || owner.epoch != purpose.controller_epoch
+        || owner.phase != super::facade::ControllerPhase::Active
         || view.flow_id != purpose.root_flow_id
         || view.controller_epoch != purpose.controller_epoch
         || view.controller_phase != super::facade::ControllerPhase::Active

@@ -823,14 +823,6 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
                             &record.nonce,
                         )?;
                         validate_plain_origin(&record.origin, &request)?;
-                        let bound = store::find_event(
-                            connection,
-                            &format!("{}:integration-bound", purpose.root_flow_id),
-                        )?
-                        .ok_or(Error::Corrupt)?;
-                        if bound.seq >= event.seq {
-                            return Err(Error::Corrupt);
-                        }
                         request.request_hash
                     }
                     #[cfg(not(feature = "integration"))]

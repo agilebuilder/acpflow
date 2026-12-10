@@ -367,6 +367,7 @@
     "tests/support/m3_acquired_continue_independent.rs",
     "tests/support/m3_acquisition_independent.rs",
     "tests/support/m3_agent_change_independent.rs",
+    "tests/support/m3_birth_history_independent.rs",
     "tests/support/m3_cleanup_code_proof_independent.rs",
     "tests/support/m3_cleanup_context_independent.rs",
     "tests/support/m3_combined_code_stop_independent.rs",
