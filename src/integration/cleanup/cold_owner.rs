@@ -3,8 +3,10 @@
 use super::*;
 use crate::integration::{controller_history, facade::ControllerPhase};
 use std::{path::Path, sync::atomic::AtomicBool};
+#[path = "cold_fencing.rs"]
+pub(in crate::integration) mod fencing;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Identity {
     installation: String,
     principal: String,
@@ -142,6 +144,24 @@ impl ColdOwner {
     /// Recheck retained responsibility and held resources. This returns no proof
     /// of process exit and authorizes no cleanup write by itself.
     pub(in crate::integration) fn check(&self) -> Result<()> {
+        self.check_resources()?;
+        self.store.consistent_read(|s| {
+            if inspect(
+                s,
+                &self.identity.installation,
+                &self.identity.operation,
+                self.identity.epoch,
+            )? != self.identity
+            {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        })
+    }
+
+    // This authenticates retained in-memory resources, not today's history or
+    // closure. The fencing coordinator needs it while a commit is unknown.
+    fn check_resources(&self) -> Result<()> {
         let authority = &self.authority;
         if authority.live.load(Ordering::Acquire)
             || authority.tool_permissions
@@ -175,18 +195,7 @@ impl ColdOwner {
         {
             return Err(Error::Busy);
         }
-        self.store.consistent_read(|s| {
-            if inspect(
-                s,
-                &self.identity.installation,
-                &self.identity.operation,
-                self.identity.epoch,
-            )? != self.identity
-            {
-                return Err(Error::Conflict);
-            }
-            Ok(())
-        })
+        Ok(())
     }
 }
 

@@ -1,0 +1,290 @@
+//! Exact cold Quiescing attempt with original connection and positive retention.
+use super::*;
+use std::{path::PathBuf, sync::OnceLock};
+
+type Key = (PathBuf, String);
+struct Attempt {
+    rows: Receipt,
+    event: Event,
+    committed: bool,
+}
+struct Body {
+    owner: ColdOwner,
+    attempt: Option<Attempt>,
+    confirmed: bool,
+}
+pub(in crate::integration) struct Recovery {
+    key: Key,
+    body: Mutex<Body>,
+}
+fn registry() -> &'static Mutex<BTreeMap<Key, Arc<Recovery>>> {
+    static VALUE: OnceLock<Mutex<BTreeMap<Key, Arc<Recovery>>>> = OnceLock::new();
+    VALUE.get_or_init(Mutex::default)
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+#[derive(Clone, Copy)]
+pub(crate) enum TestFault {
+    AbortBeforeCommit,
+    LoseObservation,
+    BlockConfirmation,
+}
+#[cfg(all(test, feature = "test-hooks"))]
+std::thread_local! {
+    static FAULT: std::cell::Cell<Option<TestFault>> = const { std::cell::Cell::new(None) };
+    static BLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(all(test, feature = "test-hooks"))]
+pub(crate) fn set_test_fault(fault: TestFault) {
+    FAULT.with(|f| {
+        assert!(f.get().is_none());
+        f.set(Some(fault));
+    });
+}
+
+impl Recovery {
+    /// Private local cleanup only. A target is never a business credential.
+    pub(in crate::integration) fn begin(
+        path: &Path,
+        installation: &str,
+        operation: &str,
+        epoch: u64,
+    ) -> Result<Arc<Self>> {
+        let key = (
+            path.canonicalize().map_err(|_| Error::Storage)?,
+            operation.into(),
+        );
+        let saved = registry()
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .get(&key)
+            .cloned();
+        if let Some(saved) = saved {
+            {
+                let body = saved.body.lock().map_err(|_| Error::Storage)?;
+                if body.owner.identity.installation != installation
+                    || body.owner.identity.epoch != epoch
+                {
+                    return Err(Error::Conflict);
+                }
+                body.owner.check_resources()?;
+            }
+            return Ok(saved);
+        }
+        let owner = ColdOwner::prepare(&key.0, installation, operation, epoch)?;
+        Ok(Arc::new(Self {
+            key,
+            body: Mutex::new(Body {
+                owner,
+                attempt: None,
+                confirmed: false,
+            }),
+        }))
+    }
+
+    fn retain(self: &Arc<Self>) -> Result<()> {
+        let mut map = registry().lock().map_err(|_| Error::Storage)?;
+        if let Some(actual) = map.get(&self.key) {
+            if !Arc::ptr_eq(actual, self) {
+                return Err(Error::Busy);
+            }
+        } else {
+            map.insert(self.key.clone(), self.clone());
+        }
+        Ok(())
+    }
+    fn forget_unattempted(self: &Arc<Self>) -> Result<()> {
+        let mut map = registry().lock().map_err(|_| Error::Storage)?;
+        if map
+            .get(&self.key)
+            .is_some_and(|actual| Arc::ptr_eq(actual, self))
+        {
+            map.remove(&self.key);
+        }
+        Ok(())
+    }
+
+    /// Fencing grants no native closure or Detached proof. Registry retention
+    /// survives caller drop until the later full cold coordinator completes.
+    pub(in crate::integration) fn fence(self: &Arc<Self>) -> Result<()> {
+        let mut body = self.body.lock().map_err(|_| Error::Storage)?;
+        body.owner.check_resources()?;
+        if body.confirmed {
+            return body.owner.check();
+        }
+        if body.attempt.is_none() {
+            body.owner.check()?;
+            self.retain()?;
+            if body.owner.identity.phase == ControllerPhase::Quiescing {
+                body.confirmed = true;
+                return Ok(());
+            }
+            let Body { owner, attempt, .. } = &mut *body;
+            if let Err(error) = write(owner, attempt) {
+                // A pre-attempt failure incurs no new mutation; an attempted
+                // transaction always retains its actual connection and rows.
+                if attempt.is_none() {
+                    self.forget_unattempted()?;
+                }
+                return Err(error);
+            }
+        }
+        let after = reconcile(&body.owner, body.attempt.as_ref().ok_or(Error::Busy)?)?;
+        if let Some(identity) = after {
+            body.attempt.as_mut().ok_or(Error::Busy)?.committed = true;
+            body.owner.identity = identity;
+            body.confirmed = true;
+            Ok(())
+        } else {
+            // Proven unchanged is not permission to rewrite in this call.
+            body.attempt = None;
+            self.forget_unattempted()?;
+            Err(Error::Busy)
+        }
+    }
+}
+
+fn expected_after(owner: &ColdOwner, entry: &Event) -> Result<Identity> {
+    let mut after = owner.identity.clone();
+    if after.phase != ControllerPhase::Active || entry.flow_instance_id != after.flow {
+        return Err(Error::Corrupt);
+    }
+    let tip = after
+        .tips
+        .iter_mut()
+        .find(|(id, _, _)| id == &after.flow)
+        .ok_or(Error::Corrupt)?;
+    if entry.seq <= tip.1 {
+        return Err(Error::Corrupt);
+    }
+    tip.1 = entry.seq;
+    tip.2 = entry.hash.clone();
+    after.phase = ControllerPhase::Quiescing;
+    Ok(after)
+}
+fn write(owner: &ColdOwner, retained: &mut Option<Attempt>) -> Result<()> {
+    owner.check_resources()?;
+    let store = &owner.store;
+    let tx = sql(Transaction::new_unchecked(
+        &store.connection,
+        TransactionBehavior::Immediate,
+    ))?;
+    owner.check()?;
+    if owner.identity.phase != ControllerPhase::Active {
+        return Err(Error::Transition);
+    }
+    let authority = &owner.authority;
+    let entry = crate::store::prepare_uncommitted(&tx, &fence_event(authority), None, None)?;
+    let mut changes = event_changes(&tx, &entry)?;
+    let mut controller = existing(
+        &tx,
+        "integration_controllers",
+        "operation_id",
+        &authority.operation,
+    )?;
+    set(&mut controller, "phase", Cell::text("quiescing"))?;
+    changes.push(controller);
+    let scope = Scope::install(&store.integration_cleanup, changes)?;
+    crate::store::insert_prepared(&tx, &entry)?;
+    let count = sql(tx.execute("UPDATE integration_controllers SET phase='quiescing' WHERE operation_id=?1 AND principal_id=?2 AND session_id=?3 AND epoch=?4 AND phase='active'",
+        params![authority.operation,authority.principal,authority.session,authority.epoch as i64]))?;
+    if count != 1 {
+        return Err(Error::Conflict);
+    }
+    crate::outbox::enqueue(&tx, &entry)?;
+    sql(tx.execute(
+        "UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1",
+        params![authority.flow, entry.seq, entry.hash, entry.ts],
+    ))?;
+    scope.verify(&tx)?;
+    if inspect(
+        store,
+        &authority.installation,
+        &authority.operation,
+        authority.epoch,
+    )? != expected_after(owner, &entry)?
+    {
+        return Err(Error::Corrupt);
+    }
+    *retained = Some(Attempt {
+        rows: scope.receipt()?,
+        event: entry,
+        committed: false,
+    });
+    #[cfg(all(test, feature = "test-hooks"))]
+    let fault = FAULT.with(|f| f.take());
+    #[cfg(all(test, feature = "test-hooks"))]
+    if matches!(fault, Some(TestFault::AbortBeforeCommit)) {
+        return Err(Error::Storage);
+    }
+    // The registry already retains this exact owner, Store, locks and attempt.
+    let outcome = tx.commit();
+    if outcome.is_ok() {
+        retained.as_mut().ok_or(Error::Corrupt)?.committed = true;
+    }
+    #[cfg(all(test, feature = "test-hooks"))]
+    if outcome.is_ok()
+        && matches!(
+            fault,
+            Some(TestFault::LoseObservation | TestFault::BlockConfirmation)
+        )
+    {
+        retained.as_mut().ok_or(Error::Corrupt)?.committed = false;
+        if matches!(fault, Some(TestFault::BlockConfirmation)) {
+            BLOCK.with(|f| f.set(true));
+        }
+    }
+    Ok(())
+}
+fn reconcile(owner: &ColdOwner, attempt: &Attempt) -> Result<Option<Identity>> {
+    #[cfg(all(test, feature = "test-hooks"))]
+    if BLOCK.with(|f| f.replace(false)) {
+        return Err(Error::Busy);
+    }
+    owner.check_resources()?;
+    if !owner.store.connection.is_autocommit()
+        || owner
+            .store
+            .integration_cleanup
+            .0
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .is_some()
+    {
+        return Err(Error::Busy);
+    }
+    let reader = Store::open_read_only(owner.store.database_path())?;
+    reader.consistent_read(|reader| {
+        let actual = inspect(
+            reader,
+            &owner.identity.installation,
+            &owner.identity.operation,
+            owner.identity.epoch,
+        )?;
+        if actual == owner.identity {
+            if attempt.committed {
+                return Err(Error::Corrupt);
+            }
+            super::super::detached::verify_unchanged(&reader.connection, &attempt.rows)?;
+            if crate::store::find_event(&reader.connection, &attempt.event.event_id)?.is_some() {
+                return Err(Error::Corrupt);
+            }
+            return Ok(None);
+        }
+        let expected = expected_after(owner, &attempt.event)?;
+        if actual != expected {
+            return Err(Error::Corrupt);
+        }
+        attempt.rows.verify(&reader.connection)?;
+        let event = crate::store::find_event(&reader.connection, &attempt.event.event_id)?
+            .ok_or(Error::Busy)?;
+        if event::encode(&event)? != event::encode(&attempt.event)? {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some(actual))
+    })
+}
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../../tests/support/m3_cold_fencing_independent.rs"]
+mod independent;

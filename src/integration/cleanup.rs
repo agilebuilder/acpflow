@@ -4,7 +4,7 @@ pub(crate) mod acquisition;
 // Staged private constructor: removed when the full cold coordinator consumes it.
 // Keep this an expectation so wiring the module forces removal of the marker.
 #[cfg_attr(
-    not(test),
+    not(all(test, windows, feature = "test-hooks")),
     expect(
         dead_code,
         reason = "cold coordinator is a separate required checkpoint"
