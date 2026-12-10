@@ -390,6 +390,7 @@
     "tests/support/m3_linux_native_peer.py",
     "tests/support/m3_live_owner_independent.rs",
     "tests/support/m3_mcp_question_independent.rs",
+    "tests/support/m3_paused_acquisition_independent.rs",
     "tests/support/m3_plain_acp_independent.rs",
     "tests/support/m3_plain_acp_independent_peer.py",
     "tests/support/m3_plain_bindings_independent.rs",

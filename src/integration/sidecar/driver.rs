@@ -302,11 +302,40 @@ impl Driver {
         observer: crate::engine::Observer,
         worker: Option<&Path>,
     ) -> Result<()> {
+        self.launch_mode(profile, observer, worker, false)
+    }
+    /// Install a genuinely acquired controller without driving any business
+    /// work. Only a later explicit current-epoch Continue enters the Engine.
+    #[cfg_attr(
+        not(all(test, windows, feature = "test-hooks")),
+        expect(
+            dead_code,
+            reason = "Private acquired-owner qualification precedes public Attach"
+        )
+    )]
+    pub(super) fn launch_acquired(
+        self: &Arc<Self>,
+        profile: &str,
+        observer: crate::engine::Observer,
+        worker: Option<&Path>,
+    ) -> Result<()> {
+        self.launch_mode(profile, observer, worker, true)
+    }
+    fn launch_mode(
+        self: &Arc<Self>,
+        profile: &str,
+        observer: crate::engine::Observer,
+        worker: Option<&Path>,
+        acquired: bool,
+    ) -> Result<()> {
         let actual = &self.control.authority;
-        // This is the initial-admission path. Acquired owners require a distinct
-        // paused installation followed by explicit Continue in the next slice.
-        if actual.epoch != 1 {
+        if (acquired && actual.epoch <= 1) || (!acquired && actual.epoch != 1) {
             return Err(Error::Transition);
+        }
+        // This private slice has no native/Code recovery qualification. Refuse
+        // other profiles before consuming or constructing from the Controller.
+        if acquired && profile != "approval_v1" {
+            return Err(Error::PermissionDenied);
         }
         if self.caller.installation != actual.installation
             || self.caller.principal != actual.principal
@@ -362,6 +391,9 @@ impl Driver {
                     &self.control.path,
                     &self.caller,
                 )?;
+            if acquired && !managed {
+                return Err(Error::PermissionDenied);
+            }
             let mut live = if managed {
                 let Body { held, engine, .. } = &mut *body;
                 Controller::into_live_retained_held(held, &self.caller, observer, worker, engine)?
@@ -380,19 +412,27 @@ impl Driver {
                 if start.await.is_err() || driver.stopping.load(Ordering::Acquire) {
                     return DriverEnd::Interrupted;
                 }
-                match live.drive_initial().await {
-                    Ok(outcome) if outcome.status.terminal() => {
-                        return if managed {
-                            DriverEnd::ManagedTerminal
-                        } else {
-                            DriverEnd::Detached
-                        };
+                if acquired {
+                    // into_live_retained_held verified the actual new epoch and
+                    // installed Paused before its Controller left positive custody.
+                    // Neither installation nor a decision calls drive_initial.
+                    driver.ready.store(true, Ordering::Release);
+                    driver.yielded.notify_waiters();
+                } else {
+                    match live.drive_initial().await {
+                        Ok(outcome) if outcome.status.terminal() => {
+                            return if managed {
+                                DriverEnd::ManagedTerminal
+                            } else {
+                                DriverEnd::Detached
+                            };
+                        }
+                        Ok(_) => {
+                            driver.ready.store(true, Ordering::Release);
+                            driver.yielded.notify_waiters();
+                        }
+                        Err(_) => return DriverEnd::Interrupted,
                     }
-                    Ok(_) => {
-                        driver.ready.store(true, Ordering::Release);
-                        driver.yielded.notify_waiters();
-                    }
-                    Err(_) => return DriverEnd::Interrupted,
                 }
                 while let Some(job) = receive.recv().await {
                     let result = if matches!(job.request.command(), Command::Cancel { .. }) {
@@ -647,3 +687,7 @@ mod q_independent;
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../../tests/support/m3_live_owner_independent.rs"]
 mod live_independent;
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../../tests/support/m3_paused_acquisition_independent.rs"]
+mod paused_independent;
