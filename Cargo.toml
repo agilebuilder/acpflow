@@ -19,6 +19,7 @@ include = [
     "/tests/support/m3_linux_native_peer.py",
     "/tests/support/m3_plain_acp_independent_peer.py",
     "/tests/support/m3_plain_family_independent_peer.py",
+    "/tests/support/m3_marked_controller_question_peer.py",
     "/tests/support/fixtures/*.json", "/tests/support/fixtures/README.md",
     "/examples/mcp/*.mjs", "/examples/mcp/*.json", "/examples/mcp/*.md",
     "/examples/acp_probe.rs", "/examples/integration_embed.rs", "/examples/scenario-a/flow.yaml",
