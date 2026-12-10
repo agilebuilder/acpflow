@@ -195,6 +195,61 @@ fn attached(lab: &Lab, before: &[Event], caller: &Caller) {
         .unwrap();
 }
 
+// A logical snapshot covers schema definitions and every row of every task DB
+// table. Only the digest is returned/asserted, never credentials or row values.
+fn logical_database_digest(store: &Store) -> String {
+    use rusqlite::types::ValueRef;
+    use sha2::{Digest, Sha256};
+    fn field(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
+        out.push(tag);
+        out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+    store.consistent_read(|store| {
+        let mut schema=store.connection.prepare(
+            "SELECT type,name,tbl_name,COALESCE(sql,'') FROM sqlite_schema ORDER BY type,name").unwrap();
+        let objects=schema.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        let mut digest=Sha256::new();
+        for pragma in ["user_version", "schema_version", "application_id", "foreign_keys"] {
+            let value:i64=store.connection.query_row(&format!("PRAGMA {pragma}"),[],|r|r.get(0)).unwrap();
+            let mut encoded=Vec::new();field(&mut encoded,b'P',pragma.as_bytes());
+            field(&mut encoded,b'I',&value.to_be_bytes());digest.update(encoded);
+        }
+        for (kind,name,table,definition) in &objects {
+            let mut encoded=Vec::new();
+            for value in [kind,name,table,definition] {field(&mut encoded,b'S',value.as_bytes());}
+            digest.update(&encoded);
+        }
+        for (_,name,_,_) in objects.iter().filter(|(kind,_,_,_)|kind=="table") {
+            let quoted=format!("\"{}\"",name.replace('"',"\"\""));
+            let mut statement=store.connection.prepare(&format!("SELECT * FROM {quoted}")).unwrap();
+            let count=statement.column_count();
+            let columns=statement.column_names().map(|s|s.to_string()).collect::<Vec<_>>();
+            let mut rows=statement.query([]).unwrap();let mut canonical=Vec::new();
+            while let Some(row)=rows.next().unwrap() {
+                let mut encoded=Vec::new();
+                for index in 0..count {
+                    match row.get_ref(index).unwrap() {
+                        ValueRef::Null=>field(&mut encoded,b'N',&[]),
+                        ValueRef::Integer(v)=>field(&mut encoded,b'I',&v.to_be_bytes()),
+                        ValueRef::Real(v)=>field(&mut encoded,b'R',&v.to_bits().to_be_bytes()),
+                        ValueRef::Text(v)=>field(&mut encoded,b'T',v),
+                        ValueRef::Blob(v)=>field(&mut encoded,b'B',v),
+                    }
+                }
+                canonical.push(encoded);
+            }
+            canonical.sort();
+            let mut header=Vec::new();field(&mut header,b'F',name.as_bytes());
+            for column in columns {field(&mut header,b'C',column.as_bytes());}
+            digest.update(&header);
+            for row in canonical {let mut encoded=Vec::new();field(&mut encoded,b'D',&row);digest.update(encoded);}
+        }
+        Ok(format!("{:x}",digest.finalize()))
+    }).unwrap()
+}
+
 #[test]
 fn independent_acquisition_actual_detach_fresh_session_exact_history_and_once() {
     runtime().block_on(async {
@@ -327,16 +382,21 @@ fn independent_acquisition_wrong_owner_epoch_scope_and_held_lock_are_atomic() {
         drop(abandoned);
         held(&active, false);
         assert_eq!(events(&active).len(), before.len());
-        active
-            .api
-            .store
-            .connection
-            .execute(
-                "DELETE FROM integration_scopes WHERE principal_id=?1",
-                [&active.owner],
-            )
-            .unwrap();
-        assert!(active.api.begin_detached_acquisition(&fresh, &one).is_err());
+        // C1's explicit Oracle: a historically referenced grant cannot be
+        // deleted in this valid schema. This integrity refusal is NOT dynamic
+        // scope withdrawal and cannot establish an absent-scope caller state.
+        let all_tables_before = logical_database_digest(&active.api.store);
+        let deletion = active.api.store.connection.execute(
+            "DELETE FROM integration_scopes WHERE principal_id=?1",
+            [&active.owner],
+        ).unwrap_err();
+        assert!(matches!(deletion, rusqlite::Error::SqliteFailure(ref failure, _)
+            if failure.code == rusqlite::ErrorCode::ConstraintViolation && failure.extended_code == 787));
+        assert_eq!(all_tables_before, logical_database_digest(&active.api.store));
+        let valid = active.api.inspect(&fresh, active.controller.operation_id()).unwrap();
+        assert_eq!(valid.controller_epoch, 1);
+        assert_eq!(valid.controller_phase, ControllerPhase::Detached);
+        assert_eq!(valid.status, FlowStatus::WaitingHuman);
         held(&active, false);
         active.api.allow_workflow(&active.owner,"acquisition-review",&active.revision).unwrap();
         let revoked_session=active.api.authenticate(&active.owner,&active.credential).unwrap();
@@ -630,3 +690,6 @@ fn independent_acquisition_sql_domains_extra_rows_reentry_poison_and_owned_drop(
             .is_err()
     );
 }
+
+#[path = "m3_acquired_continue_independent.rs"]
+mod acquired_continue;

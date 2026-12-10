@@ -1,8 +1,8 @@
-//! One still-authorized controller with explicit, in-process continuation.
-//! Retaining this object is not detach, attach, load or crash recovery.
+//! A live controller with explicit initial or acquired continuation.
+//! Construction never drives work; native recovery retains its separate gates.
 use super::{
     control::{Control, DrivePhase},
-    facade::{Caller, Controller, Integration, OperationView},
+    facade::{Caller, Controller, ControllerPhase, Integration, OperationView},
     request::{Command, Request},
 };
 use crate::{
@@ -17,11 +17,13 @@ pub struct LiveController {
     controller: Controller,
     engine: Arc<Engine>,
     initial_called: bool,
+    resumed: bool,
     permission_queue: Option<tokio::sync::mpsc::Receiver<crate::permission::HostRequest>>,
 }
 impl Controller {
-    /// Preserve this Engine/pool through business-approval waits. Work does not
-    /// start until drive_initial, and a decision alone never resumes it.
+    /// Preserve this Engine/pool through business-approval waits. The initial
+    /// owner uses drive_initial; an acquired owner needs explicit Continue.
+    /// Construction and a decision alone never start or resume work.
     pub fn into_live(
         mut self,
         caller: &Caller,
@@ -29,6 +31,17 @@ impl Controller {
         worker: Option<&Path>,
     ) -> Result<LiveController> {
         let view = identity(&self, caller, self.operation_id(), self.epoch())?;
+        let resumed = self.authority.epoch > 1;
+        if resumed {
+            let store = self.open_store()?;
+            let owner = super::controller_history::read(&store.connection, self.operation_id())?;
+            if owner.epoch != self.epoch()
+                || owner.session != caller.session
+                || owner.phase != ControllerPhase::Active
+            {
+                return Err(Error::PermissionDenied);
+            }
+        }
         let api = Integration::open(&self.path)?;
         let profile = api.catalog_profile(caller, &view.workflow, &view.revision)?;
         if !matches!(
@@ -50,10 +63,17 @@ impl Controller {
                 (None, None)
             };
         let engine = self.make_engine_with_host(observer, worker, host)?;
+        if resumed {
+            // The old driver was proven stopped before acquisition. No new
+            // driver has run: decisions may be recorded, but only an explicit
+            // current-epoch Continue may start the newly constructed Engine.
+            self.engine.lock().map_err(|_| Error::Storage)?.phase = DrivePhase::Paused;
+        }
         Ok(LiveController {
             controller: self,
             engine,
-            initial_called: false,
+            initial_called: resumed,
+            resumed,
             permission_queue,
         })
     }
@@ -108,8 +128,8 @@ impl LiveController {
         self.initial_called = true;
         self.run().await
     }
-    /// Resume only a decided, current approval or finish an already terminal
-    /// cancellation. Every resulting Engine write retains the same epoch guard.
+    /// Explicitly resume a decided interaction or a fresh acquired Running
+    /// checkpoint, or finish terminal cancellation under the same epoch guard.
     pub async fn continue_operation(
         &mut self,
         caller: &Caller,
@@ -159,7 +179,14 @@ impl LiveController {
                 {
                     return Ok(Some(id));
                 }
-                let pending = store.node_request(node)?.ok_or(Error::Transition)?;
+                let pending = match store.node_request(node)? {
+                    Some(pending) => pending,
+                    // A freshly acquired Running checkpoint can be between
+                    // nodes or before its first drive. It has no decision to
+                    // consume, but still needs this explicit Continue request.
+                    None if self.resumed => return Ok(None),
+                    None => return Err(Error::Transition),
+                };
                 if !matches!(pending.kind.as_str(), "approval" | "permission")
                     || (pending.kind == "permission" && !self.controller.authority.tool_permissions)
                     || pending.status != "decided"
@@ -174,6 +201,7 @@ impl LiveController {
                     .resume_question(&id, &self.engine.question_known_for_flow(self.flow_id())?)?;
             }
             super::conversation::accept_continue(&mut store, &self.controller.authority)?;
+            self.resumed = false;
             binding.phase = DrivePhase::Driving;
         }
         self.run().await

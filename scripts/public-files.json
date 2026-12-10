@@ -364,6 +364,7 @@
     "tests/support/legacy_schema7.rs",
     "tests/support/m1_fixture.rs",
     "tests/support/m2_protocol_peer.rs",
+    "tests/support/m3_acquired_continue_independent.rs",
     "tests/support/m3_acquisition_independent.rs",
     "tests/support/m3_agent_change_independent.rs",
     "tests/support/m3_cleanup_code_proof_independent.rs",
