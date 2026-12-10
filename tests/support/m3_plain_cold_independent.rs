@@ -105,6 +105,10 @@ impl TaskProcess {
             .expect("task handshake did not complete");
     }
     fn release_and_join(&mut self) {
+        self.release_and_wait();
+        self.drain_output();
+    }
+    fn release_and_wait(&mut self) {
         self.child.stdin.as_mut().unwrap().write_all(b"x").unwrap();
         self.child.stdin.as_mut().unwrap().flush().unwrap();
         assert_eq!(
@@ -112,6 +116,8 @@ impl TaskProcess {
             WAIT_OBJECT_0
         );
         assert!(self.child.wait().unwrap().success());
+    }
+    fn drain_output(&mut self) {
         self.reader.take().unwrap().join().unwrap();
     }
 }
@@ -288,6 +294,15 @@ fn independent_cold_creator_exit_inherited_vacancy_witness_still_refuses() {
         &event.name,
         None,
     );
+    // Declared after creator: on failure signal the existing event before its
+    // Drop drains stdout, whose inherited writer may still be held by witness.
+    struct ReleaseOnExit<'a>(&'a ReleaseEvent);
+    impl Drop for ReleaseOnExit<'_> {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let _release_before_creator = ReleaseOnExit(&event);
     creator.await_ready();
     let report: Value =
         serde_json::from_slice(&std::fs::read(root.join("report.json")).unwrap()).unwrap();
@@ -308,7 +323,7 @@ fn independent_cold_creator_exit_inherited_vacancy_witness_still_refuses() {
         unsafe { WaitForSingleObject(witness.as_raw_handle(), 0) },
         WAIT_TIMEOUT
     );
-    creator.release_and_join();
+    creator.release_and_wait();
     assert_eq!(
         unsafe { WaitForSingleObject(witness.as_raw_handle(), 0) },
         WAIT_TIMEOUT
@@ -329,6 +344,7 @@ fn independent_cold_creator_exit_inherited_vacancy_witness_still_refuses() {
         0
     );
     assert_eq!(witness_exit, 0);
+    creator.drain_output();
     let proof = PlainCleanupReceipt::confirm_cold(&database, &record).unwrap();
     check_proof(&database, flow, &record, &proof);
 }
