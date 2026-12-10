@@ -30,7 +30,8 @@ pub(in crate::integration) struct ColdOwner {
     store: Store,
     authority: Arc<Authority>,
     identity: Identity,
-    locks: Vec<crate::store::DriverLock>,
+    locks: Vec<Arc<crate::store::DriverLock>>,
+    lease: Option<Arc<super::family_lease::FamilyLease>>,
 }
 
 fn inspect(store: &Store, installation: &str, operation: &str, epoch: u64) -> Result<Identity> {
@@ -108,7 +109,7 @@ impl ColdOwner {
         let ids = identity.ids();
         let locks = ids
             .iter()
-            .map(|id| Store::maintenance_lock(store.database_path(), id))
+            .map(|id| Store::maintenance_lock(store.database_path(), id).map(Arc::new))
             .collect::<Result<Vec<_>>>()?;
         let unchanged = store.consistent_read(|s| inspect(s, installation, operation, epoch))?;
         if unchanged != identity {
@@ -131,11 +132,18 @@ impl ColdOwner {
             .integration_context
             .lock()
             .map_err(|_| Error::Storage)? = Some(authority.clone());
+        let lease = super::family_lease::FamilyLease::from_retained(
+            &store,
+            &authority,
+            ids,
+            locks.clone(),
+        )?;
         let owner = Self {
             store,
             authority,
             identity,
             locks,
+            lease: Some(lease),
         };
         owner.check()?;
         Ok(owner)
@@ -162,6 +170,21 @@ impl ColdOwner {
     // This authenticates retained in-memory resources, not today's history or
     // closure. The fencing coordinator needs it while a commit is unknown.
     fn check_resources(&self) -> Result<()> {
+        self.lease
+            .as_ref()
+            .ok_or(Error::Busy)?
+            .check_resources(&self.store, &self.authority)?;
+        let lease = self.lease.as_ref().ok_or(Error::Busy)?;
+        if lease.ids() != self.identity.ids()
+            || lease.locks().len() != self.locks.len()
+            || !lease
+                .locks()
+                .iter()
+                .zip(&self.locks)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return Err(Error::PermissionDenied);
+        }
         let authority = &self.authority;
         if authority.live.load(Ordering::Acquire)
             || authority.tool_permissions

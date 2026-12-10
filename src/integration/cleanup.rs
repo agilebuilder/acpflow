@@ -1,6 +1,8 @@
 //! Connection-private cleanup rows. No public SQL/event/callback grant exists.
 use super::guard::Authority;
 pub(crate) mod acquisition;
+mod code_recovery;
+pub(crate) mod family_lease;
 // Staged private constructor: removed when the full cold coordinator consumes it.
 // Keep this an expectation so wiring the module forces removal of the marker.
 #[cfg_attr(
@@ -735,11 +737,15 @@ fn code_changes(
     Ok(changes)
 }
 
+// Preserve the old independently authored exact-readback Oracle unchanged.
+// Production uses the owned retained path below.
+#[cfg(test)]
 struct CodeReceipt<'proof, 'lock> {
     rows: Receipt,
     events: Vec<Event>,
     _proof: &'proof crate::code::journal::ExitProof<'lock>,
 }
+#[cfg(test)]
 fn reconcile_code(
     store: &Store,
     authority: &Authority,
@@ -772,93 +778,10 @@ fn reconcile_code(
     })
 }
 
-/// Recover only incurred Code obligations after the owner stopped its driver.
-/// Exact native/lifetime proof and OS locks remain alive through commit/reread.
-pub(super) fn recover_code(store: &mut Store, authority: &Arc<Authority>) -> Result<()> {
-    if authority.live.load(Ordering::Acquire) {
-        return Err(Error::Transition);
-    }
-    let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
-    let operation = operation.as_ref().ok_or(Error::Busy)?;
-    if !operation.proves(store.database_path(), &authority.operation) {
-        return Err(Error::PermissionDenied);
-    }
-    let ids = family(&store.connection, &authority.flow)?;
-    let locks = ids
-        .iter()
-        .map(|id| Store::maintenance_lock(store.database_path(), id))
-        .collect::<Result<Vec<_>>>()?;
-    let pending = store.consistent_read(|store| {
-        if authenticate(&store.connection, authority, &ids)? != "quiescing" {
-            return Err(Error::Busy);
-        }
-        let mut pending = Vec::new();
-        for (index, flow) in ids.iter().enumerate() {
-            crate::recovery::validate_snapshot(store, &store.flow(flow)?)?;
-            for node in store.nodes(flow)? {
-                if !crate::code::journal::settled_receipt(store, &node.id)? {
-                    pending.push((index, node.id));
-                }
-            }
-        }
-        Ok(pending)
-    })?;
-    let proofs = pending
-        .iter()
-        .map(|(index, id)| crate::code::journal::ExitProof::confirm(store, id, &locks[*index]))
-        .collect::<Result<Vec<_>>>()?;
-    for proof in &proofs {
-        let tx = sql(Transaction::new_unchecked(
-            &store.connection,
-            TransactionBehavior::Immediate,
-        ))?;
-        if authenticate(&tx, authority, &ids)? != "quiescing" {
-            return Err(Error::Busy);
-        }
-        for flow in &ids {
-            crate::recovery::validate_snapshot(store, &store.flow(flow)?)?;
-        }
-        let plan = proof.plan(&tx)?;
-        let mut entries = Vec::new();
-        for new in plan.events() {
-            entries.push(crate::store::prepare_uncommitted(
-                &tx,
-                new,
-                None,
-                entries.last(),
-            )?);
-        }
-        let scope = Scope::install(
-            &store.integration_cleanup,
-            code_changes(&tx, &plan, &entries)?,
-        )?;
-        for entry in &entries {
-            crate::store::insert_prepared(&tx, entry)?;
-        }
-        plan.project(&tx, &entries)?;
-        for entry in &entries {
-            crate::outbox::enqueue(&tx, entry)?;
-            sql(tx.execute("UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1", params![entry.flow_instance_id, entry.seq, entry.hash, entry.ts]))?;
-        }
-        scope.verify(&tx)?;
-        // Clear mutation authority before COMMIT, including any unknown outcome.
-        let receipt = CodeReceipt {
-            rows: scope.receipt()?,
-            events: entries,
-            _proof: proof,
-        };
-        let (node, _) = plan.node();
-        crate::engine::fault_hook("code-episode-recover-precommit", node);
-        let committed = tx.commit();
-        if committed.is_ok() {
-            crate::engine::fault_hook("code-episode-recover-postcommit", node);
-        }
-        if committed.is_err() {
-            reconcile_code(store, authority, &ids, &receipt)?;
-        }
-    }
-    Ok(())
-}
+/// Actual pending owners/attempts live in code_recovery, not the caller stack.
+pub(super) use code_recovery::{
+    recover as recover_code, resume_path as resume_code, retained_fence as retained_code_fence,
+};
 
 #[cfg(test)]
 #[path = "../../tests/support/m3_cleanup_context_independent.rs"]

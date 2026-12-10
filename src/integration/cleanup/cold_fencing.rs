@@ -15,6 +15,7 @@ struct Body {
     attempt: Option<Attempt>,
     confirmed: bool,
     finalization: Option<finalization::Progress>,
+    code: Option<super::super::code_recovery::Batch>,
 }
 pub(in crate::integration) struct Recovery {
     key: Key,
@@ -82,6 +83,7 @@ impl Recovery {
                 attempt: None,
                 confirmed: false,
                 finalization: None,
+                code: None,
             }),
         }))
     }
@@ -145,6 +147,49 @@ impl Recovery {
             self.forget()?;
             Err(Error::Busy)
         }
+    }
+    pub(in crate::integration) fn recover_code(self: &Arc<Self>) -> Result<()> {
+        let mut body = self.body.lock().map_err(|_| Error::Storage)?;
+        body.owner.check_resources()?;
+        if !body.confirmed || body.finalization.is_some() {
+            return Err(Error::Transition);
+        }
+        self.retain()?;
+        let lease = body.owner.lease.as_ref().ok_or(Error::Busy)?.clone();
+        if body.code.is_none() {
+            body.owner.check()?;
+            body.code = Some(super::super::code_recovery::Batch::discover(
+                &body.owner.store,
+                &body.owner.authority,
+                &lease,
+            )?);
+        }
+        let Body { owner, code, .. } = &mut *body;
+        code.as_mut()
+            .ok_or(Error::Busy)?
+            .advance(&owner.store, &owner.authority, &lease)?;
+        if !code.as_ref().ok_or(Error::Busy)?.done() {
+            return Err(Error::Busy);
+        }
+        let next = owner.store.consistent_read(|s| {
+            inspect(
+                s,
+                &owner.identity.installation,
+                &owner.identity.operation,
+                owner.identity.epoch,
+            )
+        })?;
+        if next.principal != owner.identity.principal
+            || next.session != owner.identity.session
+            || next.flow != owner.identity.flow
+            || next.phase != ControllerPhase::Quiescing
+            || next.ids() != owner.identity.ids()
+        {
+            return Err(Error::Corrupt);
+        }
+        owner.identity = next;
+        *code = None;
+        Ok(())
     }
 }
 

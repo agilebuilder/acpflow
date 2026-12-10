@@ -51,6 +51,9 @@ impl Recovery {
         if !body.confirmed {
             return Err(Error::Transition);
         }
+        if body.code.is_some() {
+            return Err(Error::Busy);
+        }
         self.retain()?;
         if body.finalization.is_none() {
             let proof = ColdComplete::confirm(&body.owner)?;
@@ -90,6 +93,8 @@ impl Recovery {
         }
         // Exact known/confirmed durable Detached is the only release path.
         // The proof and original connection remain owned through this boundary.
+        super::super::super::code_recovery::release_completed(&owner.store, &owner.authority)?;
+        owner.lease.as_ref().ok_or(Error::Busy)?.forget()?;
         let mut operation = owner.authority.lock.lock().map_err(|_| Error::Storage)?;
         if !operation
             .as_ref()
@@ -99,6 +104,7 @@ impl Recovery {
         }
         operation.take();
         owner.locks.clear();
+        owner.lease = None;
         progress.done = true;
         self.forget()?;
         Ok(())

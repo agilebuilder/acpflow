@@ -1,5 +1,6 @@
 //! Incurred same-process detach ownership. Registry entries retain actual work
 //! and locks; their absence is never native closure or mutation authority.
+use super::family_lease::FamilyLease;
 use super::*;
 use crate::integration::control::StoppedDriver;
 use crate::store;
@@ -39,7 +40,7 @@ struct Body {
     proof: Option<StoppedDriver>,
     store: Option<Store>,
     ids: Vec<String>,
-    locks: Vec<crate::store::DriverLock>,
+    lease: Option<Arc<FamilyLease>>,
     receipt: Option<FinalReceipt>,
 }
 pub(super) struct FinalReceipt {
@@ -126,6 +127,7 @@ pub(in crate::integration) fn finish_stopped_driver(proof: StoppedDriver) -> Res
     finish(&pending)
 }
 pub(super) fn closed_snapshot(store: &Store, authority: &Authority, ids: &[String]) -> Result<()> {
+    super::code_recovery::ensure_confirmed(store, authority)?;
     store.verify_chain()?;
     if authenticate(&store.connection, authority, ids)? != "quiescing" {
         return Err(Error::Busy);
@@ -393,12 +395,14 @@ pub(super) fn confirm(
 fn finish(pending: &Arc<Pending>) -> Result<()> {
     let mut body = pending.body.lock().map_err(|_| Error::Storage)?;
     body.proof.as_ref().ok_or(Error::Busy)?.check()?;
-    let mut operation = pending.authority.lock.lock().map_err(|_| Error::Storage)?;
-    if !operation
-        .as_ref()
-        .is_some_and(|lock| lock.proves(&pending.path, &pending.authority.operation))
     {
-        return Err(Error::Busy);
+        let operation = pending.authority.lock.lock().map_err(|_| Error::Storage)?;
+        if !operation
+            .as_ref()
+            .is_some_and(|lock| lock.proves(&pending.path, &pending.authority.operation))
+        {
+            return Err(Error::Busy);
+        }
     }
     if body.store.is_none() {
         let store = Store::open_existing_integration(&pending.path)?;
@@ -409,11 +413,18 @@ fn finish(pending: &Arc<Pending>) -> Result<()> {
         body.ids = family(&store.connection, &pending.authority.flow)?;
         body.store = Some(store);
     }
-    while body.locks.len() < body.ids.len() {
-        let id = &body.ids[body.locks.len()];
-        let lock = Store::maintenance_lock(&pending.path, id)?;
-        body.locks.push(lock);
+    if body.lease.is_none() {
+        let lease =
+            FamilyLease::acquire(body.store.as_ref().ok_or(Error::Busy)?, &pending.authority)?;
+        if lease.ids() != body.ids {
+            return Err(Error::Busy);
+        }
+        body.lease = Some(lease);
     }
+    body.lease
+        .as_ref()
+        .ok_or(Error::Busy)?
+        .check_resources(body.store.as_ref().ok_or(Error::Busy)?, &pending.authority)?;
     if body.receipt.is_none() {
         let Body {
             store,
@@ -447,8 +458,23 @@ fn finish(pending: &Arc<Pending>) -> Result<()> {
             }
         }
     }
-    // Only confirmed durable Detached allows this exact old owner's lock out.
+    // No pending Code proof/receipt may be crossed by final Detached.
+    super::code_recovery::release_completed(
+        body.store.as_ref().ok_or(Error::Busy)?,
+        &pending.authority,
+    )?;
+    body.lease.as_ref().ok_or(Error::Busy)?.forget()?;
+    // Take the authority mutex only for the final release, never while locking
+    // a retained Code batch or the shared-lease registry.
+    let mut operation = pending.authority.lock.lock().map_err(|_| Error::Storage)?;
+    if !operation
+        .as_ref()
+        .is_some_and(|lock| lock.proves(&pending.path, &pending.authority.operation))
+    {
+        return Err(Error::Busy);
+    }
     operation.take();
+    body.lease = None;
     drop(body);
     let mut map = registry().lock().map_err(|_| Error::Storage)?;
     let k = key(&pending.authority, &pending.path);

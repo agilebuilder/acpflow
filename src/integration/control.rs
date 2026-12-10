@@ -153,6 +153,11 @@ impl Control {
                     .is_some()
             };
             if owns_lock {
+                if !self.authority.live.load(Ordering::Acquire)
+                    && super::cleanup::retained_code_fence(&self.path, &self.authority)?
+                {
+                    return Ok(());
+                }
                 let mut store = self.store()?;
                 if super::guard::version(&store.connection)? == 2 {
                     self.authority.live.store(false, Ordering::Release);
@@ -203,6 +208,11 @@ impl Control {
     pub(crate) async fn stop_retained_runtime(&self, engine: Option<Arc<Engine>>) -> Result<()> {
         if self.authority.live.load(Ordering::Acquire) {
             return Err(Error::Transition);
+        }
+        // Resume the exact positive attempt before opening another writer or
+        // reacquiring a family lock already retained by Code cleanup.
+        if let Some(result) = super::cleanup::resume_code(&self.path, &self.authority)? {
+            return result;
         }
         #[cfg(windows)]
         crate::agent_process::plain_custody::resume_cold_records(

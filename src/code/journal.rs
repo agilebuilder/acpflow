@@ -434,8 +434,22 @@ pub(crate) struct ExitProof<'lock> {
     attempt: u32,
     revision: u64,
     ledger: Ledger,
-    _lock: &'lock crate::store::DriverLock,
+    _lock: ExitLock<'lock>,
     _lifetime: Option<super::lifetime::Guard>,
+}
+#[cfg(feature = "integration")]
+enum ExitLock<'lock> {
+    Borrowed(&'lock crate::store::DriverLock),
+    Shared(std::sync::Arc<crate::store::DriverLock>),
+}
+#[cfg(feature = "integration")]
+impl ExitLock<'_> {
+    fn get(&self) -> &crate::store::DriverLock {
+        match self {
+            Self::Borrowed(lock) => lock,
+            Self::Shared(lock) => lock,
+        }
+    }
 }
 #[cfg(feature = "integration")]
 impl<'lock> ExitProof<'lock> {
@@ -444,9 +458,38 @@ impl<'lock> ExitProof<'lock> {
         id: &str,
         lock: &'lock crate::store::DriverLock,
     ) -> Result<Self> {
+        Self::confirm_lock(store, id, ExitLock::Borrowed(lock))
+    }
+    pub(crate) fn confirm_shared(
+        store: &Store,
+        id: &str,
+        lock: std::sync::Arc<crate::store::DriverLock>,
+    ) -> Result<ExitProof<'static>> {
+        let proof = ExitProof::confirm(store, id, lock.as_ref())?;
+        let ExitProof {
+            node,
+            attempt,
+            revision,
+            ledger,
+            _lifetime,
+            ..
+        } = proof;
+        Ok(ExitProof {
+            node,
+            attempt,
+            revision,
+            ledger,
+            _lock: ExitLock::Shared(lock),
+            _lifetime,
+        })
+    }
+    fn confirm_lock(store: &Store, id: &str, lock: ExitLock<'lock>) -> Result<Self> {
         let (attempt, before) = store.consistent_read(|store| {
             let node = store.node(id)?;
-            if !lock.proves(store.database_path(), &node.flow_instance_id) {
+            if !lock
+                .get()
+                .proves(store.database_path(), &node.flow_instance_id)
+            {
                 return Err(Error::PermissionDenied);
             }
             crate::recovery::validate_snapshot(store, &store.flow(&node.flow_instance_id)?)?;
