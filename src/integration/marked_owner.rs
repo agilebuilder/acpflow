@@ -1,0 +1,321 @@
+//! Private marked-Controller producer qualification, not public MCP admission.
+//! The registry, not a reply waiter, retains accepted native responsibility.
+use super::{
+    cleanup::authorized_detach::quiescing::Progress,
+    control::Control,
+    facade::{Caller, Controller},
+    mcp_form::Broker,
+};
+use crate::{Error, Result, engine::Engine, store::Store};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::{
+    sync::{Mutex as AsyncMutex, Notify},
+    task::JoinHandle,
+};
+
+type Key = (PathBuf, String, u64);
+type Registry = BTreeMap<Key, Vec<Arc<Owner>>>;
+fn registry() -> &'static Mutex<Registry> {
+    static VALUE: OnceLock<Mutex<Registry>> = OnceLock::new();
+    VALUE.get_or_init(Mutex::default)
+}
+
+struct Fence {
+    entry: Arc<()>,
+    authority: Arc<super::guard::Authority>,
+    store: Store,
+    progress: Progress,
+}
+impl Fence {
+    fn quiesce(&mut self) -> Result<()> {
+        if self.authority.live.load(Ordering::Acquire) {
+            return Err(Error::PermissionDenied);
+        }
+        self.progress.advance(&self.store, &self.authority)
+    }
+    fn seal(&self, joined: &Joined) -> Result<Quiesced> {
+        if !Arc::ptr_eq(&self.entry, &joined.entry)
+            || !Arc::ptr_eq(&self.authority, &joined.authority)
+            || self.store.database_path() != joined.path
+            || !self.progress.confirmed()
+            || self.authority.live.load(Ordering::Acquire)
+        {
+            return Err(Error::PermissionDenied);
+        }
+        joined
+            .engine
+            .check_integration_owner(&self.authority, &joined.path)?;
+        Ok(Quiesced {
+            authority: self.authority.clone(),
+            engine: joined.engine.clone(),
+            path: joined.path.clone(),
+        })
+    }
+}
+
+// Produced only after awaiting this owner's actual admitted business task.
+// It is async join evidence, never native closure or Detached by itself.
+struct Joined {
+    entry: Arc<()>,
+    authority: Arc<super::guard::Authority>,
+    engine: Arc<Engine>,
+    path: PathBuf,
+}
+/// Actual joined producer plus confirmed original-connection Q, not native D.
+/// Contains no SQLite reference across an await.
+pub(in crate::integration) struct Quiesced {
+    authority: Arc<super::guard::Authority>,
+    engine: Arc<Engine>,
+    path: PathBuf,
+}
+impl Quiesced {
+    pub(in crate::integration) fn check(
+        &self,
+        authority: &Arc<super::guard::Authority>,
+        path: &Path,
+    ) -> Result<Arc<Engine>> {
+        if !Arc::ptr_eq(authority, &self.authority)
+            || path != self.path
+            || authority.live.load(Ordering::Acquire)
+        {
+            return Err(Error::PermissionDenied);
+        }
+        self.engine.check_integration_owner(authority, path)?;
+        Ok(self.engine.clone())
+    }
+}
+struct Body {
+    held: Option<Controller>,
+    engine: Option<Arc<Engine>>,
+    fence: Option<Fence>,
+    task: Option<JoinHandle<Result<Value>>>,
+    joined: Option<Joined>,
+    business: Option<Result<Value>>,
+}
+pub(crate) struct Owner {
+    entry: Arc<()>,
+    key: Key,
+    caller: Arc<Caller>,
+    control: Control,
+    body: AsyncMutex<Body>,
+    worker: AsyncMutex<Option<JoinHandle<Result<()>>>>,
+    stopping: AtomicBool,
+    stop: Notify,
+    released: AtomicBool,
+    output: Mutex<Option<Value>>,
+}
+impl Owner {
+    /// Preserve the actual Controller before any fallible preparation or await.
+    pub(crate) fn register(controller: Controller, caller: Arc<Caller>) -> Result<Arc<Self>> {
+        let control = controller.control();
+        let key = (
+            control.path.clone(),
+            control.authority.operation.clone(),
+            control.authority.epoch,
+        );
+        let owner = Arc::new(Self {
+            entry: Arc::new(()),
+            key,
+            caller,
+            control,
+            body: AsyncMutex::new(Body {
+                held: Some(controller),
+                engine: None,
+                fence: None,
+                task: None,
+                joined: None,
+                business: None,
+            }),
+            worker: AsyncMutex::new(None),
+            stopping: AtomicBool::new(false),
+            stop: Notify::new(),
+            released: AtomicBool::new(false),
+            output: Mutex::new(None),
+        });
+        let collision = {
+            // Recover poisoned bookkeeping solely to retain incurred resources.
+            let mut all = registry().lock().unwrap_or_else(|error| error.into_inner());
+            let entries = all.entry(owner.key.clone()).or_default();
+            let collision = !entries.is_empty();
+            entries.push(owner.clone());
+            collision
+        };
+        if collision {
+            owner.control.revoke_callbacks();
+            return Err(Error::Conflict);
+        }
+        Ok(owner)
+    }
+    pub(crate) fn control(&self) -> Control {
+        self.control.clone()
+    }
+    pub(crate) fn released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+    pub(crate) fn request_stop(&self) {
+        self.control.revoke_callbacks();
+        self.stopping.store(true, Ordering::Release);
+        self.stop.notify_one();
+    }
+    /// Explicit continuation of incurred cleanup only. The original connection,
+    /// Q receipt, joined producer and Engine remain the sole authority; this
+    /// never launches the broker again or restores business/callback rights.
+    pub(crate) async fn confirm_cleanup(self: &Arc<Self>) -> Result<()> {
+        let mut worker = self.worker.lock().await;
+        if self.released() {
+            return Ok(());
+        }
+        if let Some(task) = worker.as_mut() {
+            if !task.is_finished() {
+                return Err(Error::Busy);
+            }
+            let joined = task.await;
+            worker.take();
+            if joined.is_err() {
+                return Err(Error::Busy);
+            }
+        }
+        {
+            let body = self.body.lock().await;
+            if body.joined.is_none()
+                || body.fence.is_none()
+                || body.engine.is_none()
+                || body.held.is_some()
+                || self.control.authority.live.load(Ordering::Acquire)
+            {
+                return Err(Error::Busy);
+            }
+        }
+        let owned = self.clone();
+        *worker = Some(tokio::spawn(async move { owned.complete().await }));
+        Ok(())
+    }
+    /// Preparing the real Engine neither drives it nor consumes the Controller on error.
+    pub(crate) async fn start_broker(self: &Arc<Self>, broker: Broker) -> Result<()> {
+        let mut worker = self.worker.lock().await;
+        if worker.is_some() || self.released() {
+            return Err(Error::Busy);
+        }
+        let mut body = self.body.lock().await;
+        if body.task.is_some() || body.joined.is_some() {
+            return Err(Error::Busy);
+        }
+        if broker.caller.installation != self.caller.installation
+            || broker.caller.principal != self.caller.principal
+            || broker.caller.session != self.caller.session
+            || self.caller.installation != self.control.authority.installation
+            || self.caller.principal != self.control.authority.principal
+            || self.caller.session != self.control.authority.session
+        {
+            return Err(Error::PermissionDenied);
+        }
+        if body.fence.is_none() {
+            let controller = body.held.as_ref().ok_or(Error::Corrupt)?;
+            let host = controller.marked_owner_capability()?;
+            let store = controller.open_store()?;
+            host.matches_store(&store)?;
+            host.matches_definition(&store.flow(&self.control.authority.flow)?.definition)?;
+            body.fence = Some(Fence {
+                entry: self.entry.clone(),
+                authority: self.control.authority.clone(),
+                store,
+                progress: Progress::marked(host),
+            });
+        }
+        let Body { held, engine, .. } = &mut *body;
+        let live = Controller::into_live_retained_held(
+            held,
+            &self.caller,
+            Arc::new(|_| Ok(())),
+            None,
+            engine,
+        )?;
+        // The strong Engine slot is installed before this actual task is admitted.
+        let path = self.control.path.clone();
+        body.task = Some(tokio::spawn(super::mcp_form::drive(live, path, broker)));
+        let owned = self.clone();
+        *worker = Some(tokio::spawn(async move { owned.complete().await }));
+        Ok(())
+    }
+    async fn complete(self: &Arc<Self>) -> Result<()> {
+        let mut body = self.body.lock().await;
+        if body.joined.is_none() {
+            let task = body.task.as_mut().ok_or(Error::Busy)?;
+            let natural = if self.stopping.load(Ordering::Acquire) {
+                None
+            } else {
+                tokio::select! { value = task => Some(value), _ = self.stop.notified() => None }
+            };
+            self.control.revoke_callbacks();
+            if let Some(value) = natural {
+                body.business = Some(value.unwrap_or(Err(Error::Busy)));
+                body.task.take();
+            } else {
+                // The callback fence precedes cancellation of the actual
+                // producer. Join it so its drive lock is not held across Q.
+                // Native responsibility remains in the retained Engine/registry;
+                // no abort/join is native closure or Detached proof.
+                let task = body.task.as_mut().ok_or(Error::Busy)?;
+                task.abort();
+                let value = task.await;
+                body.business = Some(value.unwrap_or(Err(Error::Busy)));
+                body.task.take();
+            }
+            body.joined = Some(Joined {
+                entry: self.entry.clone(),
+                authority: self.control.authority.clone(),
+                engine: body.engine.clone().ok_or(Error::Busy)?,
+                path: self.control.path.clone(),
+            });
+        }
+        self.control.revoke_callbacks();
+        body.fence.as_mut().ok_or(Error::Busy)?.quiesce()?;
+        let proof = body
+            .fence
+            .as_ref()
+            .ok_or(Error::Busy)?
+            .seal(body.joined.as_ref().ok_or(Error::Busy)?)?;
+        self.control.finish_joined_marked(proof).await?;
+        if let Some(Ok(value)) = &body.business {
+            *self.output.lock().map_err(|_| Error::Storage)? = Some(value.clone());
+        }
+        // Only actual result-bearing native D permits release of these resources.
+        self.released.store(true, Ordering::Release);
+        body.fence.take();
+        body.engine.take();
+        body.joined.take();
+        let mut all = registry().lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entries) = all.get_mut(&self.key) {
+            entries.retain(|owner| !Arc::ptr_eq(owner, self));
+            if entries.is_empty() {
+                all.remove(&self.key);
+            }
+        }
+        Ok(())
+    }
+    /// Borrow the retained handle: abandoning this waiter cannot abandon work.
+    pub(crate) async fn wait(&self) -> Result<Value> {
+        let mut worker = self.worker.lock().await;
+        if let Some(task) = worker.as_mut() {
+            let joined = task.await;
+            worker.take();
+            joined.map_err(|_| Error::Busy)??;
+        }
+        if !self.released() {
+            return Err(Error::Busy);
+        }
+        self.output
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone()
+            .ok_or(Error::Busy)
+    }
+}

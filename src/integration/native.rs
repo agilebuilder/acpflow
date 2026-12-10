@@ -140,3 +140,90 @@ impl PlainAgentSelection {
         crate::agent_process::plain_bindings::freeze_new(frozen, &self.roles, workspace)
     }
 }
+
+/// Private, installation-bound launch capability for the marked-Controller slice.
+/// Frozen metadata and transport/profile fields cannot construct this value.
+pub(crate) struct PlainAgentHost {
+    database: PathBuf,
+    installation: String,
+}
+impl PlainAgentHost {
+    #[cfg(all(test, windows))]
+    pub(crate) fn windows_checkpoint(database: &Path) -> Result<Self> {
+        let api = super::facade::Integration::open(database)?;
+        let host = Self {
+            database: dunce::canonicalize(api.store.database_path())
+                .map_err(|_| Error::Configuration)?,
+            installation: crate::store::sql(api.store.connection.query_row(
+                "SELECT installation_id FROM integration_installation WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            ))?,
+        };
+        host.matches_store(&api.store)?;
+        Ok(host)
+    }
+    pub(crate) fn matches_store(&self, store: &crate::store::Store) -> Result<()> {
+        if !cfg!(windows)
+            || super::guard::version(&store.connection)? != 2
+            || dunce::canonicalize(store.database_path()).map_err(|_| Error::Configuration)?
+                != self.database
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let installation: String = crate::store::sql(store.connection.query_row(
+            "SELECT installation_id FROM integration_installation WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        ))?;
+        if installation != self.installation {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(())
+    }
+    pub(crate) fn matches_definition(&self, frozen: &FrozenDefinition) -> Result<()> {
+        let descriptor = frozen
+            .plain_agent_custody
+            .as_ref()
+            .ok_or(Error::PermissionDenied)?;
+        if frozen.secret_bindings.is_some()
+            || frozen.definition.loop_region.is_some()
+            || descriptor.nodes.len() != 1
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let mut agents = 0;
+        for node in &frozen.definition.nodes {
+            match node {
+                Node::Agent(agent)
+                    if agent.secrets.is_empty()
+                        && agent.fan_out.is_none()
+                        && !matches!(
+                            agent.permission,
+                            crate::definition::Permission::AutoApprove
+                        )
+                        && descriptor.nodes.contains_key(&agent.id) =>
+                {
+                    agents += 1
+                }
+                Node::Gate(_) | Node::Approval(_) => {}
+                _ => return Err(Error::PermissionDenied),
+            }
+        }
+        if agents != 1 {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(())
+    }
+    pub(crate) fn configure(self: &Arc<Self>, engine: Engine) -> Result<Engine> {
+        #[cfg(windows)]
+        {
+            engine.with_plain_agent_host(self.clone())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = engine;
+            Err(Error::PermissionDenied)
+        }
+    }
+}

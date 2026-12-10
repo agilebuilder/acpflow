@@ -7,7 +7,7 @@ use crate::integration::{
     request::{Command, Request},
 };
 #[path = "authorized_quiescing.rs"]
-mod quiescing;
+pub(in crate::integration) mod quiescing;
 #[cfg(all(test, windows, feature = "test-hooks"))]
 pub(crate) use quiescing::{
     TestFault as QuiescingFault, set_test_fault as quiescing_fault,

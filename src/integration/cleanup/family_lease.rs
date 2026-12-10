@@ -142,3 +142,160 @@ fn check_state(store: &Store, authority: &Arc<Authority>, ids: &[String]) -> Res
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod independent_shared_lease {
+    use super::*;
+    use crate::{
+        definition::LoadedDefinition,
+        integration::{facade::Integration, request::Request},
+    };
+    use serde_json::json;
+
+    // Real setup/Start/Controller Drop/Q only: no Engine, Runtime, native proof,
+    // SQL positive fixture, sleep or synthetic Authority/PlainFact constructor.
+    #[test]
+    fn independent_shared_lease_actual_q_reuses_locks_and_rejects_foreign_context() {
+        let temp = tempfile::Builder::new()
+            .prefix("acpflow-shared-lease-independent-")
+            .tempdir()
+            .unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let database = root.join("control.db");
+        drop(Integration::setup(Store::open(&database).unwrap()).unwrap());
+        let backup = root.join("private-backup");
+        crate::vault::private_file::PrivateFile::create_directory(&backup).unwrap();
+        assert_eq!(
+            crate::integration::upgrade::guard2(&database, &backup.join("original.db")).unwrap(),
+            2
+        );
+        let definition_path = root.join("approval.json");
+        std::fs::write(
+            &definition_path,
+            serde_json::to_vec(&json!({
+                "acpflow_version":"1",
+                "flow":{"id":"shared-lease-review","contract_version":"1"},
+                "runtimes":{},
+                "nodes":[{"id":"human","type":"approval","title":"Review",
+                    "input":{"template":"Review"},
+                    "approve_edge":"approved","reject_edge":"rejected"}],
+                "edges":[{"id":"begin","from":"start","to":"human"},
+                    {"id":"approved","from":"human","to":"end"},
+                    {"id":"rejected","from":"human","to":"end"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let definition = LoadedDefinition::load(&definition_path).unwrap();
+        let mut api = Integration::open(&database).unwrap();
+        let revision = api
+            .register_approval_workflow("shared-lease-review", &definition, &root)
+            .unwrap();
+        let (principal, credential) = api.create_principal().unwrap();
+        api.allow_workflow(&principal, "shared-lease-review", &revision)
+            .unwrap();
+        let caller = api.authenticate(&principal, &credential).unwrap();
+        let mut controllers = Vec::new();
+        for key in ["first", "second"] {
+            let request = Request::parse(
+                &serde_json::to_vec(&json!({"v":1,"action":"start",
+                    "workflow":"shared-lease-review","revision":revision,
+                    "input":{},"idempotencyKey":key}))
+                .unwrap(),
+            )
+            .unwrap();
+            controllers.push(api.start(&caller, &request).unwrap().controller.unwrap());
+        }
+        let first = controllers.remove(0);
+        let second = controllers.remove(0);
+        let store = first.open_store().unwrap();
+        let other_store = second.open_store().unwrap();
+        let control = first.control();
+        let other_control = second.control();
+        let path = store.database_path().to_owned();
+        assert_eq!(path, other_store.database_path());
+        assert_ne!(
+            control.authority.operation,
+            other_control.authority.operation
+        );
+        // Actual Controller Drop fences callbacks; retained Control/Store still
+        // own the authentic Authority and operation lock. It creates no Q or D.
+        drop(first);
+        drop(second);
+        assert!(!control.authority.live.load(Ordering::Acquire));
+        let mut progress = authorized_detach::quiescing::Progress::default();
+        progress.advance(&store, &control.authority).unwrap();
+        assert!(progress.confirmed());
+        assert_eq!(
+            controller_history::read(&store.connection, &control.authority.operation)
+                .unwrap()
+                .phase,
+            ControllerPhase::Quiescing
+        );
+        let before = store
+            .events(None)
+            .unwrap()
+            .iter()
+            .map(crate::event::encode)
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        let changes = store.connection.total_changes();
+        let lease = FamilyLease::acquire(&store, &control.authority).unwrap();
+        let again = FamilyLease::acquire(&store, &control.authority).unwrap();
+        assert!(Arc::ptr_eq(&lease, &again));
+        assert_eq!(lease.ids(), std::slice::from_ref(&control.authority.flow));
+        assert!(
+            lease
+                .locks()
+                .iter()
+                .zip(again.locks())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        for id in lease.ids() {
+            assert!(matches!(
+                Store::maintenance_lock(&path, id),
+                Err(Error::Busy)
+            ));
+        }
+        assert!(matches!(
+            Store::maintenance_lock(&path, &control.authority.operation),
+            Err(Error::Busy)
+        ));
+        let unowned = Store::open_existing_integration(&path).unwrap();
+        assert!(FamilyLease::acquire(&unowned, &control.authority).is_err());
+        assert!(FamilyLease::acquire(&store, &other_control.authority).is_err());
+        assert!(FamilyLease::acquire(&other_store, &control.authority).is_err());
+        lease.check(&store, &control.authority).unwrap();
+        assert_eq!(store.connection.total_changes(), changes);
+        assert_eq!(
+            store
+                .events(None)
+                .unwrap()
+                .iter()
+                .map(crate::event::encode)
+                .collect::<Result<Vec<_>>>()
+                .unwrap(),
+            before
+        );
+        drop(again);
+        drop(lease);
+        // Progress itself still keeps the genuine lock after consumers drop.
+        assert!(matches!(
+            Store::maintenance_lock(&path, &control.authority.flow),
+            Err(Error::Busy)
+        ));
+        drop(progress);
+        drop(Store::maintenance_lock(&path, &control.authority.flow).unwrap());
+        // Family lock freedom does not imply operation completion/Detached.
+        assert!(matches!(
+            Store::maintenance_lock(&path, &control.authority.operation),
+            Err(Error::Busy)
+        ));
+        assert_eq!(
+            controller_history::read(&store.connection, &control.authority.operation)
+                .unwrap()
+                .phase,
+            ControllerPhase::Quiescing
+        );
+    }
+}

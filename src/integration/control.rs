@@ -314,6 +314,37 @@ impl Control {
             path: self.path.clone(),
         })
     }
+    #[cfg(all(test, windows))]
+    pub(in crate::integration) async fn finish_joined_marked(
+        &self,
+        proof: super::marked_owner::Quiesced,
+    ) -> Result<()> {
+        let engine = proof.check(&self.authority, &self.path)?;
+        let owned = self
+            .engine
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .engine
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or(Error::Busy)?;
+        if !Arc::ptr_eq(&owned, &engine) {
+            return Err(Error::PermissionDenied);
+        }
+        if let Some(result) = super::cleanup::resume_stopped_driver(&self.authority, &self.path)? {
+            return result;
+        }
+        super::cleanup::retain_detach_owner(self.authority.clone(), engine.clone(), &self.path)?;
+        // Q is confirmed on the native producer's original retained connection.
+        // The following joins and native Closed checks remain separate proofs.
+        engine.stop_quarantined_driver().await?;
+        engine.cleanup_quarantined_secret(&self.authority).await?;
+        super::cleanup::finish_stopped_driver(StoppedDriver {
+            authority: self.authority.clone(),
+            engine,
+            path: self.path.clone(),
+        })
+    }
     pub(in crate::integration) async fn finish_joined_no_code(
         &self,
         joined: &super::sidecar::driver::NoCodeJoined,

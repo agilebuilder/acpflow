@@ -13,7 +13,30 @@ struct Attempt {
     known_commit: bool,
 }
 #[derive(Default)]
-pub(super) struct Progress {
+enum Policy {
+    #[default]
+    NoCode,
+    #[cfg(all(test, windows))]
+    Marked(Arc<crate::integration::native::PlainAgentHost>),
+}
+impl Policy {
+    fn validate(&self, store: &Store, authority: &Authority, ids: &[String]) -> Result<()> {
+        match self {
+            Self::NoCode => static_family(store, authority, ids),
+            #[cfg(all(test, windows))]
+            Self::Marked(host) => {
+                if ids.len() != 1 || ids[0] != authority.flow || !authority.questions {
+                    return Err(Error::PermissionDenied);
+                }
+                host.matches_store(store)?;
+                host.matches_definition(&store.flow(&authority.flow)?.definition)
+            }
+        }
+    }
+}
+#[derive(Default)]
+pub(in crate::integration) struct Progress {
+    policy: Policy,
     lease: Option<Arc<FamilyLease>>,
     before: Option<Snapshot>,
     attempt: Option<Attempt>,
@@ -47,7 +70,12 @@ pub(crate) fn set_test_fault_for(operation: &str, fault: TestFault) {
     });
 }
 
-fn inspect(store: &Store, authority: &Authority, ids: &[String]) -> Result<Snapshot> {
+fn inspect(
+    store: &Store,
+    authority: &Authority,
+    ids: &[String],
+    policy: &Policy,
+) -> Result<Snapshot> {
     let phase = authenticate(&store.connection, authority, ids)?;
     let current = controller_history::read(&store.connection, &authority.operation)?;
     if !matches!(phase.as_str(), "active" | "quiescing")
@@ -58,7 +86,7 @@ fn inspect(store: &Store, authority: &Authority, ids: &[String]) -> Result<Snaps
     {
         return Err(Error::PermissionDenied);
     }
-    static_family(store, authority, ids)?;
+    policy.validate(store, authority, ids)?;
     let mut tips = Vec::with_capacity(ids.len());
     for id in ids {
         let events = store.events(Some(id))?;
@@ -88,10 +116,19 @@ fn expected_after(before: &Snapshot, event: &Event) -> Result<Snapshot> {
 }
 
 impl Progress {
+    #[cfg(all(test, windows))]
+    pub(in crate::integration) fn marked(
+        host: Arc<crate::integration::native::PlainAgentHost>,
+    ) -> Self {
+        Self {
+            policy: Policy::Marked(host),
+            ..Self::default()
+        }
+    }
     pub(super) fn release(&mut self) {
         *self = Self::default();
     }
-    pub(super) fn confirmed(&self) -> bool {
+    pub(in crate::integration) fn confirmed(&self) -> bool {
         self.confirmed
     }
     #[cfg(all(test, feature = "test-hooks"))]
@@ -103,7 +140,11 @@ impl Progress {
         self.lease.is_some()
     }
 
-    pub(super) fn advance(&mut self, store: &Store, authority: &Arc<Authority>) -> Result<()> {
+    pub(in crate::integration) fn advance(
+        &mut self,
+        store: &Store,
+        authority: &Arc<Authority>,
+    ) -> Result<()> {
         if authority.live.load(Ordering::Acquire)
             || !store.connection.is_autocommit()
             || store
@@ -146,7 +187,7 @@ impl Progress {
             // never a replacement writer or a phase-only Q acknowledgement.
             let reader = Store::open_read_only(store.database_path())?;
             let committed = reader.consistent_read(|reader| {
-                let actual = inspect(reader, authority, lease.ids())?;
+                let actual = inspect(reader, authority, lease.ids(), &self.policy)?;
                 let before = self.before.as_ref().ok_or(Error::Busy)?;
                 if actual == *before {
                     crate::integration::cleanup::detached::verify_unchanged(
@@ -191,7 +232,7 @@ impl Progress {
             &store.connection,
             TransactionBehavior::Immediate,
         ))?;
-        let before = inspect(store, authority, lease.ids())?;
+        let before = inspect(store, authority, lease.ids(), &self.policy)?;
         if before.phase != "active" {
             return Err(Error::Busy);
         }
@@ -217,7 +258,7 @@ impl Progress {
         sql(tx.execute("UPDATE flow_instances SET last_event_seq=?2,last_event_hash=?3,updated_at=?4 WHERE id=?1",
             params![authority.flow,entry.seq,entry.hash,entry.ts]))?;
         scope.verify(&tx)?;
-        if inspect(store, authority, lease.ids())? != after {
+        if inspect(store, authority, lease.ids(), &self.policy)? != after {
             return Err(Error::Corrupt);
         }
         self.before = Some(before);

@@ -216,6 +216,8 @@
     "src/integration/inner_question.rs",
     "src/integration/interaction.rs",
     "src/integration/live.rs",
+    "src/integration/marked_owner.rs",
+    "src/integration/marked_owner_independent.rs",
     "src/integration/mcp.rs",
     "src/integration/mcp_form.rs",
     "src/integration/mcp_json.rs",

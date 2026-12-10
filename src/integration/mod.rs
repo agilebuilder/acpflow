@@ -37,3 +37,6 @@ pub(crate) mod storage;
 pub mod upgrade;
 mod upgrade_schema;
 pub mod wire;
+
+#[cfg(all(test, windows))]
+pub(crate) mod marked_owner;

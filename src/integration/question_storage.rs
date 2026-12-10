@@ -391,7 +391,69 @@ pub struct StoredQuestion {
     pub status: String,
     pub source: QuestionSource,
 }
+/// Authenticated private source identity, not a dispatch permission.
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+pub(crate) struct ResumedQuestionBinding {
+    request: String,
+    epoch: u64,
+    source: super::question_record::RecordBinding,
+}
+#[cfg(windows)]
+impl ResumedQuestionBinding {
+    pub(crate) fn matches_node(&self, node: &crate::store::NodeInstance) -> bool {
+        self.source.node_instance == node.id
+            && self.source.flow == node.flow_instance_id
+            && self.source.attempt == node.attempt
+    }
+}
 impl Store {
+    #[cfg(windows)]
+    pub(crate) fn resumed_question_binding(
+        &self,
+        id: &str,
+        known: &[String],
+    ) -> Result<ResumedQuestionBinding> {
+        self.consistent_read(|store| {
+            store.verify_chain()?;
+            verify(&store.connection)?;
+            let row = get(&store.connection, id)?;
+            let source = authenticate(&store.connection, &row, known)?;
+            let binding = source.binding();
+            let epoch = u64::try_from(row.epoch).map_err(|_| Error::Corrupt)?;
+            guard::check(&store.connection, &binding.flow)?;
+            let authority = store
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .clone()
+                .ok_or(Error::PermissionDenied)?;
+            let node = store.node(&binding.node_instance)?;
+            if row.status != "answered"
+                || epoch != authority.epoch
+                || binding.operation != authority.operation
+                || binding.flow != authority.flow
+                || node.attempt != binding.attempt
+                || node.status != crate::state::NodeStatus::Running
+                || store.flow(&binding.flow)?.status != crate::state::FlowStatus::Running
+                || !store.events(Some(&binding.flow))?.iter().any(|event| {
+                    event.kind == "QuestionResumed"
+                        && event.node_instance_id.as_deref() == Some(binding.node_instance.as_str())
+                        && event.payload["request_id"] == id
+                        && event.payload["generation"].as_u64()
+                            == Some(u64::from(binding.generation))
+                        && event.payload["controller_epoch"].as_u64() == Some(authority.epoch)
+                })
+            {
+                return Err(Error::PermissionDenied);
+            }
+            Ok(ResumedQuestionBinding {
+                request: id.into(),
+                epoch,
+                source: binding.clone(),
+            })
+        })
+    }
     pub(crate) fn answered_question(&self, node: &str) -> Result<Option<String>> {
         if !owned(&self.connection, node)? {
             return Ok(None);

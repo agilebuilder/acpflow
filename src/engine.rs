@@ -567,6 +567,17 @@ impl State {
         Ok(result)
     }
 }
+#[cfg(all(windows, feature = "integration"))]
+#[derive(Default)]
+struct RetainedQuestionSlot(Mutex<Option<crate::integration::live::RetainedQuestionContinue>>);
+#[cfg(all(windows, feature = "integration"))]
+impl Clone for RetainedQuestionSlot {
+    fn clone(&self) -> Self {
+        // Engine already supports Clone. A value clone is a new Engine identity,
+        // never a transfer/copy of the original retained dispatch permission.
+        Self::default()
+    }
+}
 #[derive(Clone)]
 pub struct Engine {
     state: Arc<State>,
@@ -591,6 +602,10 @@ pub struct Engine {
     owned_family: Arc<owned_family::OwnedFamily>,
     #[cfg(all(windows, feature = "integration"))]
     plain_custody_checkpoint: bool,
+    #[cfg(all(windows, feature = "integration"))]
+    plain_question_host: Option<Arc<crate::integration::native::PlainAgentHost>>,
+    #[cfg(all(windows, feature = "integration"))]
+    plain_question_continue: RetainedQuestionSlot,
     #[cfg(feature = "integration")]
     native_authority: Option<Arc<crate::integration::guard::Authority>>,
 }
@@ -659,9 +674,91 @@ impl Engine {
             owned_family: Arc::default(),
             #[cfg(all(windows, feature = "integration"))]
             plain_custody_checkpoint: false,
+            #[cfg(all(windows, feature = "integration"))]
+            plain_question_host: None,
+            #[cfg(all(windows, feature = "integration"))]
+            plain_question_continue: RetainedQuestionSlot::default(),
             #[cfg(feature = "integration")]
             native_authority,
         }
+    }
+    /// Actual typed Controller branch; no public wire or catalog switch.
+    #[cfg(all(windows, feature = "integration"))]
+    pub(crate) fn with_plain_agent_host(
+        mut self,
+        host: Arc<crate::integration::native::PlainAgentHost>,
+    ) -> Result<Self> {
+        {
+            let authority = self
+                .native_authority
+                .as_ref()
+                .ok_or(Error::PermissionDenied)?;
+            if !authority.questions {
+                return Err(Error::PermissionDenied);
+            }
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            host.matches_store(&store)?;
+            let flow = store.flow(&authority.flow)?;
+            host.matches_definition(&flow.definition)?;
+        }
+        self.plain_custody_checkpoint = true;
+        self.plain_question_host = Some(host);
+        Ok(self)
+    }
+    #[cfg(all(windows, feature = "integration"))]
+    pub(crate) fn has_marked_question_host(&self) -> bool {
+        self.plain_question_host.is_some()
+    }
+    #[cfg(all(windows, feature = "integration"))]
+    pub(crate) fn install_marked_question_continue(
+        &self,
+        proof: crate::integration::live::RetainedQuestionContinue,
+    ) -> Result<()> {
+        let host = self
+            .plain_question_host
+            .as_ref()
+            .ok_or(Error::PermissionDenied)?;
+        let authority = self
+            .native_authority
+            .as_ref()
+            .ok_or(Error::PermissionDenied)?;
+        let known = self.question_known_for_flow(&authority.flow)?;
+        {
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            proof.verify(self, host, authority, &store, None, &known)?;
+        }
+        let mut slot = self
+            .plain_question_continue
+            .0
+            .lock()
+            .map_err(|_| Error::Storage)?;
+        if slot.is_some() {
+            return Err(Error::Busy);
+        }
+        *slot = Some(proof);
+        Ok(())
+    }
+    #[cfg(all(windows, feature = "integration"))]
+    fn consume_marked_question_continue(&self, node: &NodeInstance) -> Result<()> {
+        // Burn before validation: an invalid or failed dispatch cannot replay it.
+        let proof = self
+            .plain_question_continue
+            .0
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .take()
+            .ok_or(Error::PermissionDenied)?;
+        let host = self
+            .plain_question_host
+            .as_ref()
+            .ok_or(Error::PermissionDenied)?;
+        let authority = self
+            .native_authority
+            .as_ref()
+            .ok_or(Error::PermissionDenied)?;
+        let known = self.question_known_for_flow(&authority.flow)?;
+        let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+        proof.verify(self, host, authority, &store, Some(node), &known)
     }
     /// Internal checkpoint only. Public marked admission remains gated.
     #[cfg(all(windows, feature = "integration", test))]
@@ -2700,8 +2797,11 @@ impl Engine {
             }
             match &flow.definition.plain_agent_custody {
                 Some(descriptor) if descriptor.nodes.contains_key(&agent.id) => {
-                    if !agent.secrets.is_empty() || agent.fan_out.is_some() || recovering {
+                    if !agent.secrets.is_empty() || agent.fan_out.is_some() {
                         return Err(Error::PermissionDenied);
+                    }
+                    if recovering {
+                        self.consume_marked_question_continue(node)?;
                     }
                     true
                 }

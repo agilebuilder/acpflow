@@ -231,8 +231,15 @@ pub struct Controller {
     pub(crate) engine: super::control::EngineBinding,
     started: bool,
     native_host: Option<Arc<super::native::SecretAgentHost>>,
+    plain_host: Option<Arc<super::native::PlainAgentHost>>,
 }
 impl Controller {
+    #[cfg(windows)]
+    pub(in crate::integration) fn marked_owner_capability(
+        &self,
+    ) -> Result<Arc<super::native::PlainAgentHost>> {
+        self.plain_host.clone().ok_or(Error::PermissionDenied)
+    }
     pub fn operation_id(&self) -> &str {
         &self.authority.operation
     }
@@ -311,6 +318,11 @@ impl Controller {
         }
         let engine = crate::engine::Engine::new(self.open_store()?, observer);
         let engine = if let Some(host) = &self.native_host {
+            host.configure(engine)?
+        } else {
+            engine
+        };
+        let engine = if let Some(host) = &self.plain_host {
             host.configure(engine)?
         } else {
             engine
@@ -434,6 +446,7 @@ impl DetachedAcquisition {
             engine: Arc::default(),
             started: false,
             native_host: None,
+            plain_host: None,
         })
     }
 }
@@ -447,6 +460,7 @@ pub struct StartReceipt {
 pub struct Integration {
     pub(crate) store: Store,
     native_host: Option<Arc<super::native::SecretAgentHost>>,
+    plain_host: Option<Arc<super::native::PlainAgentHost>>,
     plain_selection: Option<Arc<super::native::PlainAgentSelection>>,
 }
 impl Integration {
@@ -455,6 +469,7 @@ impl Integration {
         Ok(Self {
             store,
             native_host: None,
+            plain_host: None,
             plain_selection: None,
         })
     }
@@ -464,6 +479,7 @@ impl Integration {
         Ok(Self {
             store,
             native_host: None,
+            plain_host: None,
             plain_selection: None,
         })
     }
@@ -488,13 +504,35 @@ impl Integration {
         self.plain_selection = Some(Arc::new(selection));
         Ok(self)
     }
+    #[cfg(all(test, windows))]
+    pub(crate) fn with_plain_agent_host_checkpoint(
+        mut self,
+        host: super::native::PlainAgentHost,
+    ) -> Result<Self> {
+        host.matches_store(&self.store)?;
+        self.plain_host = Some(Arc::new(host));
+        Ok(self)
+    }
     fn native_owner(
         &self,
         frozen: &FrozenDefinition,
+        profile: &str,
     ) -> Result<Option<Arc<super::native::SecretAgentHost>>> {
-        // Recognition grants no permission to fall back to the old host pool.
+        // Only the installation-bound local capability enables this private
+        // shape. Recognition never permits fallback to the old host pool.
         if frozen.plain_agent_custody.is_some() {
-            return Err(Error::PermissionDenied);
+            let host = self.plain_host.as_ref().ok_or(Error::PermissionDenied)?;
+            host.matches_store(&self.store)?;
+            host.matches_definition(frozen)?;
+            let schema: i32 =
+                sql(self
+                    .store
+                    .connection
+                    .query_row("PRAGMA user_version", [], |row| row.get(0)))?;
+            if profile != "interactive_v1" || schema != 11 {
+                return Err(Error::PermissionDenied);
+            }
+            return Ok(None);
         }
         if !super::native::has_secrets(frozen) {
             return Ok(None);
@@ -646,7 +684,7 @@ impl Integration {
                 .matches(self.store.database_path())?;
         }
         if bundle.definition.plain_agent_custody.is_none() {
-            self.native_owner(&bundle.definition)?;
+            self.native_owner(&bundle.definition, &bundle.profile)?;
         }
         if !bundle.workspace.is_dir() {
             return Err(Error::Workspace);
@@ -879,7 +917,7 @@ impl Integration {
                 controller: None,
             });
         }
-        let native_host = self.native_owner(&bundle.definition)?;
+        let native_host = self.native_owner(&bundle.definition, &bundle.profile)?;
         let operation = format!("op_{}", uuid::Uuid::new_v4().simple());
         let flow = format!("f_{}", uuid::Uuid::new_v4().simple());
         let authority = Arc::new(guard::Authority {
@@ -936,6 +974,11 @@ impl Integration {
                     engine: Arc::default(),
                     started: false,
                     native_host,
+                    plain_host: if bundle.definition.plain_agent_custody.is_some() {
+                        self.plain_host.clone()
+                    } else {
+                        None
+                    },
                 }),
             }),
             Err(Error::Conflict) => self
@@ -1008,3 +1051,7 @@ pub(crate) fn read_view(
             .map_err(|_| Error::Corrupt)?,
     })
 }
+
+#[cfg(all(test, windows))]
+#[path = "marked_owner_independent.rs"]
+mod marked_owner_independent;

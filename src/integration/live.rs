@@ -21,6 +21,50 @@ pub struct LiveController {
     permission_queue: Option<tokio::sync::mpsc::Receiver<crate::permission::HostRequest>>,
     retained_owner: bool,
 }
+/// One original live question dispatch, never a serialized/cold recovery grant.
+#[cfg(windows)]
+pub(crate) struct RetainedQuestionContinue {
+    engine: std::sync::Weak<Engine>,
+    host: Arc<super::native::PlainAgentHost>,
+    authority: Arc<super::guard::Authority>,
+    database: std::path::PathBuf,
+    request: String,
+    binding: super::question_storage::ResumedQuestionBinding,
+}
+#[cfg(windows)]
+impl RetainedQuestionContinue {
+    pub(crate) fn verify(
+        &self,
+        engine: &Engine,
+        host: &Arc<super::native::PlainAgentHost>,
+        authority: &Arc<super::guard::Authority>,
+        store: &Store,
+        node: Option<&crate::store::NodeInstance>,
+        known: &[String],
+    ) -> Result<()> {
+        let current = store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone();
+        if !std::ptr::eq(self.engine.as_ptr(), engine)
+            || self.engine.upgrade().is_none()
+            || !Arc::ptr_eq(&self.host, host)
+            || !Arc::ptr_eq(&self.authority, authority)
+            || !current
+                .as_ref()
+                .is_some_and(|owner| Arc::ptr_eq(owner, authority))
+            || !authority.live.load(std::sync::atomic::Ordering::Acquire)
+            || self.database != store.database_path()
+            || node.is_some_and(|node| !self.binding.matches_node(node))
+            || store.resumed_question_binding(&self.request, known)? != self.binding
+        {
+            return Err(Error::PermissionDenied);
+        }
+        host.matches_store(store)?;
+        host.matches_definition(&store.flow(&authority.flow)?.definition)
+    }
+}
 impl Controller {
     /// Preserve this Engine/pool through business-approval waits. The initial
     /// owner uses drive_initial; an acquired owner needs explicit Continue.
@@ -239,11 +283,41 @@ impl LiveController {
                 }
                 Ok(None)
             })?;
-            if let Some(id) = question {
-                store
-                    .resume_question(&id, &self.engine.question_known_for_flow(self.flow_id())?)?;
+            let known = if question.is_some() {
+                self.engine.question_known_for_flow(self.flow_id())?
+            } else {
+                Vec::new()
+            };
+            if let Some(id) = &question {
+                store.resume_question(id, &known)?;
             }
             super::conversation::accept_continue(&mut store, &self.controller.authority)?;
+            #[cfg(windows)]
+            if let Some(id) = question
+                && self.retained_owner
+                && self.engine.has_marked_question_host()
+            {
+                if self.resumed
+                    || !binding
+                        .engine
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .is_some_and(|engine| Arc::ptr_eq(&engine, &self.engine))
+                {
+                    return Err(Error::PermissionDenied);
+                }
+                let proof = RetainedQuestionContinue {
+                    engine: Arc::downgrade(&self.engine),
+                    host: self.controller.marked_owner_capability()?,
+                    authority: self.controller.authority.clone(),
+                    database: self.controller.path.clone(),
+                    binding: store.resumed_question_binding(&id, &known)?,
+                    request: id,
+                };
+                // Both existing durable operations returned known success.
+                // This does not relock the binding mutex held by Continue.
+                self.engine.install_marked_question_continue(proof)?;
+            }
             self.resumed = false;
             binding.phase = DrivePhase::Driving;
         }
