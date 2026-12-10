@@ -1,6 +1,8 @@
 //! Exact cold Quiescing attempt with original connection and positive retention.
 use super::*;
 use std::{path::PathBuf, sync::OnceLock};
+#[path = "cold_finalization.rs"]
+mod finalization;
 
 type Key = (PathBuf, String);
 struct Attempt {
@@ -12,6 +14,7 @@ struct Body {
     owner: ColdOwner,
     attempt: Option<Attempt>,
     confirmed: bool,
+    finalization: Option<finalization::Progress>,
 }
 pub(in crate::integration) struct Recovery {
     key: Key,
@@ -78,6 +81,7 @@ impl Recovery {
                 owner,
                 attempt: None,
                 confirmed: false,
+                finalization: None,
             }),
         }))
     }
@@ -93,7 +97,7 @@ impl Recovery {
         }
         Ok(())
     }
-    fn forget_unattempted(self: &Arc<Self>) -> Result<()> {
+    fn forget(self: &Arc<Self>) -> Result<()> {
         let mut map = registry().lock().map_err(|_| Error::Storage)?;
         if map
             .get(&self.key)
@@ -124,7 +128,7 @@ impl Recovery {
                 // A pre-attempt failure incurs no new mutation; an attempted
                 // transaction always retains its actual connection and rows.
                 if attempt.is_none() {
-                    self.forget_unattempted()?;
+                    self.forget()?;
                 }
                 return Err(error);
             }
@@ -138,7 +142,7 @@ impl Recovery {
         } else {
             // Proven unchanged is not permission to rewrite in this call.
             body.attempt = None;
-            self.forget_unattempted()?;
+            self.forget()?;
             Err(Error::Busy)
         }
     }

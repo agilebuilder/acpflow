@@ -42,10 +42,10 @@ struct Body {
     locks: Vec<crate::store::DriverLock>,
     receipt: Option<FinalReceipt>,
 }
-struct FinalReceipt {
+pub(super) struct FinalReceipt {
     rows: Receipt,
     events: Vec<Event>,
-    known_commit: bool,
+    pub(super) known_commit: bool,
 }
 fn registry() -> &'static Mutex<BTreeMap<Key, Arc<Pending>>> {
     static REGISTRY: OnceLock<Mutex<BTreeMap<Key, Arc<Pending>>>> = OnceLock::new();
@@ -125,7 +125,7 @@ pub(in crate::integration) fn finish_stopped_driver(proof: StoppedDriver) -> Res
     }
     finish(&pending)
 }
-fn closed_snapshot(store: &Store, authority: &Authority, ids: &[String]) -> Result<()> {
+pub(super) fn closed_snapshot(store: &Store, authority: &Authority, ids: &[String]) -> Result<()> {
     store.verify_chain()?;
     if authenticate(&store.connection, authority, ids)? != "quiescing" {
         return Err(Error::Busy);
@@ -194,7 +194,8 @@ fn pin_changes(connection: &Connection, flow: &str) -> Result<Vec<Change>> {
     }
     Ok(changes)
 }
-fn prepare(
+// Callers must hold a real same-process stop or distinct complete cold proof.
+pub(super) fn prepare(
     store: &Store,
     authority: &Authority,
     ids: &[String],
@@ -320,7 +321,7 @@ fn prepare(
     }
     Ok(())
 }
-enum Confirmation {
+pub(super) enum Confirmation {
     Committed,
     Unchanged,
 }
@@ -338,7 +339,7 @@ pub(super) fn verify_unchanged(connection: &Connection, receipt: &Receipt) -> Re
         .collect::<Vec<_>>();
     verify_rows(connection, &reversed)
 }
-fn confirm(
+pub(super) fn confirm(
     store: &Store,
     authority: &Authority,
     ids: &[String],
