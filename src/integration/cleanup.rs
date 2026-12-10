@@ -586,26 +586,19 @@ pub(crate) fn plain_fact(
     {
         return Err(Error::PermissionDenied);
     }
-    let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
-    if !operation
-        .as_ref()
-        .is_some_and(|lock| lock.proves(store.database_path(), &authority.operation))
-    {
-        return Err(Error::Busy);
-    }
-    let ids = family(&store.connection, &authority.flow)?;
+    // Q may already retain this family's actual OS locks. Reuse only its
+    // exact typed authority/resources; taking new locks would self-contend.
+    // Keep this lease alive through the private transaction and readback.
+    let lease = family_lease::FamilyLease::acquire(store, authority)?;
+    let ids = lease.ids();
     if !ids.iter().any(|id| id == flow) {
         return Err(Error::PermissionDenied);
     }
-    let _locks = ids
-        .iter()
-        .map(|id| Store::maintenance_lock(store.database_path(), id))
-        .collect::<Result<Vec<_>>>()?;
     let context = store.integration_cleanup.clone();
     let tx = sql(store
         .connection
         .transaction_with_behavior(TransactionBehavior::Immediate))?;
-    if authenticate(&tx, authority, &ids)? != "quiescing" {
+    if authenticate(&tx, authority, ids)? != "quiescing" {
         return Err(Error::Busy);
     }
     let (already, new) = proof.event(&tx, flow)?;
@@ -642,7 +635,7 @@ pub(crate) fn plain_fact(
     }
     let confirmed = Store::open_read_only(store.database_path())?;
     confirmed.consistent_read(|reader| {
-        if authenticate(&reader.connection, authority, &ids)? != "quiescing" {
+        if authenticate(&reader.connection, authority, ids)? != "quiescing" {
             return Err(Error::Busy);
         }
         rows.verify(&reader.connection)?;
