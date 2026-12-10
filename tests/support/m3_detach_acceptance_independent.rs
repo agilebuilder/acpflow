@@ -266,7 +266,7 @@ async fn independent_detach_accept_foreign_identity_stale_request_and_actual_loc
 }
 #[tokio::test(flavor = "current_thread")]
 async fn independent_detach_accept_current_role_and_qualified_profile_are_required() {
-    for mode in ["principal", "session", "scope"] {
+    for mode in ["principal", "session"] {
         let mut lab = lab(true, false, false);
         let original = event_snapshot(&lab);
         match mode {
@@ -281,16 +281,6 @@ async fn independent_detach_accept_current_role_and_qualified_profile_are_requir
                     )
                     .unwrap();
             }
-            "scope" => {
-                lab.api
-                    .store
-                    .connection
-                    .execute(
-                        "DELETE FROM integration_scopes WHERE principal_id=?1",
-                        [&lab.caller.principal],
-                    )
-                    .unwrap();
-            }
             _ => unreachable!(),
         }
         assert!(
@@ -301,6 +291,46 @@ async fn independent_detach_accept_current_role_and_qualified_profile_are_requir
         );
         unaccepted(&lab, &original).await;
     }
+    // Existing operations retain their referenced creation-scope association.
+    // This is FK refusal evidence, not a successful runtime scope revocation
+    // or an acceptance test with a missing scope.
+    let scope = lab(true, false, false);
+    let original = event_snapshot(&scope);
+    let association = || -> (String, String, String) {
+        scope
+            .api
+            .store
+            .connection
+            .query_row(
+                "SELECT s.principal_id,s.workflow_id,s.revision FROM integration_scopes s JOIN integration_operations o USING(principal_id,workflow_id,revision) WHERE o.operation_id=?1",
+                [&scope.driver.control.authority.operation],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    };
+    let expected = (
+        scope.caller.principal.clone(),
+        "detach-accept-independent".to_owned(),
+        scope.revision.clone(),
+    );
+    assert_eq!(association(), expected);
+    let refusal = scope
+        .api
+        .store
+        .connection
+        .execute(
+            "DELETE FROM integration_scopes WHERE principal_id=?1",
+            [&scope.caller.principal],
+        )
+        .unwrap_err();
+    assert!(matches!(
+        refusal,
+        rusqlite::Error::SqliteFailure(error, _)
+            if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+    ));
+    assert!(scope.api.store.connection.is_autocommit());
+    assert_eq!(association(), expected);
+    unaccepted(&scope, &original).await;
     for (guard2, code, read_only) in [
         (false, false, false),
         (true, true, false),
@@ -416,14 +446,8 @@ async fn independent_detach_accept_revocation_after_acceptance_keeps_fence_not_o
             ),
             "the actual callback gate must still be held at acceptance"
         );
-        let api = Integration::open(&database).unwrap();
-        api.store
-            .connection
-            .execute(
-                "DELETE FROM integration_scopes WHERE principal_id=?1",
-                [&authority.principal],
-            )
-            .unwrap();
+        let mut api = Integration::open(&database).unwrap();
+        api.revoke_principal(&authority.principal).unwrap();
         marker.store(true, Ordering::Release);
     });
     lab.driver
