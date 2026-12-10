@@ -73,6 +73,29 @@ fn accepted(result: &Value) -> Result<(&str, Option<&str>)> {
     Ok((decision, comment))
 }
 
+fn pending(
+    api: &Integration,
+    caller: &Caller,
+    operation: &str,
+    questions: bool,
+) -> Result<(
+    Vec<super::interaction::ApprovalView>,
+    Vec<super::QuestionView>,
+)> {
+    api.store.consistent_read(|_| {
+        let interactions = api.interactions(caller, operation)?;
+        let questions = if questions {
+            api.questions(caller, operation)?
+                .into_iter()
+                .filter(|view| view.status == "pending")
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok((interactions, questions))
+    })
+}
+
 pub(crate) async fn drive(
     mut live: LiveController,
     path: PathBuf,
@@ -96,7 +119,68 @@ pub(crate) async fn drive(
         if outcome.status != FlowStatus::WaitingHuman {
             return Err(Error::Busy);
         }
-        let mut views = api.approvals(&broker.caller, live.operation_id())?;
+        let (mut views, mut questions) = pending(
+            &api,
+            &broker.caller,
+            live.operation_id(),
+            control.authority.questions,
+        )?;
+        if !questions.is_empty() {
+            if questions.len() != 1 || !views.is_empty() {
+                return Err(Error::Busy);
+            }
+            let view = questions.pop().ok_or(Error::Corrupt)?;
+            let schema = super::question::QuestionSchema::new(&view.schema, &[])
+                .map_err(|_| Error::Configuration)?;
+            let params = super::mcp_question::params(&view).map_err(|_| Error::Configuration)?;
+            let (reply, receive) = oneshot::channel();
+            broker
+                .prompts
+                .send(Prompt {
+                    operation: view.operation_id.clone(),
+                    epoch: view.controller_epoch,
+                    params,
+                    reply,
+                })
+                .await
+                .map_err(|_| Error::Busy)?;
+            let result = receive.await.map_err(|_| Error::Busy)?;
+            let answer = super::mcp_question::reply(&result, &schema, &[])
+                .map_err(|_| Error::Configuration)?;
+            let (other, current) = pending(&api, &broker.caller, live.operation_id(), true)?;
+            if !other.is_empty()
+                || current.len() != 1
+                || !current.iter().any(|current| {
+                    current.request_id == view.request_id
+                        && current.operation_id == view.operation_id
+                        && current.controller_epoch == view.controller_epoch
+                        && current.node_id == view.node_id
+                        && current.attempt == view.attempt
+                        && current.generation == view.generation
+                        && current.kind == view.kind
+                        && current.status == "pending"
+                })
+            {
+                return Err(Error::Conflict);
+            }
+            let mut command = json!({"v":1,"action":"answer_question","operationId":view.operation_id,
+                "controllerEpoch":view.controller_epoch,"requestId":view.request_id,
+                "generation":view.generation,"outcome":answer.outcome});
+            if let Some(data) = answer.data {
+                command["data"] = data;
+            }
+            // This original transactional path rechecks the actual owner,
+            // current slot/source and known secrets before committing anything.
+            control.answer_question(&broker.caller, &request(command)?)?;
+            outcome = live
+                .continue_operation(
+                    &broker.caller,
+                    &request(json!({"v":1,"action":"continue",
+                "operationId":view.operation_id,"controllerEpoch":view.controller_epoch}))?,
+                )
+                .await?;
+            continue;
+        }
         if views.len() != 1 {
             return Err(Error::Busy);
         }
@@ -118,8 +202,14 @@ pub(crate) async fn drive(
                 "required":["decision"]}})}).await.map_err(|_|Error::Busy)?;
         let result = receive.await.map_err(|_| Error::Busy)?;
         let (decision, comment) = accepted(&result)?;
-        let current = api.approvals(&broker.caller, live.operation_id())?;
-        if current.len() != 1
+        let (current, questions) = pending(
+            &api,
+            &broker.caller,
+            live.operation_id(),
+            control.authority.questions,
+        )?;
+        if !questions.is_empty()
+            || current.len() != 1
             || !current.iter().any(|current| {
                 current.request_id == view.request_id
                     && current.operation_id == view.operation_id
