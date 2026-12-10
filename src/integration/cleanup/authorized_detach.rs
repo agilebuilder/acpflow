@@ -164,9 +164,11 @@ impl Slot {
             || caller.principal != a.principal
             || caller.session != a.session
             || operation_id != &a.operation
-            || *controller_epoch != a.epoch
         {
             return Err(Error::PermissionDenied);
+        }
+        if *controller_epoch != a.epoch {
+            return Err(Error::Conflict);
         }
         let view =
             crate::integration::facade::Integration::open(path)?.inspect(caller, operation_id)?;
@@ -441,9 +443,35 @@ fn validate(store: &Store, authority: &Authority, caller: &Caller) -> Result<()>
 // Cleanup may outlive principal/session revocation. This authenticates frozen
 // family eligibility only; it never re-creates business or observation rights.
 fn static_family(store: &Store, authority: &Authority, ids: &[String]) -> Result<()> {
+    no_code_family(store, &authority.operation, &authority.flow, ids)
+}
+/// Pure policy selection, never an authority or closure proof. Do not require
+/// Detached here: a matching unknown acquisition Pending may already be Active.
+pub(in crate::integration) fn public_eligible(
+    store: &Store,
+    caller: &Caller,
+    operation: &str,
+) -> Result<bool> {
+    store.consistent_read(|store| {
+        caller.check(&store.connection, None)?;
+        let view = crate::integration::facade::read_view(&store.connection, caller, operation)?;
+        caller.check(&store.connection, Some((&view.workflow, &view.revision)))?;
+        controller_history::read(&store.connection, operation)?;
+        if crate::integration::guard::version(&store.connection)? != 2 {
+            return Ok(false);
+        }
+        let ids = family(&store.connection, &view.flow_id)?;
+        match no_code_family(store, operation, &view.flow_id, &ids) {
+            Ok(()) => Ok(true),
+            Err(Error::PermissionDenied) => Ok(false),
+            Err(error) => Err(error),
+        }
+    })
+}
+fn no_code_family(store: &Store, operation: &str, root_flow: &str, ids: &[String]) -> Result<()> {
     let (workflow, revision): (String, String) = sql(store.connection.query_row(
         "SELECT workflow_id,revision FROM integration_operations WHERE operation_id=?1",
-        [&authority.operation],
+        [operation],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ))?;
     let bundle = Bundle::read(&store.connection, &workflow, &revision)?;
@@ -474,7 +502,7 @@ fn static_family(store: &Store, authority: &Authority, ids: &[String]) -> Result
         {
             return Err(Error::PermissionDenied);
         }
-        if id == &authority.flow
+        if id.as_str() == root_flow
             && event::canonical_encode(frozen)? != event::canonical_encode(&bundle.definition)?
         {
             return Err(Error::Corrupt);

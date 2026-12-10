@@ -90,15 +90,24 @@ impl Control {
             } => (operation_id, controller_epoch),
             _ => return Err(Error::Transition),
         };
+        self.check_current_caller(caller, operation, *epoch)
+    }
+    /// Authenticate this actual owner without substituting a Caller identity.
+    pub(crate) fn check_current_caller(
+        &self,
+        caller: &Caller,
+        operation: &str,
+        epoch: u64,
+    ) -> Result<()> {
         let authority = &self.authority;
-        if operation != &authority.operation
+        if operation != authority.operation
             || caller.installation != authority.installation
             || caller.principal != authority.principal
             || caller.session != authority.session
         {
             return Err(Error::PermissionDenied);
         }
-        if *epoch != authority.epoch {
+        if epoch != authority.epoch {
             return Err(Error::Conflict);
         }
         let _gate = authority.callback_gate.lock().map_err(|_| Error::Storage)?;

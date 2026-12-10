@@ -11,7 +11,10 @@
 观察连接关闭也不取消服务持有的流程。丢失启动响应时使用原幂等键和原输入。
 
 本检查点仅覆盖受限 catalog profile。完整 profile、原生关闭证据与
-detach/attach 恢复仍是 M3 必需项；当前恢复操作明确拒绝，不能视为已交付。
+detach/attach 恢复仍是 M3 必需项。候选实现只接入显式 guard2、全族仅含
+Approval/Gate 的恢复，真实 HTTP/SDK/平台资格仍在验收；其他 profile 继续拒绝。
+同一服务保留已认证 Caller，显式 Attach 创建新 Controller epoch，安装后暂停；
+决定本身不执行，必须再发当前 epoch 的 Continue。详见英文 README 的候选说明。
 
 公共可运行例子使用 `examples/approval-code.json`，仅包含 Approval→Code，
 无 Agent、模型或 Vault。按英文 README 中的完整命令使用

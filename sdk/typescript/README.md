@@ -46,8 +46,10 @@ adding replayed usage. Timeouts/observer disconnects do not cancel service work.
 
 The service rejects Origin/forwarded authority, wrong Host/port, duplicate
 Authorization, ambiguous routes and over-limit requests. This Node SDK has no
-browser token mode. `attach` and `detach` currently return explicit unsupported;
-neither silently becomes cancel or epoch acquisition. Graceful service stop uses
+browser token mode. Candidate `attach`/`detach` support is limited to explicit
+guard2 Approval/Gate-only revisions as described below; all other profiles stay
+unsupported. Neither action silently becomes cancel or implicit execution.
+Graceful service stop uses
 Ctrl-C (Windows also Ctrl-Break) and fences retained drivers; task join is not a
 native close receipt. Unexpected process death is not claimed graceful cleanup.
 
@@ -119,3 +121,27 @@ exit; this is not a real-time guarantee. Timeout stops observation while the
 service retains the operation. `run.mjs` remains the basic read-only-profile events demo;
 use the two interactive examples above for this approval fixture. No recovery,
 Agent, MCP, secret or full-profile support is implied by these examples.
+
+## Candidate Approval-only recovery
+
+This unreleased consumer is undergoing real HTTP/SDK/platform qualification.
+It requires the explicit guard2 upgrade described in the Engine-root guide
+`docs/integration-guard-upgrade.md`
+and an immutable `approval_v1` workflow whose whole frozen family has only
+Approval/Gate nodes, no Code/Agent/native work, secrets, loop region, permission
+or generic-question grants. This is separate from ACP Runtime/native recovery.
+
+Use `control` with explicit `action:"detach"` and the current `controllerEpoch`.
+Success describes actual confirmed owner cleanup; a status row, terminal flow
+or lost response alone does not prove it. Pending/unknown work returns a fixed
+error. Inspection does not retry cleanup; a new explicit Detach can continue
+the same retained attempt. No user cancellation is emitted by detach.
+
+After known Detached, explicit `action:"attach"` compares the supplied previous
+epoch and creates a new Controller epoch. The paired service keeps its existing
+authenticated Caller; other operations are not rotated to a different session.
+The acquired driver is paused. Decisions do not execute work; send an explicit
+current-epoch Continue. Repeating a confirmed installed Attach with its old epoch
+can conflict: inspect the current epoch rather than creating another start/CAS.
+An unknown original acquisition can resume with that same old-epoch Attach.
+No Native/Agent/Code profile or final M3 acceptance is implied by this candidate.

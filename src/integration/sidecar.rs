@@ -1,6 +1,7 @@
 //! Paired loopback HTTP carrier over the common integration authority.
 mod credential;
 pub(in crate::integration) mod driver;
+mod recovery;
 use driver::Driver;
 
 use super::{
@@ -512,7 +513,17 @@ async fn action_request(
         request.command(),
         Command::Attach { .. } | Command::Detach { .. }
     ) {
-        return failure(StatusCode::CONFLICT, "unsupported_capability");
+        // Bound lock/admission waits as well as completion. Dropping this
+        // waiter cannot drop the separately registered accepted responsibility.
+        return match tokio::time::timeout(
+            Duration::from_secs(30),
+            recovery::request(service, client, api, &operation, &request),
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(_) => failure(StatusCode::CONFLICT, "operation_pending"),
+        };
     }
     let (control, commands) = {
         let drivers = match service.drivers.lock() {

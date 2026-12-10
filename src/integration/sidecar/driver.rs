@@ -235,13 +235,6 @@ impl Driver {
         self.signal.notify_one();
     }
     // Public transport stays gated until paused acquisition/consumer evidence.
-    #[cfg_attr(
-        not(all(test, windows, feature = "test-hooks")),
-        expect(
-            dead_code,
-            reason = "private live-owner qualification before public recovery"
-        )
-    )]
     pub(super) async fn begin_detach(
         self: &Arc<Self>,
         caller: &Caller,
@@ -304,6 +297,79 @@ impl Driver {
             wait.await;
         }
     }
+    /// Completion on this actual retained managed owner, never a phase-only read.
+    pub(super) async fn completed_detach(
+        &self,
+        caller: &Caller,
+        request: &crate::integration::request::Request,
+    ) -> Result<bool> {
+        let body = self.body.lock().await;
+        body.detach
+            .observe_detach(caller, request, &self.control.path)?;
+        Ok(body.managed
+            && self.released()
+            && body.task.is_none()
+            && body.engine.is_none()
+            && self
+                .result
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .as_ref()
+                .is_some_and(Result::is_ok))
+    }
+    /// Resume only installation of the same positively retained Controller.
+    pub(super) async fn resume_acquired_installation(
+        self: &Arc<Self>,
+        caller: &Caller,
+        request: &crate::integration::request::Request,
+        worker: Option<&Path>,
+    ) -> Result<bool> {
+        let Command::Attach {
+            operation_id,
+            controller_epoch,
+            ..
+        } = request.command()
+        else {
+            return Err(Error::Transition);
+        };
+        let authority = &self.control.authority;
+        if authority.epoch <= 1
+            || operation_id != &authority.operation
+            || controller_epoch.checked_add(1) != Some(authority.epoch)
+        {
+            return Ok(false);
+        }
+        {
+            let body = self.body.lock().await;
+            if self.released()
+                || self.stopping.load(Ordering::Acquire)
+                || body.held.is_none()
+                || body.task.is_some()
+                || body.joined.is_some()
+            {
+                return Ok(false);
+            }
+            self.control
+                .check_current_caller(caller, operation_id, authority.epoch)?;
+            let registered = registry()
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .get(&self.key)
+                .is_some_and(|owners| owners.len() == 1 && Arc::ptr_eq(&owners[0], self));
+            if !registered
+                || !body.detach.eligible_owner(
+                    &self.identity,
+                    authority,
+                    &self.control.path,
+                    caller,
+                )?
+            {
+                return Err(Error::PermissionDenied);
+            }
+        }
+        self.launch_acquired("approval_v1", Arc::new(|_| Ok(())), worker)?;
+        Ok(true)
+    }
     pub(super) fn launch(
         self: &Arc<Self>,
         profile: &str,
@@ -314,13 +380,6 @@ impl Driver {
     }
     /// Install a genuinely acquired controller without driving any business
     /// work. Only a later explicit current-epoch Continue enters the Engine.
-    #[cfg_attr(
-        not(all(test, windows, feature = "test-hooks")),
-        expect(
-            dead_code,
-            reason = "Private acquired-owner qualification precedes public Attach"
-        )
-    )]
     pub(super) fn launch_acquired(
         self: &Arc<Self>,
         profile: &str,
@@ -709,3 +768,7 @@ mod paused_independent;
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../../tests/support/m3_request_caller_independent.rs"]
 mod request_caller_independent;
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../../tests/support/m3_http_recovery_independent.rs"]
+mod http_recovery_independent;
