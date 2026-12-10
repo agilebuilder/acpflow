@@ -61,6 +61,11 @@ impl StoppedDriver {
     }
 }
 impl Control {
+    /// Private owner-lifetime fence. No SQL acknowledgement or native proof.
+    pub(crate) fn revoke_callbacks(&self) {
+        let _gate = self.authority.callback_gate.lock();
+        self.authority.live.store(false, Ordering::Release);
+    }
     pub(crate) fn store(&self) -> Result<Store> {
         let store = Store::open_existing_integration(&self.path)?;
         *store
@@ -264,6 +269,51 @@ impl Control {
             path: self.path.clone(),
         })
     }
+    pub(in crate::integration) async fn finish_joined_no_code(
+        &self,
+        joined: &super::sidecar::driver::NoCodeJoined,
+        slot: &mut super::cleanup::authorized_detach::Slot,
+        entry: &Arc<()>,
+    ) -> Result<DetachedOwner> {
+        let engine = joined.engine();
+        joined.check(entry, &self.authority, &self.path, engine)?;
+        if !slot.quiescing(entry, &self.authority) {
+            return Err(Error::Transition);
+        }
+        let actual = self
+            .engine
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .engine
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or(Error::Busy)?;
+        if !Arc::ptr_eq(&actual, engine) {
+            return Err(Error::PermissionDenied);
+        }
+        if let Some(result) = super::cleanup::resume_stopped_driver(&self.authority, &self.path)? {
+            result?;
+        } else {
+            super::cleanup::retain_detach_owner(
+                self.authority.clone(),
+                engine.clone(),
+                &self.path,
+            )?;
+            // Q is confirmed on its original Store; never substitute a new
+            // ephemeral quarantine writer for that retained attempt.
+            engine.stop_quarantined_driver().await?;
+            super::cleanup::finish_stopped_driver(StoppedDriver {
+                authority: self.authority.clone(),
+                engine: engine.clone(),
+                path: self.path.clone(),
+            })?;
+        }
+        Ok(DetachedOwner {
+            authority: self.authority.clone(),
+            engine: engine.clone(),
+            path: self.path.clone(),
+        })
+    }
     pub(crate) async fn finish_owned_terminal(&self, engine: Arc<Engine>) -> Result<()> {
         if !self.store()?.flow(&self.authority.flow)?.status.terminal() {
             return Err(Error::Transition);
@@ -273,5 +323,27 @@ impl Control {
     #[cfg(all(test, windows))]
     pub(crate) async fn detach_owned_checkpoint(&self, engine: Arc<Engine>) -> Result<()> {
         self.finish_owned_detach(engine).await
+    }
+}
+
+/// Only actual owning finalization/confirmation creates this release.
+pub(in crate::integration) struct DetachedOwner {
+    authority: Arc<guard::Authority>,
+    engine: Arc<Engine>,
+    path: PathBuf,
+}
+impl DetachedOwner {
+    pub(in crate::integration) fn check(
+        &self,
+        authority: &Arc<guard::Authority>,
+        path: &std::path::Path,
+    ) -> Result<()> {
+        if !Arc::ptr_eq(authority, &self.authority)
+            || path != self.path
+            || authority.live.load(Ordering::Acquire)
+        {
+            return Err(Error::PermissionDenied);
+        }
+        self.engine.check_integration_owner(authority, path)
     }
 }

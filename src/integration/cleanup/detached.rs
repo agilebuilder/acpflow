@@ -17,14 +17,21 @@ pub(crate) enum CommitFault {
 }
 #[cfg(all(test, windows))]
 std::thread_local! {
-    static COMMIT_FAULT: std::cell::Cell<Option<CommitFault>> = const { std::cell::Cell::new(None) };
+    static COMMIT_FAULT: std::cell::RefCell<Option<(Option<String>, CommitFault)>> = const { std::cell::RefCell::new(None) };
     static BLOCK_CONFIRM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 #[cfg(all(test, windows))]
 pub(crate) fn commit_fault(fault: CommitFault) {
     COMMIT_FAULT.with(|slot| {
-        assert!(slot.get().is_none());
-        slot.set(Some(fault));
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some((None, fault));
+    });
+}
+#[cfg(all(test, windows, feature = "test-hooks"))]
+pub(crate) fn commit_fault_for(operation: &str, fault: CommitFault) {
+    COMMIT_FAULT.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some((Some(operation.into()), fault));
     });
 }
 
@@ -297,7 +304,17 @@ pub(super) fn prepare(
         known_commit: false,
     });
     #[cfg(all(test, windows))]
-    let fault = COMMIT_FAULT.with(|slot| slot.take());
+    let fault = COMMIT_FAULT.with(|slot| {
+        let mut pending = slot.borrow_mut();
+        if pending
+            .as_ref()
+            .is_some_and(|(target, _)| target.as_ref().is_none_or(|id| id == &authority.operation))
+        {
+            pending.take().map(|(_, fault)| fault)
+        } else {
+            None
+        }
+    });
     #[cfg(all(test, windows))]
     if matches!(fault, Some(CommitFault::AbortBeforeCommit)) {
         return Err(Error::Storage);

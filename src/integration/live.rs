@@ -19,6 +19,7 @@ pub struct LiveController {
     initial_called: bool,
     resumed: bool,
     permission_queue: Option<tokio::sync::mpsc::Receiver<crate::permission::HostRequest>>,
+    retained_owner: bool,
 }
 impl Controller {
     /// Preserve this Engine/pool through business-approval waits. The initial
@@ -39,6 +40,26 @@ impl Controller {
         caller: &Caller,
         observer: crate::engine::Observer,
         worker: Option<&Path>,
+    ) -> Result<LiveController> {
+        Self::into_live_held_inner(held, caller, observer, worker, None)
+    }
+    /// A registered owner supplies its real strong-Engine slot; no fallible
+    /// preparation may consume its original Controller.
+    pub(crate) fn into_live_retained_held(
+        held: &mut Option<Self>,
+        caller: &Caller,
+        observer: crate::engine::Observer,
+        worker: Option<&Path>,
+        engine_slot: &mut Option<Arc<Engine>>,
+    ) -> Result<LiveController> {
+        Self::into_live_held_inner(held, caller, observer, worker, Some(engine_slot))
+    }
+    fn into_live_held_inner(
+        held: &mut Option<Self>,
+        caller: &Caller,
+        observer: crate::engine::Observer,
+        worker: Option<&Path>,
+        engine_slot: Option<&mut Option<Arc<Engine>>>,
     ) -> Result<LiveController> {
         let controller = held.as_mut().ok_or(Error::Corrupt)?;
         let view = identity(
@@ -80,6 +101,10 @@ impl Controller {
                 (None, None)
             };
         let engine = controller.make_engine_with_host(observer, worker, host)?;
+        let retained_owner = engine_slot.is_some();
+        if let Some(slot) = engine_slot {
+            *slot = Some(engine.clone());
+        }
         if resumed {
             // The old driver was proven stopped before acquisition. No new
             // driver has run: decisions may be recorded, but only an explicit
@@ -92,6 +117,7 @@ impl Controller {
             initial_called: resumed,
             resumed,
             permission_queue,
+            retained_owner,
         })
     }
 }
@@ -250,6 +276,16 @@ impl LiveController {
         }
         match &outcome {
             Ok(o) if o.status.terminal() => {
+                if self.retained_owner {
+                    // Business completion is not D. The actor joins this real
+                    // task and completes retained Q/D before resource release.
+                    self.controller
+                        .engine
+                        .lock()
+                        .map_err(|_| Error::Storage)?
+                        .phase = DrivePhase::Uncertain;
+                    return outcome;
+                }
                 if let Err(error) = self
                     .controller
                     .finish_owned_terminal(self.engine.clone())
@@ -282,14 +318,22 @@ impl LiveController {
         if let Ok(mut state) = self.controller.engine.lock() {
             state.phase = DrivePhase::Uncertain;
         }
-        let _ = self.control().quarantine();
+        if self.retained_owner {
+            self.control().revoke_callbacks();
+        } else {
+            let _ = self.control().quarantine();
+        }
     }
 }
 impl Drop for LiveController {
     fn drop(&mut self) {
         // Unknown cleanup is retained as unavailable; no Detached/OS lock
         // release or resurrected authority is inferred from this drop.
-        let _ = self.control().quarantine();
+        if self.retained_owner {
+            self.control().revoke_callbacks();
+        } else {
+            let _ = self.control().quarantine();
+        }
     }
 }
 

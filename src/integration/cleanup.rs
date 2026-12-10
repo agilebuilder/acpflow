@@ -1,15 +1,7 @@
 //! Connection-private cleanup rows. No public SQL/event/callback grant exists.
 use super::guard::Authority;
 pub(crate) mod acquisition;
-// Private staging only: public detach stays disabled until retained Q/D and
-// actual driver join are integrated and independently qualified.
-#[cfg_attr(
-    not(all(test, windows, feature = "test-hooks")),
-    expect(
-        dead_code,
-        reason = "authorized detach is staged before retained Q/D wiring"
-    )
-)]
+// Private actual-owner wiring; public recovery remains separately qualified.
 pub(crate) mod authorized_detach;
 mod code_recovery;
 pub(crate) mod family_lease;
@@ -35,6 +27,8 @@ use crate::{
     event::{self, Event, NewEvent},
     store::{Store, sql},
 };
+#[cfg(all(test, windows, feature = "test-hooks"))]
+pub(crate) use detached::commit_fault_for as detach_commit_fault_for;
 #[cfg(all(test, windows))]
 pub(crate) use detached::{CommitFault as DetachCommitFault, commit_fault as detach_commit_fault};
 pub(super) use detached::{finish_stopped_driver, resume_stopped_driver, retain_detach_owner};

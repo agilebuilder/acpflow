@@ -29,14 +29,21 @@ pub(crate) enum TestFault {
 }
 #[cfg(all(test, feature = "test-hooks"))]
 std::thread_local! {
-    static FAULT: std::cell::Cell<Option<TestFault>> = const { std::cell::Cell::new(None) };
+    static FAULT: std::cell::RefCell<Option<(Option<String>, TestFault)>> = const { std::cell::RefCell::new(None) };
     static BLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 #[cfg(all(test, feature = "test-hooks"))]
 pub(crate) fn set_test_fault(fault: TestFault) {
     FAULT.with(|slot| {
-        assert!(slot.get().is_none());
-        slot.set(Some(fault));
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some((None, fault));
+    });
+}
+#[cfg(all(test, windows, feature = "test-hooks"))]
+pub(crate) fn set_test_fault_for(operation: &str, fault: TestFault) {
+    FAULT.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some((Some(operation.into()), fault));
     });
 }
 
@@ -81,6 +88,9 @@ fn expected_after(before: &Snapshot, event: &Event) -> Result<Snapshot> {
 }
 
 impl Progress {
+    pub(super) fn release(&mut self) {
+        *self = Self::default();
+    }
     pub(super) fn confirmed(&self) -> bool {
         self.confirmed
     }
@@ -217,7 +227,16 @@ impl Progress {
             known_commit: false,
         });
         #[cfg(all(test, feature = "test-hooks"))]
-        let fault = FAULT.with(|slot| slot.take());
+        let fault = FAULT.with(|slot| {
+            let mut pending = slot.borrow_mut();
+            if pending.as_ref().is_some_and(|(target, _)| {
+                target.as_ref().is_none_or(|id| id == &authority.operation)
+            }) {
+                pending.take().map(|(_, fault)| fault)
+            } else {
+                None
+            }
+        });
         #[cfg(all(test, feature = "test-hooks"))]
         if matches!(fault, Some(TestFault::AbortBeforeCommit)) {
             return Err(Error::Storage);

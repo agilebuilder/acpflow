@@ -32,7 +32,51 @@ fn registry() -> &'static Mutex<Registry> {
 // Signals and status projections cannot manufacture this completion.
 enum DriverEnd {
     Detached,
+    ManagedTerminal,
     Interrupted,
+}
+/// Only this module seals it after awaiting the actual admitted task.
+/// It proves async ownership/join, never native vacancy or D.
+pub(in crate::integration) struct NoCodeJoined {
+    entry: Arc<()>,
+    authority: Arc<crate::integration::guard::Authority>,
+    engine: Arc<Engine>,
+    path: PathBuf,
+}
+impl NoCodeJoined {
+    pub(in crate::integration) fn engine(&self) -> &Arc<Engine> {
+        &self.engine
+    }
+    pub(in crate::integration) fn check(
+        &self,
+        entry: &Arc<()>,
+        authority: &Arc<crate::integration::guard::Authority>,
+        path: &Path,
+        engine: &Arc<Engine>,
+    ) -> Result<()> {
+        if !Arc::ptr_eq(entry, &self.entry)
+            || !Arc::ptr_eq(authority, &self.authority)
+            || !Arc::ptr_eq(engine, &self.engine)
+            || path != self.path
+            || authority.live.load(Ordering::Acquire)
+        {
+            return Err(Error::PermissionDenied);
+        }
+        self.engine.check_integration_owner(authority, path)
+    }
+}
+#[derive(Default)]
+struct Transitions {
+    pending: bool,
+    running: bool,
+    #[cfg(all(test, windows, feature = "test-hooks"))]
+    completed: usize,
+}
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[derive(Default)]
+struct Faults {
+    q: Option<crate::integration::cleanup::authorized_detach::QuiescingFault>,
+    d: Option<crate::integration::cleanup::DetachCommitFault>,
 }
 struct Body {
     detach: crate::integration::cleanup::authorized_detach::Slot,
@@ -41,6 +85,8 @@ struct Body {
     task: Option<JoinHandle<DriverEnd>>,
     joined: Option<DriverEnd>,
     receive: Option<mpsc::Receiver<Job>>,
+    managed: bool,
+    joined_owner: Option<NoCodeJoined>,
 }
 pub(super) struct Driver {
     identity: Arc<()>,
@@ -57,12 +103,25 @@ pub(super) struct Driver {
     finished: AtomicBool,
     released: AtomicBool,
     result: Mutex<Option<Result<()>>>,
+    transitions: Mutex<Transitions>,
+    ready: AtomicBool,
+    yielded: Notify,
+    terminal_reply: Mutex<Option<oneshot::Sender<Result<()>>>>,
+    #[cfg(all(test, windows, feature = "test-hooks"))]
+    faults: Mutex<Faults>,
 }
 struct EndSignal(Arc<Driver>);
 impl Drop for EndSignal {
     fn drop(&mut self) {
         self.0.business_ended.store(true, Ordering::Release);
+        let mut state = self.0.transitions.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.0.stopping.load(Ordering::Acquire) {
+            state.pending = true;
+            self.0.finished.store(false, Ordering::Release);
+        }
+        drop(state);
         self.0.signal.notify_one();
+        self.0.yielded.notify_waiters();
     }
 }
 impl Driver {
@@ -93,6 +152,8 @@ impl Driver {
                 task: None,
                 joined: None,
                 receive: Some(receive),
+                managed: false,
+                joined_owner: None,
             }),
             worker: Mutex::new(None),
             signal: Notify::new(),
@@ -102,6 +163,12 @@ impl Driver {
             finished: AtomicBool::new(false),
             released: AtomicBool::new(false),
             result: Mutex::new(None),
+            transitions: Mutex::default(),
+            ready: AtomicBool::new(false),
+            yielded: Notify::new(),
+            terminal_reply: Mutex::new(None),
+            #[cfg(all(test, windows, feature = "test-hooks"))]
+            faults: Mutex::default(),
         });
         let collision = {
             // Recover poisoned bookkeeping only to preserve actual resources.
@@ -128,13 +195,7 @@ impl Driver {
     }
     // Staged private acceptance only. Public commands remain unsupported until
     // the same body owns retained Q/D attempts and the complete join protocol.
-    #[cfg_attr(
-        not(all(test, windows, feature = "test-hooks")),
-        expect(
-            dead_code,
-            reason = "public detach awaits retained Q/D actor integration"
-        )
-    )]
+    #[cfg(all(test, windows, feature = "test-hooks"))]
     async fn accept_detach(
         self: &Arc<Self>,
         caller: &Caller,
@@ -156,6 +217,84 @@ impl Driver {
             caller,
             request,
         )
+    }
+    fn arm_stop(&self) {
+        let mut state = self.transitions.lock().unwrap_or_else(|e| e.into_inner());
+        self.stopping.store(true, Ordering::Release);
+        state.pending = true;
+        self.finished.store(false, Ordering::Release);
+        drop(state);
+        self.signal.notify_one();
+    }
+    // Public transport stays gated until paused acquisition/consumer evidence.
+    #[cfg_attr(
+        not(all(test, windows, feature = "test-hooks")),
+        expect(
+            dead_code,
+            reason = "private live-owner qualification before public recovery"
+        )
+    )]
+    pub(super) async fn begin_detach(
+        self: &Arc<Self>,
+        caller: &Caller,
+        request: &crate::integration::request::Request,
+    ) -> Result<()> {
+        let mut body = self.body.lock().await;
+        let registered = registry()
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .get(&self.key)
+            .is_some_and(|owners| owners.len() == 1 && Arc::ptr_eq(&owners[0], self));
+        if !registered || self.released() {
+            return Err(Error::Transition);
+        }
+        if !body.managed || body.engine.is_none() {
+            return Err(Error::Busy);
+        }
+        if body
+            .detach
+            .responsible(&self.identity, &self.control.authority)
+        {
+            body.detach
+                .observe_detach(caller, request, &self.control.path)?;
+            self.arm_stop();
+            return Ok(());
+        }
+        body.detach.accept_armed(
+            &self.identity,
+            &self.control.authority,
+            &self.control.path,
+            caller,
+            request,
+            || self.arm_stop(),
+        )
+    }
+    #[cfg(all(test, windows, feature = "test-hooks"))]
+    async fn wait_ready(&self) -> Result<()> {
+        loop {
+            let wait = self.yielded.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
+            if self.ready.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if self.business_ended.load(Ordering::Acquire) {
+                return Err(Error::Busy);
+            }
+            wait.await;
+        }
+    }
+    #[cfg(all(test, windows, feature = "test-hooks"))]
+    async fn wait_transition_running(&self) {
+        loop {
+            let wait = self.stopped.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
+            if self.transitions.lock().unwrap().running {
+                return;
+            }
+            wait.await;
+        }
     }
     pub(super) fn launch(
         self: &Arc<Self>,
@@ -216,9 +355,23 @@ impl Driver {
             if body.receive.is_none() {
                 return Err(Error::Busy);
             }
-            let mut live =
-                Controller::into_live_held(&mut body.held, &self.caller, observer, worker)?;
-            body.engine = Some(live.retained_engine());
+            let managed = profile == "approval_v1"
+                && body.detach.eligible_owner(
+                    &self.identity,
+                    actual,
+                    &self.control.path,
+                    &self.caller,
+                )?;
+            let mut live = if managed {
+                let Body { held, engine, .. } = &mut *body;
+                Controller::into_live_retained_held(held, &self.caller, observer, worker, engine)?
+            } else {
+                let live =
+                    Controller::into_live_held(&mut body.held, &self.caller, observer, worker)?;
+                body.engine = Some(live.retained_engine());
+                live
+            };
+            body.managed = managed;
             let mut receive = body.receive.take().ok_or(Error::Corrupt)?;
             let ended = EndSignal(self.clone());
             let driver = self.clone();
@@ -228,8 +381,17 @@ impl Driver {
                     return DriverEnd::Interrupted;
                 }
                 match live.drive_initial().await {
-                    Ok(outcome) if outcome.status.terminal() => return DriverEnd::Detached,
-                    Ok(_) => {}
+                    Ok(outcome) if outcome.status.terminal() => {
+                        return if managed {
+                            DriverEnd::ManagedTerminal
+                        } else {
+                            DriverEnd::Detached
+                        };
+                    }
+                    Ok(_) => {
+                        driver.ready.store(true, Ordering::Release);
+                        driver.yielded.notify_waiters();
+                    }
                     Err(_) => return DriverEnd::Interrupted,
                 }
                 while let Some(job) = receive.recv().await {
@@ -246,15 +408,33 @@ impl Driver {
                             | Error::Transition)
                     );
                     if result.is_err() && !refused {
-                        let _ = live.control().quarantine();
+                        if managed {
+                            live.control().revoke_callbacks();
+                        } else {
+                            let _ = live.control().quarantine();
+                        }
                     }
                     let detached = result
                         .as_ref()
                         .is_ok_and(|outcome| outcome.status.terminal());
                     let revoked = !driver.control.authority.live.load(Ordering::Acquire);
+                    if detached && managed {
+                        let mut reply = driver
+                            .terminal_reply
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if reply.is_none() {
+                            *reply = Some(job.reply);
+                        }
+                        return DriverEnd::ManagedTerminal;
+                    }
                     let _ = job.reply.send(result.map(|_| ()));
                     if detached {
-                        return DriverEnd::Detached;
+                        return if managed {
+                            DriverEnd::ManagedTerminal
+                        } else {
+                            DriverEnd::Detached
+                        };
                     }
                     if revoked {
                         return DriverEnd::Interrupted;
@@ -268,8 +448,13 @@ impl Driver {
         Ok(())
     }
     pub(super) fn request_stop(self: &Arc<Self>) {
-        self.stopping.store(true, Ordering::Release);
-        let _ = self.control.quarantine();
+        self.control.revoke_callbacks();
+        let mut state = self.transitions.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.stopping.swap(true, Ordering::AcqRel) && !state.pending && !state.running {
+            state.pending = true;
+            self.finished.store(false, Ordering::Release);
+        }
+        drop(state);
         self.signal.notify_one();
     }
     pub(super) async fn wait_stopped(&self) {
@@ -288,18 +473,56 @@ impl Driver {
             let wait = self.signal.notified();
             tokio::pin!(wait);
             wait.as_mut().enable();
-            if self.stopping.load(Ordering::Acquire) || self.business_ended.load(Ordering::Acquire)
-            {
-                break;
+            let run = {
+                let mut state = self.transitions.lock().unwrap_or_else(|e| e.into_inner());
+                if state.pending {
+                    state.pending = false;
+                    state.running = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !run {
+                wait.await;
+                continue;
             }
-            wait.await;
+            #[cfg(all(test, windows, feature = "test-hooks"))]
+            self.stopped.notify_waiters();
+            let result = self.join_and_stop().await;
+            if let Some(reply) = self
+                .terminal_reply
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let ack = if result.is_ok() && self.released() {
+                    Ok(())
+                } else {
+                    Err(Error::Busy)
+                };
+                let _ = reply.send(ack);
+            }
+            *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            {
+                let mut state = self.transitions.lock().unwrap_or_else(|e| e.into_inner());
+                state.running = false;
+                if self.released() {
+                    state.pending = false;
+                }
+                #[cfg(all(test, windows, feature = "test-hooks"))]
+                {
+                    state.completed += 1;
+                }
+                self.finished.store(!state.pending, Ordering::Release);
+            }
+            self.stopped.notify_waiters();
+            if self.released() {
+                return;
+            }
+            // Only a new explicit request/first owned stop queues another
+            // attempt. EndSignal while stopping and polling cannot retry.
         }
-        let result = self.join_and_stop().await;
-        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-        self.finished.store(true, Ordering::Release);
-        self.stopped.notify_waiters();
-        // Failure leaves this exact body/Engine/Controller in positive custody.
-        // There is no automatic retry, new native proof or business activation.
     }
     async fn join_and_stop(self: &Arc<Self>) -> Result<()> {
         let mut body = self.body.lock().await;
@@ -315,26 +538,97 @@ impl Driver {
             body.task = None;
         }
         if matches!(body.joined, Some(DriverEnd::Detached)) {
-            let mut all = registry().lock().unwrap_or_else(|e| e.into_inner());
-            let owners = all.get_mut(&self.key).ok_or(Error::Busy)?;
-            if !owners.iter().any(|owner| Arc::ptr_eq(owner, self)) {
-                return Err(Error::Busy);
-            }
-            owners.retain(|owner| !Arc::ptr_eq(owner, self));
-            if owners.is_empty() {
-                all.remove(&self.key);
-            }
-            self.released.store(true, Ordering::Release);
+            self.forget()?;
             body.engine = None;
             return Ok(());
         }
         self.stopping.store(true, Ordering::Release);
+        self.control.revoke_callbacks();
+        if body.managed {
+            let engine = body.engine.as_ref().ok_or(Error::Busy)?.clone();
+            if body.joined_owner.is_none() {
+                if body.joined.is_none() {
+                    return Err(Error::Busy);
+                }
+                body.joined_owner = Some(NoCodeJoined {
+                    entry: self.identity.clone(),
+                    authority: self.control.authority.clone(),
+                    engine: engine.clone(),
+                    path: self.control.path.clone(),
+                });
+            }
+            if !body
+                .detach
+                .quiescing(&self.identity, &self.control.authority)
+            {
+                let Body {
+                    detach,
+                    joined_owner,
+                    ..
+                } = &mut *body;
+                detach.prepare_joined(
+                    &self.identity,
+                    &self.control.authority,
+                    &self.control.path,
+                    joined_owner.as_ref().ok_or(Error::Busy)?,
+                )?;
+                engine.stop_quarantined_driver().await?;
+                #[cfg(all(test, windows, feature = "test-hooks"))]
+                if let Some(fault) = self.faults.lock().unwrap().q.take() {
+                    crate::integration::cleanup::authorized_detach::quiescing_fault_for(
+                        &self.control.authority.operation,
+                        fault,
+                    );
+                }
+                detach.quiesce(&self.identity, &self.control.authority)?;
+            }
+            #[cfg(all(test, windows, feature = "test-hooks"))]
+            if let Some(fault) = self.faults.lock().unwrap().d.take() {
+                crate::integration::cleanup::detach_commit_fault_for(
+                    &self.control.authority.operation,
+                    fault,
+                );
+            }
+            {
+                let Body {
+                    joined_owner,
+                    detach,
+                    ..
+                } = &mut *body;
+                let done = self
+                    .control
+                    .finish_joined_no_code(
+                        joined_owner.as_ref().ok_or(Error::Busy)?,
+                        detach,
+                        &self.identity,
+                    )
+                    .await?;
+                detach.complete_detached(&self.identity, &self.control.authority, &done)?;
+            }
+            body.joined_owner = None;
+            body.engine = None;
+            self.forget()?;
+            return Ok(());
+        }
         let _ = self.control.quarantine();
         // All resources remain inside the registered entry across this await.
         // Stopping alone is not Detached and never releases this registration.
         self.control
             .stop_retained_runtime(body.engine.clone())
             .await
+    }
+    fn forget(self: &Arc<Self>) -> Result<()> {
+        let mut all = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let owners = all.get_mut(&self.key).ok_or(Error::Busy)?;
+        if !owners.iter().any(|owner| Arc::ptr_eq(owner, self)) {
+            return Err(Error::Busy);
+        }
+        owners.retain(|owner| !Arc::ptr_eq(owner, self));
+        if owners.is_empty() {
+            all.remove(&self.key);
+        }
+        self.released.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -349,3 +643,7 @@ mod detach_independent;
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../../tests/support/m3_authorized_q_independent.rs"]
 mod q_independent;
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../../tests/support/m3_live_owner_independent.rs"]
+mod live_independent;

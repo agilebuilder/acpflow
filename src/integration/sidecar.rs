@@ -1,6 +1,6 @@
 //! Paired loopback HTTP carrier over the common integration authority.
 mod credential;
-mod driver;
+pub(in crate::integration) mod driver;
 use driver::Driver;
 
 use super::{

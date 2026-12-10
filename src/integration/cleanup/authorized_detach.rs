@@ -9,13 +9,22 @@ use crate::integration::{
 #[path = "authorized_quiescing.rs"]
 mod quiescing;
 #[cfg(all(test, windows, feature = "test-hooks"))]
-pub(crate) use quiescing::{TestFault as QuiescingFault, set_test_fault as quiescing_fault};
+pub(crate) use quiescing::{
+    TestFault as QuiescingFault, set_test_fault as quiescing_fault,
+    set_test_fault_for as quiescing_fault_for,
+};
 
 /// Never Clone/Serialize. The registered body owns this before acceptance.
 struct AuthorizedDetach {
     entry: Arc<()>,
     authority: Arc<Authority>,
     accepted: bool,
+}
+// A distinct private origin, never a public authorization acceptance.
+struct OwnedCleanup {
+    entry: Arc<()>,
+    authority: Arc<Authority>,
+    _engine: Arc<crate::engine::Engine>,
 }
 impl Drop for AuthorizedDetach {
     fn drop(&mut self) {
@@ -29,6 +38,7 @@ pub(in crate::integration) struct Slot {
     store: Option<Store>,
     unavailable: bool,
     q: quiescing::Progress,
+    owned: Option<OwnedCleanup>,
 }
 
 #[cfg(all(test, feature = "test-hooks"))]
@@ -69,6 +79,7 @@ impl Slot {
             store: None,
             unavailable: false,
             q: quiescing::Progress::default(),
+            owned: None,
         }
     }
 
@@ -82,6 +93,140 @@ impl Slot {
             && Arc::ptr_eq(authority, &self.token.authority)
     }
 
+    pub(in crate::integration) fn responsible(
+        &self,
+        entry: &Arc<()>,
+        authority: &Arc<Authority>,
+    ) -> bool {
+        self.accepted(entry, authority)
+            || self.owned.as_ref().is_some_and(|owner| {
+                Arc::ptr_eq(entry, &owner.entry) && Arc::ptr_eq(authority, &owner.authority)
+            })
+    }
+    fn binding(&self, entry: &Arc<()>, authority: &Arc<Authority>) -> Result<()> {
+        if !Arc::ptr_eq(entry, &self.token.entry) || !Arc::ptr_eq(authority, &self.token.authority)
+        {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(())
+    }
+    pub(in crate::integration) fn eligible_owner(
+        &self,
+        entry: &Arc<()>,
+        authority: &Arc<Authority>,
+        path: &std::path::Path,
+        caller: &Caller,
+    ) -> Result<bool> {
+        self.binding(entry, authority)?;
+        if caller.installation != authority.installation
+            || caller.principal != authority.principal
+            || caller.session != authority.session
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let store = Store::open_existing_integration(path)?;
+        store.consistent_read(|store| {
+            if crate::integration::guard::version(&store.connection)? != 2 {
+                return Ok(false);
+            }
+            let flow = store.flow(&authority.flow)?;
+            if authority.tool_permissions
+                || authority.questions
+                || flow.definition.definition.nodes.iter().any(|node| {
+                    !matches!(
+                        node,
+                        crate::definition::Node::Approval(_) | crate::definition::Node::Gate(_)
+                    )
+                })
+            {
+                return Ok(false);
+            }
+            validate(store, authority, caller)?;
+            Ok(true)
+        })
+    }
+    pub(in crate::integration) fn observe_detach(
+        &self,
+        caller: &Caller,
+        request: &Request,
+        path: &std::path::Path,
+    ) -> Result<()> {
+        let a = &self.token.authority;
+        let Command::Detach {
+            operation_id,
+            controller_epoch,
+            ..
+        } = request.command()
+        else {
+            return Err(Error::Transition);
+        };
+        if caller.installation != a.installation
+            || caller.principal != a.principal
+            || caller.session != a.session
+            || operation_id != &a.operation
+            || *controller_epoch != a.epoch
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let view =
+            crate::integration::facade::Integration::open(path)?.inspect(caller, operation_id)?;
+        if view.controller_epoch != a.epoch {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub(in crate::integration) fn prepare_joined(
+        &mut self,
+        entry: &Arc<()>,
+        authority: &Arc<Authority>,
+        path: &std::path::Path,
+        joined: &crate::integration::sidecar::driver::NoCodeJoined,
+    ) -> Result<()> {
+        self.binding(entry, authority)?;
+        joined.check(entry, authority, path, joined.engine())?;
+        if self.store.is_none() {
+            self.store = Some(Store::open_existing_integration(path)?);
+        }
+        let store = self.store.as_ref().ok_or(Error::Busy)?;
+        if !store.connection.is_autocommit() {
+            return Err(Error::Busy);
+        }
+        store.consistent_read(|store| {
+            let ids = family(&store.connection, &authority.flow)?;
+            let phase = authenticate(&store.connection, authority, &ids)?;
+            if !matches!(phase.as_str(), "active" | "quiescing") {
+                return Err(Error::Busy);
+            }
+            static_family(store, authority, &ids)
+        })?;
+        if !self.accepted(entry, authority) && self.owned.is_none() {
+            self.owned = Some(OwnedCleanup {
+                entry: entry.clone(),
+                authority: authority.clone(),
+                _engine: joined.engine().clone(),
+            });
+        }
+        Ok(())
+    }
+    pub(in crate::integration) fn complete_detached(
+        &mut self,
+        entry: &Arc<()>,
+        authority: &Arc<Authority>,
+        proof: &crate::integration::control::DetachedOwner,
+    ) -> Result<()> {
+        if !self.quiescing(entry, authority) {
+            return Err(Error::Transition);
+        }
+        proof.check(
+            authority,
+            self.store.as_ref().ok_or(Error::Busy)?.database_path(),
+        )?;
+        self.q.release();
+        self.store = None;
+        self.owned = None;
+        Ok(())
+    }
+
     /// Only the already-incurred token can use this original connection.
     /// This fences durably; it is never a native/driver/Detached completion.
     pub(in crate::integration) fn quiesce(
@@ -89,7 +234,7 @@ impl Slot {
         entry: &Arc<()>,
         authority: &Arc<Authority>,
     ) -> Result<()> {
-        if !self.accepted(entry, authority) || authority.live.load(Ordering::Acquire) {
+        if !self.responsible(entry, authority) || authority.live.load(Ordering::Acquire) {
             return Err(Error::PermissionDenied);
         }
         let store = self.store.as_ref().ok_or(Error::Busy)?;
@@ -119,7 +264,7 @@ impl Slot {
         entry: &Arc<()>,
         authority: &Arc<Authority>,
     ) -> bool {
-        self.accepted(entry, authority)
+        self.responsible(entry, authority)
             && !authority.live.load(Ordering::Acquire)
             && self.q.confirmed()
     }
@@ -139,6 +284,7 @@ impl Slot {
 
     /// Caller must hold the actual registered Body exclusively. No task,
     /// callback or network boundary occurs between commit, arming and fencing.
+    #[cfg(all(test, windows, feature = "test-hooks"))]
     pub(in crate::integration) fn accept(
         &mut self,
         entry: &Arc<()>,
@@ -146,6 +292,18 @@ impl Slot {
         path: &std::path::Path,
         caller: &Caller,
         request: &Request,
+    ) -> Result<()> {
+        self.accept_armed(entry, authority, path, caller, request, || {})
+    }
+
+    pub(in crate::integration) fn accept_armed(
+        &mut self,
+        entry: &Arc<()>,
+        authority: &Arc<Authority>,
+        path: &std::path::Path,
+        caller: &Caller,
+        request: &Request,
+        arm: impl FnOnce(),
     ) -> Result<()> {
         if !Arc::ptr_eq(entry, &self.token.entry) || !Arc::ptr_eq(authority, &self.token.authority)
         {
@@ -183,13 +341,17 @@ impl Slot {
         if !authority.live.load(Ordering::Acquire) {
             return Err(Error::PermissionDenied);
         }
-        let held = authority.lock.lock().map_err(|_| Error::Storage)?;
-        if !held
-            .as_ref()
-            .is_some_and(|lock| lock.proves(store.database_path(), &authority.operation))
         {
-            return Err(Error::PermissionDenied);
+            let held = authority.lock.lock().map_err(|_| Error::Storage)?;
+            if !held
+                .as_ref()
+                .is_some_and(|lock| lock.proves(store.database_path(), &authority.operation))
+            {
+                return Err(Error::PermissionDenied);
+            }
         }
+        // The actual lock remains inside the stable owner throughout. Do not
+        // poison its bookkeeping mutex on an accepted callback-gate unwind.
         if !store.connection.is_autocommit() {
             self.unavailable = true;
             return Err(Error::Busy);
@@ -236,6 +398,7 @@ impl Slot {
             }
         }
         let _fence = FenceOnExit(authority);
+        arm();
         #[cfg(all(test, feature = "test-hooks"))]
         AFTER_ACCEPT.with(|slot| {
             if let Some(hook) = slot.borrow_mut().take() {

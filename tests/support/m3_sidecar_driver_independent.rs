@@ -1,5 +1,6 @@
 //! Independent stable sidecar driver ownership, no HTTP/network/native work.
-//! Positive histories use real guard2 Caller/Controller/Gate/Approval APIs.
+//! Positive histories use real guard2 Caller/Controller/Approval APIs.
+//! Active postconditions use the approved owning Q/D actor; stop-only v1 is archived.
 use super::*;
 use crate::{
     definition::LoadedDefinition,
@@ -183,36 +184,50 @@ async fn waiting(lab: &Lab, driver: &Arc<Driver>) {
         FlowStatus::WaitingHuman
     );
 }
-#[cfg(windows)]
-async fn housekeeping_after_observed_stop(driver: &Arc<Driver>, lab: &Lab) {
-    // This is explicitly test disposal after the Slice-A custody assertions.
-    // It uses the real same-process typed gate, not a fabricated DriverEnd.
-    let engine = driver.body.lock().await.engine.as_ref().unwrap().clone();
-    driver
-        .control
-        .detach_owned_checkpoint(engine)
-        .await
-        .unwrap();
+async fn genuinely_detached(driver: &Arc<Driver>, lab: &Lab) {
+    assert!(driver.result.lock().unwrap().as_ref().unwrap().is_ok());
+    {
+        let body = driver.body.lock().await;
+        assert!(body.task.is_none(), "actual admitted task must be joined");
+        assert!(body.joined.is_some(), "phase alone is not task completion");
+        assert!(body.engine.is_none());
+        assert!(body.joined_owner.is_none());
+    }
+    let authority = &driver.control.authority;
+    assert!(driver.released() && !retained(driver));
+    assert!(!authority.live.load(Ordering::Acquire));
+    assert!(authority.lock.lock().unwrap().is_none());
     let current = crate::integration::controller_history::read(
         &lab.api.store.connection,
-        &driver.control.authority.operation,
+        &authority.operation,
     )
     .unwrap();
     assert_eq!(
         current.phase,
         crate::integration::facade::ControllerPhase::Detached
     );
-    assert!(driver.control.authority.lock.lock().unwrap().is_none());
-    let mut all = registry().lock().unwrap();
-    let entries = all.get_mut(&driver.key).unwrap();
-    entries.retain(|actual| !Arc::ptr_eq(actual, driver));
-    if entries.is_empty() {
-        all.remove(&driver.key);
-    }
-    assert!(
-        !driver.released(),
-        "test disposal must not invent a service completion acknowledgement"
+    let history = lab.api.store.events(Some(&authority.flow)).unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == "IntegrationDriverDetached")
+            .count(),
+        1
     );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == "IntegrationDriverQuiescing")
+            .count(),
+        1
+    );
+    assert!(!history.iter().any(|e| matches!(
+        e.kind.as_str(),
+        "CancelRequested" | "NodeFailed" | "FlowFailed"
+    )));
+    drop(Store::maintenance_lock(&lab.path, &authority.operation).unwrap());
+    drop(Store::maintenance_lock(&lab.path, &authority.flow).unwrap());
+    lab.api.store.verify_chain().unwrap();
 }
 #[tokio::test(flavor = "current_thread")]
 async fn independent_sidecar_driver_terminal_actual_join_and_detached_precede_registry_release() {
@@ -232,7 +247,7 @@ async fn independent_sidecar_driver_terminal_actual_join_and_detached_precede_re
     {
         let body = driver.body.lock().await;
         assert!(body.task.is_none());
-        assert!(matches!(body.joined, Some(DriverEnd::Detached)));
+        assert!(matches!(body.joined, Some(DriverEnd::ManagedTerminal)));
         assert!(body.engine.is_none());
     }
     assert!(driver.released());
@@ -261,7 +276,7 @@ async fn independent_sidecar_driver_dropped_stop_waiter_and_service_keep_real_wa
     let body = driver.body.lock().await;
     assert!(body.held.is_none());
     assert!(body.task.as_ref().is_some_and(|task| !task.is_finished()));
-    let engine = Arc::as_ptr(body.engine.as_ref().unwrap());
+    assert!(body.engine.is_some());
     assert!(Arc::ptr_eq(&driver.caller, &lab.caller));
     held(&lab);
     // A real held async gate makes the actual transition unable to consume its
@@ -291,18 +306,14 @@ async fn independent_sidecar_driver_dropped_stop_waiter_and_service_keep_real_wa
         let body = actual.body.lock().await;
         assert!(body.task.is_none());
         assert!(matches!(body.joined, Some(DriverEnd::Interrupted)));
-        assert_eq!(Arc::as_ptr(body.engine.as_ref().unwrap()), engine);
+        assert!(body.engine.is_none());
     }
-    assert!(!actual.released());
-    assert!(retained(&actual));
-    held(&lab);
+    genuinely_detached(&actual, &lab).await;
     assert!(!actual.control.authority.live.load(Ordering::Acquire));
     assert_eq!(count(&lab, "IntegrationDriverQuiescing"), 1);
-    assert_eq!(count(&lab, "IntegrationDriverDetached"), 0);
+    assert_eq!(count(&lab, "IntegrationDriverDetached"), 1);
     assert_eq!(count(&lab, "CancelRequested"), 0);
     assert!(lab.api.store.flow_output(&lab.flow).unwrap().is_none());
-    #[cfg(windows)]
-    housekeeping_after_observed_stop(&actual, &lab).await;
 }
 #[tokio::test(flavor = "current_thread")]
 async fn independent_sidecar_driver_invalid_caller_and_failed_preparation_preserve_original_controller()
@@ -405,8 +416,17 @@ async fn independent_sidecar_driver_registry_isolates_real_operations_principals
     tokio::time::timeout(std::time::Duration::from_secs(30), da.wait_stopped())
         .await
         .unwrap();
-    assert!(!da.released() && retained(&da));
+    genuinely_detached(&da, &a).await;
     assert!(!db.stopping.load(Ordering::Acquire));
+    assert!(!db.released() && retained(&db));
+    assert!(matches!(
+        Store::maintenance_lock(&a.path, &db.control.authority.operation),
+        Err(crate::Error::Busy)
+    ));
+    assert!(matches!(
+        Store::maintenance_lock(&a.path, &db.control.authority.flow),
+        Err(crate::Error::Busy)
+    ));
     assert!(db.control.authority.live.load(Ordering::Acquire));
     assert!(
         db.body
@@ -421,10 +441,7 @@ async fn independent_sidecar_driver_registry_isolates_real_operations_principals
     tokio::time::timeout(std::time::Duration::from_secs(30), db.wait_stopped())
         .await
         .unwrap();
-    assert!(!db.released() && retained(&db));
-    #[cfg(windows)]
-    {
-        housekeeping_after_observed_stop(&da, &a).await;
-        housekeeping_after_observed_stop(&db, &a).await;
-    }
+    genuinely_detached(&db, &a).await;
+    genuinely_detached(&da, &a).await;
+    genuinely_detached(&dc, &other).await;
 }
