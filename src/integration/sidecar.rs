@@ -1,10 +1,10 @@
 //! Paired loopback HTTP carrier over the common integration authority.
 mod credential;
+mod driver;
+use driver::Driver;
 
 use super::{
-    control::Control,
     facade::{Caller, Integration},
-    live::LiveController,
     request::{Command, Request},
 };
 use crate::{Error, Result};
@@ -25,10 +25,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
-use tokio::{
-    sync::{Semaphore, mpsc, oneshot},
-    task::JoinHandle,
-};
+use tokio::sync::{Semaphore, oneshot};
 
 pub async fn command(args: Vec<OsString>) -> Result<()> {
     let name = args
@@ -85,13 +82,6 @@ pub async fn command(args: Vec<OsString>) -> Result<()> {
 struct Client {
     caller: Arc<Caller>,
 }
-struct Driver {
-    principal: String,
-    control: Control,
-    commands: mpsc::Sender<Job>,
-    task: Option<JoinHandle<()>>,
-    retained: Option<Arc<crate::engine::Engine>>,
-}
 struct Job {
     request: Request,
     reply: oneshot::Sender<Result<()>>,
@@ -101,7 +91,7 @@ struct Service {
     worker: Option<PathBuf>,
     authority: String,
     clients: Mutex<BTreeMap<String, Arc<Client>>>,
-    drivers: Mutex<BTreeMap<String, Driver>>,
+    drivers: Mutex<BTreeMap<String, Arc<Driver>>>,
     connections: Mutex<BTreeMap<SocketAddr, Weak<Semaphore>>>,
 }
 impl Service {
@@ -136,37 +126,30 @@ impl Service {
         connections.insert(address, Arc::downgrade(&gate));
         Ok(gate)
     }
-    fn quarantine_principal(
-        &self,
-        principal: Option<&str>,
-    ) -> Vec<(JoinHandle<()>, Option<Arc<crate::engine::Engine>>, Control)> {
-        let mut owned = Vec::new();
-        if let Ok(mut drivers) = self.drivers.lock() {
-            for driver in drivers
-                .values_mut()
-                .filter(|d| principal.is_none_or(|p| d.principal == p))
-            {
-                let Some(task) = driver.task.take() else {
-                    continue;
-                };
-                let _ = driver.control.quarantine();
-                driver.retained = driver.control.quarantined_engine().ok().flatten();
-                task.abort();
-                owned.push((task, driver.retained.clone(), driver.control.clone()));
-            }
+    fn quarantine_principal(&self, principal: Option<&str>) -> Vec<Arc<Driver>> {
+        let owned = self
+            .drivers
+            .lock()
+            .map(|drivers| {
+                drivers
+                    .values()
+                    .filter(|driver| principal.is_none_or(|p| driver.caller.principal == p))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for driver in &owned {
+            driver.request_stop();
         }
         owned
     }
     async fn stop_principal(&self, principal: Option<&str>) {
         let owned = self.quarantine_principal(principal);
+        // This timeout discards only waiters. Entries own their transition,
+        // JoinHandles, Engines and unknown attempts independently of this future.
         let _ = tokio::time::timeout(
             Duration::from_secs(30),
-            futures_util::future::join_all(owned.into_iter().map(
-                |(task, engine, control)| async move {
-                    let _ = task.await;
-                    let _ = control.stop_retained_runtime(engine).await;
-                },
-            )),
+            futures_util::future::join_all(owned.iter().map(|driver| driver.wait_stopped())),
         )
         .await;
     }
@@ -447,30 +430,40 @@ fn start(service: &Arc<Service>, client: &Arc<Client>, request: Request) -> Resp
         Err(error) => return source(error),
     };
     if let Ok(mut drivers) = service.drivers.lock() {
-        drivers.retain(|operation, driver| {
-            !driver.task.as_ref().is_some_and(JoinHandle::is_finished)
-                || api
-                    .inspect(&client.caller, operation)
-                    .ok()
-                    .is_none_or(|view| {
-                        view.controller_phase != super::facade::ControllerPhase::Detached
-                    })
-        });
+        drivers.retain(|_, driver| !driver.released());
     }
     let receipt = match api.start(&client.caller, &request) {
         Ok(receipt) => receipt,
         Err(Error::Busy) => return failure(StatusCode::TOO_MANY_REQUESTS, "admission_limit"),
         Err(error) => return source(error),
     };
-    let view = match serde_json::to_value(&receipt.view) {
-        Ok(value) => value,
-        Err(_) => return failure(StatusCode::INTERNAL_SERVER_ERROR, "request_failed"),
-    };
     let Some(controller) = receipt.controller else {
-        return respond(StatusCode::ACCEPTED, json!({"v":1,"operation":view}));
+        return match serde_json::to_value(&receipt.view) {
+            Ok(view) => respond(StatusCode::ACCEPTED, json!({"v":1,"operation":view})),
+            Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "request_failed"),
+        };
     };
     let operation = controller.operation_id().to_owned();
-    let control = controller.control();
+    let driver = match Driver::register(controller, client.caller.clone()) {
+        Ok(driver) => driver,
+        Err(error) => return source(error),
+    };
+    match service.drivers.lock() {
+        Ok(mut drivers) => {
+            drivers.insert(operation, driver.clone());
+        }
+        Err(_) => {
+            driver.request_stop();
+            return failure(StatusCode::INTERNAL_SERVER_ERROR, "request_failed");
+        }
+    }
+    let view = match serde_json::to_value(&receipt.view) {
+        Ok(view) => view,
+        Err(_) => {
+            driver.request_stop();
+            return failure(StatusCode::INTERNAL_SERVER_ERROR, "request_failed");
+        }
+    };
     let profile = match api.catalog_profile(
         &client.caller,
         &receipt.view.workflow,
@@ -478,92 +471,13 @@ fn start(service: &Arc<Service>, client: &Arc<Client>, request: Request) -> Resp
     ) {
         Ok(profile) => profile,
         Err(error) => {
-            let _ = control.quarantine();
+            driver.request_stop();
             return source(error);
         }
     };
-    let observer: crate::engine::Observer = Arc::new(|_| Ok(()));
-    let mut controller = Some(controller);
-    let mut live: Option<LiveController> = if profile == "read_only_v1" {
-        None
-    } else {
-        match controller
-            .take()
-            .ok_or(Error::Corrupt)
-            .and_then(|controller| {
-                controller.into_live(&client.caller, observer.clone(), service.worker.as_deref())
-            }) {
-            Ok(live) => Some(live),
-            Err(error) => {
-                let _ = control.quarantine();
-                return source(error);
-            }
-        }
-    };
-    let (send, mut receive) = mpsc::channel::<Job>(8);
-    let caller = client.caller.clone();
-    let worker = service.worker.clone();
-    let task = if let Some(mut live) = live.take() {
-        tokio::spawn(async move {
-            match live.drive_initial().await {
-                Ok(outcome) if !outcome.status.terminal() => {}
-                _ => return,
-            }
-            while let Some(job) = receive.recv().await {
-                let result = if matches!(job.request.command(), Command::Cancel { .. }) {
-                    live.finish_cancelled().await
-                } else {
-                    live.continue_operation(&caller, &job.request).await
-                };
-                // A refused control request is not driver loss. In particular
-                // continue-before-decision must retain the same waiting owner.
-                // Real execution uncertainty already revokes live authority.
-                let refused = matches!(
-                    &result,
-                    Err(Error::AwaitingHuman | Error::Conflict | Error::Busy | Error::Transition)
-                );
-                if result.is_err() && !refused {
-                    let _ = live.control().quarantine();
-                }
-                let terminal = result
-                    .as_ref()
-                    .is_ok_and(|outcome| outcome.status.terminal())
-                    || !live
-                        .control()
-                        .authority
-                        .live
-                        .load(std::sync::atomic::Ordering::Acquire);
-                let _ = job.reply.send(result.map(|_| ()));
-                if terminal {
-                    break;
-                }
-            }
-        })
-    } else {
-        tokio::spawn(async move {
-            if let Some(mut controller) = controller {
-                let _ = controller.drive(observer, worker.as_deref()).await;
-            }
-        })
-    };
-    match service.drivers.lock() {
-        Ok(mut drivers) => {
-            drivers.insert(
-                operation,
-                Driver {
-                    principal: client.caller.principal.clone(),
-                    control,
-                    commands: send,
-                    task: Some(task),
-                    retained: None,
-                },
-            );
-        }
-        Err(_) => {
-            let _ = control.quarantine();
-            task.abort();
-            return failure(StatusCode::INTERNAL_SERVER_ERROR, "request_failed");
-        }
+    if let Err(error) = driver.launch(&profile, Arc::new(|_| Ok(())), service.worker.as_deref()) {
+        driver.request_stop();
+        return source(error);
     }
     respond(StatusCode::ACCEPTED, json!({"v":1,"operation":view}))
 }
@@ -606,7 +520,7 @@ async fn action_request(
         };
         let Some(driver) = drivers
             .get(&operation)
-            .filter(|d| d.principal == client.caller.principal)
+            .filter(|d| d.caller.principal == client.caller.principal)
         else {
             return failure(StatusCode::CONFLICT, "busy");
         };

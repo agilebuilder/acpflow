@@ -258,6 +258,25 @@ impl Controller {
         worker: Option<&Path>,
     ) -> Result<crate::engine::Outcome> {
         let engine = self.make_engine(observer, worker)?;
+        self.drive_prepared(engine).await
+    }
+    /// Internal owner has retained this exact Engine before its task is admitted.
+    pub(crate) async fn drive_prepared(
+        &mut self,
+        engine: Arc<crate::engine::Engine>,
+    ) -> Result<crate::engine::Outcome> {
+        let bound = self
+            .engine
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .engine
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(Error::Busy)?;
+        if !self.started || !Arc::ptr_eq(&bound, &engine) {
+            return Err(Error::PermissionDenied);
+        }
+        engine.check_integration_owner(&self.authority, &self.path)?;
         let outcome = engine.drive(&self.authority.flow).await;
         if outcome.as_ref().is_ok_and(|o| o.status.terminal()) {
             self.finish_owned_terminal(engine.clone()).await?;
@@ -290,7 +309,6 @@ impl Controller {
         if self.started {
             return Err(Error::Busy);
         }
-        self.started = true;
         let engine = crate::engine::Engine::new(self.open_store()?, observer);
         let engine = if let Some(host) = &self.native_host {
             host.configure(engine)?
@@ -314,6 +332,8 @@ impl Controller {
         };
         let engine = Arc::new(engine);
         let mut binding = self.engine.lock().map_err(|_| Error::Storage)?;
+        // Commit construction only after all fallible no-dispatch preparation.
+        self.started = true;
         binding.engine = Some(Arc::downgrade(&engine));
         binding.phase = super::control::DrivePhase::Driving;
         Ok(engine)

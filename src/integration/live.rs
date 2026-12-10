@@ -25,24 +25,41 @@ impl Controller {
     /// owner uses drive_initial; an acquired owner needs explicit Continue.
     /// Construction and a decision alone never start or resume work.
     pub fn into_live(
-        mut self,
+        self,
         caller: &Caller,
         observer: crate::engine::Observer,
         worker: Option<&Path>,
     ) -> Result<LiveController> {
-        let view = identity(&self, caller, self.operation_id(), self.epoch())?;
-        let resumed = self.authority.epoch > 1;
+        Self::into_live_held(&mut Some(self), caller, observer, worker)
+    }
+    /// A registered owner keeps its original Controller on preparation failure.
+    /// Nothing is dispatched here; take it only after preparation succeeds.
+    pub(crate) fn into_live_held(
+        held: &mut Option<Self>,
+        caller: &Caller,
+        observer: crate::engine::Observer,
+        worker: Option<&Path>,
+    ) -> Result<LiveController> {
+        let controller = held.as_mut().ok_or(Error::Corrupt)?;
+        let view = identity(
+            controller,
+            caller,
+            controller.operation_id(),
+            controller.epoch(),
+        )?;
+        let resumed = controller.authority.epoch > 1;
         if resumed {
-            let store = self.open_store()?;
-            let owner = super::controller_history::read(&store.connection, self.operation_id())?;
-            if owner.epoch != self.epoch()
+            let store = controller.open_store()?;
+            let owner =
+                super::controller_history::read(&store.connection, controller.operation_id())?;
+            if owner.epoch != controller.epoch()
                 || owner.session != caller.session
                 || owner.phase != ControllerPhase::Active
             {
                 return Err(Error::PermissionDenied);
             }
         }
-        let api = Integration::open(&self.path)?;
+        let api = Integration::open(&controller.path)?;
         let profile = api.catalog_profile(caller, &view.workflow, &view.revision)?;
         if !matches!(
             profile.as_str(),
@@ -62,15 +79,15 @@ impl Controller {
             } else {
                 (None, None)
             };
-        let engine = self.make_engine_with_host(observer, worker, host)?;
+        let engine = controller.make_engine_with_host(observer, worker, host)?;
         if resumed {
             // The old driver was proven stopped before acquisition. No new
             // driver has run: decisions may be recorded, but only an explicit
             // current-epoch Continue may start the newly constructed Engine.
-            self.engine.lock().map_err(|_| Error::Storage)?.phase = DrivePhase::Paused;
+            controller.engine.lock().map_err(|_| Error::Storage)?.phase = DrivePhase::Paused;
         }
         Ok(LiveController {
-            controller: self,
+            controller: held.take().ok_or(Error::Corrupt)?,
             engine,
             initial_called: resumed,
             resumed,
