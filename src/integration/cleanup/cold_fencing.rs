@@ -421,3 +421,7 @@ mod independent;
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../../tests/support/m3_plain_lease_independent.rs"]
 mod plain_independent;
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../../tests/support/m3_plain_cold_engine_independent.rs"]
+mod cold_engine_independent;

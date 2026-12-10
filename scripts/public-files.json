@@ -391,6 +391,7 @@
     "tests/support/m3_plain_c41_independent.rs",
     "tests/support/m3_plain_c41_runtime_sentinel.rs",
     "tests/support/m3_plain_c42_transport_independent.rs",
+    "tests/support/m3_plain_cold_engine_independent.rs",
     "tests/support/m3_plain_cold_independent.rs",
     "tests/support/m3_plain_db_independent.rs",
     "tests/support/m3_plain_engine_independent.rs",

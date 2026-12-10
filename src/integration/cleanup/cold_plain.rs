@@ -2,6 +2,27 @@
 use super::*;
 use crate::agent_process::{journal::PlainFact, plain_custody::PlainCleanupReceipt};
 
+// Closed deterministic failure injection; normal builds have no fault state.
+#[cfg(all(test, feature = "test-hooks"))]
+#[derive(Clone, Copy)]
+pub(crate) enum TestFault {
+    AbortBeforeCommit,
+    LoseObservation,
+    BlockConfirmation,
+}
+#[cfg(all(test, feature = "test-hooks"))]
+std::thread_local! {
+    static FAULT: std::cell::Cell<Option<TestFault>> = const { std::cell::Cell::new(None) };
+    static BLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(all(test, feature = "test-hooks"))]
+pub(crate) fn set_test_fault(fault: TestFault) {
+    FAULT.with(|f| {
+        assert!(f.get().is_none());
+        f.set(Some(fault));
+    });
+}
+
 pub(crate) struct ColdPlainClose {
     rows: Receipt,
     event: Event,
@@ -83,14 +104,36 @@ pub(crate) fn close(
             committed: false,
         });
         // Positive pending already owns Store, native proof, locks and attempt.
+        #[cfg(all(test, feature = "test-hooks"))]
+        let fault = FAULT.with(|f| f.take());
+        #[cfg(all(test, feature = "test-hooks"))]
+        if matches!(fault, Some(TestFault::AbortBeforeCommit)) {
+            return Err(Error::Storage);
+        }
         let outcome = tx.commit();
         if outcome.is_ok() {
             retained.as_mut().ok_or(Error::Corrupt)?.committed = true;
+        }
+        #[cfg(all(test, feature = "test-hooks"))]
+        if outcome.is_ok()
+            && matches!(
+                fault,
+                Some(TestFault::LoseObservation | TestFault::BlockConfirmation)
+            )
+        {
+            retained.as_mut().ok_or(Error::Corrupt)?.committed = false;
+            if matches!(fault, Some(TestFault::BlockConfirmation)) {
+                BLOCK.with(|f| f.set(true));
+            }
         }
     }
     let attempt = retained.as_ref().ok_or(Error::Busy)?;
     if attempt.committed {
         return Ok(());
+    }
+    #[cfg(all(test, feature = "test-hooks"))]
+    if BLOCK.with(|f| f.replace(false)) {
+        return Err(Error::Busy);
     }
     if !store.connection.is_autocommit()
         || store
