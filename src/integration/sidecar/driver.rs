@@ -345,3 +345,7 @@ mod independent;
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../../tests/support/m3_detach_acceptance_independent.rs"]
 mod detach_independent;
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../../tests/support/m3_authorized_q_independent.rs"]
+mod q_independent;

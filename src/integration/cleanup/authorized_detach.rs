@@ -6,6 +6,10 @@ use crate::integration::{
     facade::{Bundle, Caller, ControllerPhase},
     request::{Command, Request},
 };
+#[path = "authorized_quiescing.rs"]
+mod quiescing;
+#[cfg(all(test, windows, feature = "test-hooks"))]
+pub(crate) use quiescing::{TestFault as QuiescingFault, set_test_fault as quiescing_fault};
 
 /// Never Clone/Serialize. The registered body owns this before acceptance.
 struct AuthorizedDetach {
@@ -24,6 +28,7 @@ pub(in crate::integration) struct Slot {
     token: AuthorizedDetach,
     store: Option<Store>,
     unavailable: bool,
+    q: quiescing::Progress,
 }
 
 #[cfg(all(test, feature = "test-hooks"))]
@@ -63,6 +68,7 @@ impl Slot {
             },
             store: None,
             unavailable: false,
+            q: quiescing::Progress::default(),
         }
     }
 
@@ -74,6 +80,61 @@ impl Slot {
         self.token.accepted
             && Arc::ptr_eq(entry, &self.token.entry)
             && Arc::ptr_eq(authority, &self.token.authority)
+    }
+
+    /// Only the already-incurred token can use this original connection.
+    /// This fences durably; it is never a native/driver/Detached completion.
+    pub(in crate::integration) fn quiesce(
+        &mut self,
+        entry: &Arc<()>,
+        authority: &Arc<Authority>,
+    ) -> Result<()> {
+        if !self.accepted(entry, authority) || authority.live.load(Ordering::Acquire) {
+            return Err(Error::PermissionDenied);
+        }
+        let store = self.store.as_ref().ok_or(Error::Busy)?;
+        // unavailable also marks a successfully accepted read transaction. Its
+        // token, original connection and autocommit, not that flag alone, bind Q.
+        if !store.connection.is_autocommit() {
+            return Err(Error::Busy);
+        }
+        {
+            let mut context = store
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?;
+            match context.as_ref() {
+                Some(actual) if !Arc::ptr_eq(actual, authority) => {
+                    return Err(Error::PermissionDenied);
+                }
+                None => *context = Some(authority.clone()),
+                _ => {}
+            }
+        }
+        self.q.advance(store, authority)
+    }
+
+    pub(in crate::integration) fn quiescing(
+        &self,
+        entry: &Arc<()>,
+        authority: &Arc<Authority>,
+    ) -> bool {
+        self.accepted(entry, authority)
+            && !authority.live.load(Ordering::Acquire)
+            && self.q.confirmed()
+    }
+
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn original_store(&self) -> Option<&Store> {
+        self.store.as_ref()
+    }
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn has_q_attempt(&self) -> bool {
+        self.q.has_attempt()
+    }
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn has_q_lease(&self) -> bool {
+        self.q.has_lease()
     }
 
     /// Caller must hold the actual registered Body exclusively. No task,
@@ -211,19 +272,30 @@ fn validate(store: &Store, authority: &Authority, caller: &Caller) -> Result<()>
         |row| Ok((row.get(0)?, row.get(1)?)),
     ))?;
     caller.check(&store.connection, Some((&workflow, &revision)))?;
+    static_family(store, authority, &ids)
+}
+
+// Cleanup may outlive principal/session revocation. This authenticates frozen
+// family eligibility only; it never re-creates business or observation rights.
+fn static_family(store: &Store, authority: &Authority, ids: &[String]) -> Result<()> {
+    let (workflow, revision): (String, String) = sql(store.connection.query_row(
+        "SELECT workflow_id,revision FROM integration_operations WHERE operation_id=?1",
+        [&authority.operation],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ))?;
     let bundle = Bundle::read(&store.connection, &workflow, &revision)?;
     if bundle.profile != "approval_v1" || bundle.questions.is_some() {
         return Err(Error::PermissionDenied);
     }
     crate::recovery::scan(store)?;
     for id in ids {
-        let member = store.flow(&id)?;
+        let member = store.flow(id)?;
         let frozen = &member.definition;
         crate::recovery::validate_snapshot(store, &member)?;
         let obligations: bool = sql(store.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM code_runs c JOIN node_instances n ON n.id=c.node_instance_id WHERE n.flow_instance_id=?1) OR EXISTS(SELECT 1 FROM secret_pins WHERE flow_instance_id=?1)",
-            [&id], |row| row.get(0)))?;
-        if obligations || !store.agent_launches(&id)?.is_empty() {
+            [id], |row| row.get(0)))?;
+        if obligations || !store.agent_launches(id)?.is_empty() {
             return Err(Error::PermissionDenied);
         }
         if frozen.secret_bindings.is_some()
@@ -239,7 +311,7 @@ fn validate(store: &Store, authority: &Authority, caller: &Caller) -> Result<()>
         {
             return Err(Error::PermissionDenied);
         }
-        if id == authority.flow
+        if id == &authority.flow
             && event::canonical_encode(frozen)? != event::canonical_encode(&bundle.definition)?
         {
             return Err(Error::Corrupt);
