@@ -35,6 +35,7 @@ enum DriverEnd {
     Interrupted,
 }
 struct Body {
+    detach: crate::integration::cleanup::authorized_detach::Slot,
     held: Option<Controller>,
     engine: Option<Arc<Engine>>,
     task: Option<JoinHandle<DriverEnd>>,
@@ -42,6 +43,7 @@ struct Body {
     receive: Option<mpsc::Receiver<Job>>,
 }
 pub(super) struct Driver {
+    identity: Arc<()>,
     pub(super) caller: Arc<Caller>,
     pub(super) control: Control,
     pub(super) commands: mpsc::Sender<Job>,
@@ -72,13 +74,20 @@ impl Driver {
             controller.epoch(),
         );
         let (commands, receive) = mpsc::channel(8);
+        let identity = Arc::new(());
+        let detach = crate::integration::cleanup::authorized_detach::Slot::new(
+            identity.clone(),
+            control.authority.clone(),
+        );
         // This receiver is installed before any task may be admitted.
         let driver = Arc::new(Self {
+            identity,
             caller,
             control,
             commands,
             key,
             body: AsyncMutex::new(Body {
+                detach,
                 held: Some(controller),
                 engine: None,
                 task: None,
@@ -116,6 +125,37 @@ impl Driver {
     }
     pub(super) fn released(&self) -> bool {
         self.released.load(Ordering::Acquire)
+    }
+    // Staged private acceptance only. Public commands remain unsupported until
+    // the same body owns retained Q/D attempts and the complete join protocol.
+    #[cfg_attr(
+        not(all(test, windows, feature = "test-hooks")),
+        expect(
+            dead_code,
+            reason = "public detach awaits retained Q/D actor integration"
+        )
+    )]
+    async fn accept_detach(
+        self: &Arc<Self>,
+        caller: &Caller,
+        request: &crate::integration::request::Request,
+    ) -> Result<()> {
+        let mut body = self.body.lock().await;
+        let registered = registry()
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .get(&self.key)
+            .is_some_and(|owners| owners.iter().any(|owner| Arc::ptr_eq(owner, self)));
+        if !registered || self.released() {
+            return Err(Error::PermissionDenied);
+        }
+        body.detach.accept(
+            &self.identity,
+            &self.control.authority,
+            &self.control.path,
+            caller,
+            request,
+        )
     }
     pub(super) fn launch(
         self: &Arc<Self>,
@@ -301,3 +341,7 @@ impl Driver {
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../../tests/support/m3_sidecar_driver_independent.rs"]
 mod independent;
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../../tests/support/m3_detach_acceptance_independent.rs"]
+mod detach_independent;

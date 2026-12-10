@@ -1,6 +1,16 @@
 //! Connection-private cleanup rows. No public SQL/event/callback grant exists.
 use super::guard::Authority;
 pub(crate) mod acquisition;
+// Private staging only: public detach stays disabled until retained Q/D and
+// actual driver join are integrated and independently qualified.
+#[cfg_attr(
+    not(all(test, windows, feature = "test-hooks")),
+    expect(
+        dead_code,
+        reason = "authorized detach is staged before retained Q/D wiring"
+    )
+)]
+pub(crate) mod authorized_detach;
 mod code_recovery;
 pub(crate) mod family_lease;
 // Staged private constructor: removed when the full cold coordinator consumes it.
