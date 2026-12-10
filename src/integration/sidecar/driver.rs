@@ -190,6 +190,14 @@ impl Driver {
         }
         Ok(driver)
     }
+    /// Queued work must retain this actual caller and repeat the check on consumption.
+    pub(super) fn admit_request(
+        &self,
+        caller: &Caller,
+        request: &crate::integration::request::Request,
+    ) -> Result<()> {
+        self.control.check_queued_request(caller, request)
+    }
     pub(super) fn released(&self) -> bool {
         self.released.load(Ordering::Acquire)
     }
@@ -435,10 +443,16 @@ impl Driver {
                     }
                 }
                 while let Some(job) = receive.recv().await {
+                    // Denied input is not a failure of this actual owner. Do not
+                    // let a foreign/stale request fence a legitimate live driver.
+                    if let Err(error) = driver.admit_request(&job.caller, &job.request) {
+                        let _ = job.reply.send(Err(error));
+                        continue;
+                    }
                     let result = if matches!(job.request.command(), Command::Cancel { .. }) {
                         live.finish_cancelled().await
                     } else {
-                        live.continue_operation(&driver.caller, &job.request).await
+                        live.continue_operation(&job.caller, &job.request).await
                     };
                     let refused = matches!(
                         &result,
@@ -691,3 +705,7 @@ mod live_independent;
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../../tests/support/m3_paused_acquisition_independent.rs"]
 mod paused_independent;
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../../tests/support/m3_request_caller_independent.rs"]
+mod request_caller_independent;

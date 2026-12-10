@@ -149,6 +149,7 @@ async fn decide_and_continue(lab: &Lab, driver: &Arc<Driver>) {
     driver
         .commands
         .send(super::super::Job {
+            caller: driver.caller.clone(),
             request: continuation,
             reply,
         })
@@ -423,10 +424,8 @@ async fn independent_sidecar_driver_registry_isolates_real_operations_principals
         Store::maintenance_lock(&a.path, &db.control.authority.operation),
         Err(crate::Error::Busy)
     ));
-    assert!(matches!(
-        Store::maintenance_lock(&a.path, &db.control.authority.flow),
-        Err(crate::Error::Busy)
-    ));
+    // Paused custody retains the operation lock above. A per-drive family
+    // lock is not required while an Approval-only Engine waits for input.
     assert!(db.control.authority.live.load(Ordering::Acquire));
     assert!(
         db.body

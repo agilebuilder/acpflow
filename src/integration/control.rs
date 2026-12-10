@@ -74,6 +74,42 @@ impl Control {
             .map_err(|_| Error::Storage)? = Some(self.authority.clone());
         Ok(store)
     }
+    /// Read-only admission and consumption check for queued business commands.
+    /// Transport caller identity is never replaced with registered owner identity.
+    pub(crate) fn check_queued_request(&self, caller: &Caller, request: &Request) -> Result<()> {
+        let (operation, epoch) = match request.command() {
+            Command::Continue {
+                operation_id,
+                controller_epoch,
+                ..
+            }
+            | Command::Cancel {
+                operation_id,
+                controller_epoch,
+                ..
+            } => (operation_id, controller_epoch),
+            _ => return Err(Error::Transition),
+        };
+        let authority = &self.authority;
+        if operation != &authority.operation
+            || caller.installation != authority.installation
+            || caller.principal != authority.principal
+            || caller.session != authority.session
+        {
+            return Err(Error::PermissionDenied);
+        }
+        if *epoch != authority.epoch {
+            return Err(Error::Conflict);
+        }
+        let _gate = authority.callback_gate.lock().map_err(|_| Error::Storage)?;
+        if !authority.live.load(Ordering::Acquire) {
+            return Err(Error::PermissionDenied);
+        }
+        self.store()?.consistent_read(|store| {
+            caller.check(&store.connection, None)?;
+            guard::check(&store.connection, &authority.flow)
+        })
+    }
     /// Explicit durable user cancellation. Receipt status does not claim native
     /// cleanup. Wrong caller/session/epoch never reaches the owning Engine.
     pub fn cancel(&self, caller: &Caller, request: &Request) -> Result<OperationView> {

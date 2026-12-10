@@ -308,7 +308,7 @@ async fn independent_live_owner_trusted_stop_and_natural_terminal_keep_distinct_
         )
         .unwrap();
     let (reply, receive) = oneshot::channel();
-    terminal.driver.commands.send(Job { request:command(json!({"v":1,"action":"continue","operationId":terminal.operation,"controllerEpoch":1})),reply }).await.unwrap();
+    terminal.driver.commands.send(Job { caller: terminal.caller.clone(), request:command(json!({"v":1,"action":"continue","operationId":terminal.operation,"controllerEpoch":1})),reply }).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), receive)
         .await
         .unwrap()
@@ -338,7 +338,7 @@ async fn independent_live_owner_trusted_stop_and_natural_terminal_keep_distinct_
         "requestId":approval.request_id,"generation":approval.generation,"decision":"approve"
     }))).unwrap();
     let (reply, receive) = oneshot::channel();
-    queued.driver.commands.send(Job { request:command(json!({"v":1,"action":"continue","operationId":queued.operation,"controllerEpoch":1})),reply }).await.unwrap();
+    queued.driver.commands.send(Job { caller: queued.caller.clone(), request:command(json!({"v":1,"action":"continue","operationId":queued.operation,"controllerEpoch":1})),reply }).await.unwrap();
     tokio::time::timeout(
         Duration::from_secs(30),
         queued.driver.wait_transition_running(),

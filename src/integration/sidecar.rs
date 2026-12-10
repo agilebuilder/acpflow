@@ -83,6 +83,7 @@ struct Client {
     caller: Arc<Caller>,
 }
 struct Job {
+    caller: Arc<Caller>,
     request: Request,
     reply: oneshot::Sender<Result<()>>,
 }
@@ -524,6 +525,13 @@ async fn action_request(
         else {
             return failure(StatusCode::CONFLICT, "busy");
         };
+        // Cancel performs its own authenticated durable admission below; keep
+        // its existing idempotent terminal acknowledgement before live checks.
+        if matches!(request.command(), Command::Continue { .. })
+            && let Err(error) = driver.admit_request(&client.caller, &request)
+        {
+            return source(error);
+        }
         (driver.control.clone(), driver.commands.clone())
     };
     match request.command() {
@@ -544,14 +552,25 @@ async fn action_request(
         Command::Cancel { .. } => match control.cancel(&client.caller, &request) {
             Ok(view) => {
                 let (reply, _) = oneshot::channel();
-                let _ = commands.try_send(Job { request, reply });
+                let _ = commands.try_send(Job {
+                    caller: client.caller.clone(),
+                    request,
+                    reply,
+                });
                 respond(StatusCode::OK, json!({"v":1,"operation":view}))
             }
             Err(error) => source(error),
         },
         Command::Continue { .. } => {
             let (reply, done) = oneshot::channel();
-            if commands.try_send(Job { request, reply }).is_err() {
+            if commands
+                .try_send(Job {
+                    caller: client.caller.clone(),
+                    request,
+                    reply,
+                })
+                .is_err()
+            {
                 return failure(StatusCode::CONFLICT, "busy");
             }
             match tokio::time::timeout(Duration::from_secs(30), done).await {

@@ -239,7 +239,15 @@ fn decision(lab: &Lab, caller: &Caller, epoch: u64) -> Request {
 }
 async fn send_continue(driver: &Arc<Driver>, request: Request) -> Result<()> {
     let (reply, receive) = oneshot::channel();
-    driver.commands.send(Job { request, reply }).await.unwrap();
+    driver
+        .commands
+        .send(Job {
+            caller: driver.caller.clone(),
+            request,
+            reply,
+        })
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(30), receive)
         .await
         .unwrap()
