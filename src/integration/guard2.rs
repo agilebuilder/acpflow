@@ -66,14 +66,21 @@ pub(super) fn register(connection: &Connection) -> Result<super::cleanup::Contex
         FunctionFlags::SQLITE_UTF8,
         |_| Ok(2i32),
     ))?;
+    register_read_functions(connection)?;
+    super::cleanup::register(connection)
+}
+/// Pure verification only: available before preflight, without a controller,
+/// write handshake, cleanup domain or migration capability.
+pub(crate) fn register_read_functions(connection: &Connection) -> Result<()> {
     sql(connection.create_scalar_function(
         "acpflow_bytes_digest",
         1,
         FunctionFlags::SQLITE_UTF8,
         |ctx| Ok(crate::event::digest(ctx.get_raw(0).as_str()?.as_bytes())),
     ))?;
-    super::cleanup::register(connection)
+    Ok(())
 }
+
 fn chain(flow: &str) -> String {
     format!(
         "WITH RECURSIVE family(id,path,cycle) AS (SELECT {flow},'|'||{flow}||'|',0 UNION ALL SELECT n.flow_instance_id,f.path||n.flow_instance_id||'|',instr(f.path,'|'||n.flow_instance_id||'|')>0 FROM family f JOIN fan_out_children c ON c.child_flow_id=f.id JOIN node_instances n ON n.id=c.parent_node_id WHERE f.cycle=0)"

@@ -716,6 +716,7 @@ impl Store {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         ))?;
+        crate::integration::guard2::register_read_functions(&connection)?;
         sql(connection.busy_timeout(Duration::from_secs(5)))?;
         sql(connection
             .execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;"))?;
@@ -751,11 +752,15 @@ impl Store {
                 path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             ))?;
+            #[cfg(feature = "integration")]
+            crate::integration::guard2::register_read_functions(&probe)?;
             sql(probe.busy_timeout(Duration::from_secs(5)))?;
             crate::code::compat::preflight(&probe, true)?;
         }
         crate::engine::fault_hook("code-migration-prechecked", "database");
         let connection = sql(Connection::open(path))?;
+        #[cfg(feature = "integration")]
+        crate::integration::guard2::register_read_functions(&connection)?;
         sql(connection.busy_timeout(Duration::from_secs(5)))?;
         sql(connection.execute_batch("PRAGMA foreign_keys=ON;"))?;
         configure_wal(&connection)?;
@@ -849,6 +854,8 @@ impl Store {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         ))?;
+        #[cfg(feature = "integration")]
+        crate::integration::guard2::register_read_functions(&connection)?;
         sql(connection.busy_timeout(Duration::from_secs(5)))?;
         let version: i32 = sql(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
         if !(1..=MAX_SCHEMA_VERSION).contains(&version) {
