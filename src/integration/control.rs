@@ -365,7 +365,7 @@ impl Control {
         }
         self.finish_owned_detach(engine).await
     }
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, windows, feature = "test-hooks"))]
     pub(crate) async fn detach_owned_checkpoint(&self, engine: Arc<Engine>) -> Result<()> {
         self.finish_owned_detach(engine).await
     }

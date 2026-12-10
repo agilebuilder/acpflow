@@ -156,6 +156,7 @@ fn question_and_permission_share_pending_and_answered_slots() {
             .is_err()
     );
 }
+#[cfg(feature = "test-hooks")]
 #[test]
 fn creation_is_atomic_and_cancellation_does_not_manufacture_an_answer() {
     let (root, _controller, mut store, node) = lab();

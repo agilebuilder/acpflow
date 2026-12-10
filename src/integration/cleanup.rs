@@ -29,7 +29,7 @@ use crate::{
 };
 #[cfg(all(test, windows, feature = "test-hooks"))]
 pub(crate) use detached::commit_fault_for as detach_commit_fault_for;
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, feature = "test-hooks"))]
 pub(crate) use detached::{CommitFault as DetachCommitFault, commit_fault as detach_commit_fault};
 pub(super) use detached::{finish_stopped_driver, resume_stopped_driver, retain_detach_owner};
 use rusqlite::{
