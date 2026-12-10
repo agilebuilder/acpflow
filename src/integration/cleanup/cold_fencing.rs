@@ -16,6 +16,13 @@ struct Body {
     confirmed: bool,
     finalization: Option<finalization::Progress>,
     code: Option<super::super::code_recovery::Batch>,
+    #[cfg(windows)]
+    plain: Option<PlainBatch>,
+}
+#[cfg(windows)]
+struct PlainBatch {
+    items: Vec<(String, String)>,
+    cursor: usize,
 }
 pub(in crate::integration) struct Recovery {
     key: Key,
@@ -84,6 +91,8 @@ impl Recovery {
                 confirmed: false,
                 finalization: None,
                 code: None,
+                #[cfg(windows)]
+                plain: None,
             }),
         }))
     }
@@ -154,6 +163,10 @@ impl Recovery {
         if !body.confirmed || body.finalization.is_some() {
             return Err(Error::Transition);
         }
+        #[cfg(windows)]
+        if body.plain.is_some() {
+            return Err(Error::Busy);
+        }
         self.retain()?;
         let lease = body.owner.lease.as_ref().ok_or(Error::Busy)?.clone();
         if body.code.is_none() {
@@ -189,6 +202,73 @@ impl Recovery {
         }
         owner.identity = next;
         *code = None;
+        Ok(())
+    }
+    #[cfg(windows)]
+    pub(in crate::integration) fn recover_plain(self: &Arc<Self>) -> Result<()> {
+        let mut body = self.body.lock().map_err(|_| Error::Storage)?;
+        body.owner.check_resources()?;
+        if !body.confirmed || body.code.is_some() || body.finalization.is_some() {
+            return Err(Error::Transition);
+        }
+        let lease = body.owner.lease.as_ref().ok_or(Error::Busy)?.clone();
+        self.retain()?;
+        if body.plain.is_none() {
+            body.owner.check()?;
+            let items = body.owner.store.consistent_read(|store| {
+                super::super::native_flows_with_lease(store, &body.owner.authority, &lease)?;
+                let mut items = Vec::new();
+                for flow in lease.ids() {
+                    for record in store.agent_launches(flow)? {
+                        if !record.closed && record.purpose.is_some() {
+                            items.push((flow.clone(), record.nonce));
+                        }
+                    }
+                }
+                Ok(items)
+            })?;
+            body.plain = Some(PlainBatch { items, cursor: 0 });
+        }
+        let Body { owner, plain, .. } = &mut *body;
+        // Positive retained Close attempts have priority over projected Closed.
+        crate::agent_process::plain_custody::resume_cold_records(
+            &mut owner.store,
+            &owner.authority,
+        )?;
+        let batch = plain.as_mut().ok_or(Error::Busy)?;
+        while batch.cursor < batch.items.len() {
+            let (flow, nonce) = &batch.items[batch.cursor];
+            crate::agent_process::plain_custody::retire_cold_record_with_lease(
+                &mut owner.store,
+                &owner.authority,
+                flow,
+                nonce,
+                &lease,
+            )?;
+            batch.cursor += 1;
+        }
+        crate::agent_process::plain_custody::ensure_cold_records_confirmed(
+            &owner.store,
+            &owner.authority,
+        )?;
+        let next = owner.store.consistent_read(|s| {
+            inspect(
+                s,
+                &owner.identity.installation,
+                &owner.identity.operation,
+                owner.identity.epoch,
+            )
+        })?;
+        if next.principal != owner.identity.principal
+            || next.session != owner.identity.session
+            || next.flow != owner.identity.flow
+            || next.phase != ControllerPhase::Quiescing
+            || next.ids() != owner.identity.ids()
+        {
+            return Err(Error::Corrupt);
+        }
+        owner.identity = next;
+        *plain = None;
         Ok(())
     }
 }
@@ -337,3 +417,7 @@ fn reconcile(owner: &ColdOwner, attempt: &Attempt) -> Result<Option<Identity>> {
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../../tests/support/m3_cold_fencing_independent.rs"]
 mod independent;
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../../tests/support/m3_plain_lease_independent.rs"]
+mod plain_independent;

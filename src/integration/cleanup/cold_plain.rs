@@ -28,7 +28,7 @@ pub(crate) fn close(
     store: &mut Store,
     authority: &Arc<Authority>,
     ids: &[String],
-    locks: &[crate::store::DriverLock],
+    locks: &[Arc<crate::store::DriverLock>],
     flow: &str,
     proof: &PlainCleanupReceipt,
     retained: &mut Option<ColdPlainClose>,

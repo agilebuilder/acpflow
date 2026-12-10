@@ -2,6 +2,7 @@
 //! Parent death, continuous credential vacancy and exact native emptiness are
 //! conjunctive. A missing registry/Scope never constructs any proof.
 use super::*;
+use crate::integration::cleanup::family_lease::FamilyLease;
 use crate::{agent_process::journal::LaunchRecord, store::Store};
 use std::path::Path;
 
@@ -73,7 +74,7 @@ struct Body {
     store: Store,
     proof: Option<PlainCleanupReceipt>,
     ids: Vec<String>,
-    locks: Vec<crate::store::DriverLock>,
+    lease: Arc<FamilyLease>,
     attempt: Option<crate::integration::cleanup::ColdPlainClose>,
 }
 type Key = (PathBuf, String);
@@ -88,6 +89,52 @@ pub(crate) fn retire_cold_record(
     flow: &str,
     nonce: &str,
 ) -> Result<()> {
+    let key = (store.database_path().to_owned(), nonce.to_owned());
+    let saved = pending()
+        .lock()
+        .map_err(|_| Error::Storage)?
+        .get(&key)
+        .cloned();
+    if let Some(owner) = saved {
+        if !Arc::ptr_eq(&owner.authority, authority) || owner.flow != flow {
+            return Err(Error::PermissionDenied);
+        }
+        owner
+            .body
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .lease
+            .check_resources(store, authority)?;
+        return advance(&key, &owner);
+    }
+    let lease = FamilyLease::acquire(store, authority)?;
+    retire_cold_record_with_lease(store, authority, flow, nonce, &lease)
+}
+
+/// Only a genuine shared family lease may bypass reacquisition of its own locks.
+pub(crate) fn retire_cold_record_with_lease(
+    store: &mut Store,
+    authority: &Arc<Authority>,
+    flow: &str,
+    nonce: &str,
+    lease: &Arc<FamilyLease>,
+) -> Result<()> {
+    lease.check_resources(store, authority)?;
+    let key = (store.database_path().to_owned(), nonce.to_owned());
+    let saved = pending()
+        .lock()
+        .map_err(|_| Error::Storage)?
+        .get(&key)
+        .cloned();
+    if let Some(owner) = saved {
+        if !Arc::ptr_eq(&owner.authority, authority) || owner.flow != flow {
+            return Err(Error::PermissionDenied);
+        }
+        if !Arc::ptr_eq(&owner.body.lock().map_err(|_| Error::Storage)?.lease, lease) {
+            return Err(Error::PermissionDenied);
+        }
+        return advance(&key, &owner);
+    }
     if authority.live.load(Ordering::Acquire)
         || !store
             .integration_context
@@ -142,12 +189,9 @@ pub(crate) fn retire_cold_record(
                 // Already durable Closed is not a freshly constructed receipt.
                 return Ok(());
             }
+            let ids =
+                crate::integration::cleanup::native_flows_with_lease(store, authority, lease)?;
             let receipt = PlainCleanupReceipt::confirm_cold(store.database_path(), &record)?;
-            let ids = crate::integration::cleanup::native_flows(store, authority)?;
-            let held = ids
-                .iter()
-                .map(|id| Store::maintenance_lock(store.database_path(), id))
-                .collect::<Result<Vec<_>>>()?;
             let original = Store::open_existing_integration(store.database_path())?;
             *original
                 .integration_context
@@ -160,7 +204,7 @@ pub(crate) fn retire_cold_record(
                     store: original,
                     proof: Some(receipt),
                     ids,
-                    locks: held,
+                    lease: lease.clone(),
                     attempt: None,
                 }),
             });
@@ -168,20 +212,27 @@ pub(crate) fn retire_cold_record(
             owner
         }
     };
+    advance(&key, &owner)
+}
+fn advance(key: &Key, owner: &Arc<Pending>) -> Result<()> {
     let mut body = owner.body.lock().map_err(|_| Error::Storage)?;
+    body.lease.check_resources(&body.store, &owner.authority)?;
+    if body.ids != body.lease.ids() {
+        return Err(Error::Corrupt);
+    }
     let Body {
         store: original,
         proof,
         ids,
-        locks,
+        lease,
         attempt,
     } = &mut *body;
     crate::integration::cleanup::cold_plain_close(
         original,
-        authority,
+        &owner.authority,
         ids,
-        locks,
-        flow,
+        lease.locks(),
+        &owner.flow,
         proof.as_ref().ok_or(Error::Busy)?,
         attempt,
     )?;
@@ -190,10 +241,10 @@ pub(crate) fn retire_cold_record(
     drop(body);
     let mut map = pending().lock().map_err(|_| Error::Storage)?;
     if map
-        .get(&key)
-        .is_some_and(|actual| Arc::ptr_eq(actual, &owner))
+        .get(key)
+        .is_some_and(|actual| Arc::ptr_eq(actual, owner))
     {
-        map.remove(&key);
+        map.remove(key);
     }
     Ok(())
 }
@@ -214,6 +265,29 @@ pub(crate) fn resume_cold_records(store: &mut Store, authority: &Arc<Authority>)
         .collect::<Vec<_>>();
     for (flow, nonce) in saved {
         retire_cold_record(store, authority, &flow, &nonce)?;
+    }
+    Ok(())
+}
+
+/// This is an additional pending-attempt fence, never native closure by absence.
+pub(crate) fn ensure_cold_records_confirmed(store: &Store, authority: &Authority) -> Result<()> {
+    let saved = pending()
+        .lock()
+        .map_err(|_| Error::Storage)?
+        .iter()
+        .filter(|((path, _), owner)| {
+            path == store.database_path() && owner.authority.operation == authority.operation
+        })
+        .map(|(_, owner)| owner.clone())
+        .collect::<Vec<_>>();
+    if saved
+        .iter()
+        .any(|owner| !std::ptr::eq(owner.authority.as_ref(), authority))
+    {
+        return Err(Error::PermissionDenied);
+    }
+    if !saved.is_empty() {
+        return Err(Error::Busy);
     }
     Ok(())
 }

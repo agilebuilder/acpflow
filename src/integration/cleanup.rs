@@ -879,18 +879,17 @@ fn native_identity(connection: &Connection, authority: &Authority, ids: &[String
 
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn native_flows(store: &Store, authority: &Arc<Authority>) -> Result<Vec<String>> {
-    let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
-    if !operation
-        .as_ref()
-        .is_some_and(|lock| lock.proves(store.database_path(), &authority.operation))
-    {
-        return Err(Error::Busy);
-    }
-    let ids = family(&store.connection, &authority.flow)?;
-    let _locks = ids
-        .iter()
-        .map(|id| Store::maintenance_lock(store.database_path(), id))
-        .collect::<Result<Vec<_>>>()?;
+    let lease = family_lease::FamilyLease::acquire(store, authority)?;
+    native_flows_with_lease(store, authority, &lease)
+}
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn native_flows_with_lease(
+    store: &Store,
+    authority: &Arc<Authority>,
+    lease: &Arc<family_lease::FamilyLease>,
+) -> Result<Vec<String>> {
+    lease.check(store, authority)?;
+    let ids = lease.ids().to_vec();
     store.consistent_read(|store| {
         native_identity(&store.connection, authority, &ids)?;
         if store

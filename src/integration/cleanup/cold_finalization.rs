@@ -54,6 +54,10 @@ impl Recovery {
         if body.code.is_some() {
             return Err(Error::Busy);
         }
+        #[cfg(windows)]
+        if body.plain.is_some() {
+            return Err(Error::Busy);
+        }
         self.retain()?;
         if body.finalization.is_none() {
             let proof = ColdComplete::confirm(&body.owner)?;

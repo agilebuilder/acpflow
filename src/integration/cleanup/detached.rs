@@ -128,6 +128,8 @@ pub(in crate::integration) fn finish_stopped_driver(proof: StoppedDriver) -> Res
 }
 pub(super) fn closed_snapshot(store: &Store, authority: &Authority, ids: &[String]) -> Result<()> {
     super::code_recovery::ensure_confirmed(store, authority)?;
+    #[cfg(windows)]
+    crate::agent_process::plain_custody::ensure_cold_records_confirmed(store, authority)?;
     store.verify_chain()?;
     if authenticate(&store.connection, authority, ids)? != "quiescing" {
         return Err(Error::Busy);

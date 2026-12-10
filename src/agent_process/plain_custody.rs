@@ -12,7 +12,8 @@ mod owner;
 pub use super::plain_windows_io::{PlainIo, PlainIoRevoker, PlainParentRead, PlainParentWrite};
 pub use owner::{PlainAccepted, PlainOwner, PlainTransportRead, PlainTransportWrite};
 pub(crate) use owner::{
-    PlainCleanupReceipt, dead_plain_callback_origin, resume_cold_records, retire_cold_record,
+    PlainCleanupReceipt, dead_plain_callback_origin, ensure_cold_records_confirmed,
+    resume_cold_records, retire_cold_record, retire_cold_record_with_lease,
 };
 
 /// One fresh committed authorization bound to actual live native custody.
