@@ -1,6 +1,16 @@
 //! Connection-private cleanup rows. No public SQL/event/callback grant exists.
 use super::guard::Authority;
 pub(crate) mod acquisition;
+// Staged private constructor: removed when the full cold coordinator consumes it.
+// Keep this an expectation so wiring the module forces removal of the marker.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "cold coordinator is a separate required checkpoint"
+    )
+)]
+mod cold_owner;
 #[cfg(windows)]
 #[path = "cleanup/cold_plain.rs"]
 mod cold_plain;
