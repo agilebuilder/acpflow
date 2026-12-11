@@ -405,3 +405,7 @@ impl Owner {
             .ok_or(Error::Busy)
     }
 }
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../tests/support/m3_terminal_none_independent.rs"]
+mod terminal_none_independent;

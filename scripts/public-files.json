@@ -436,6 +436,7 @@
     "tests/support/m3_secret_native_cleanup_independent.rs",
     "tests/support/m3_secret_native_own_independent.rs",
     "tests/support/m3_sidecar_driver_independent.rs",
+    "tests/support/m3_terminal_none_independent.rs",
     "tests/support/m3_validator_cache_independent.rs",
     "tests/support/m3_windows_fullcustody_independent.rs",
     "tests/support/m3_windows_fullcustody_queries.rs",
