@@ -362,6 +362,14 @@ impl Owner {
             });
         }
         self.control.revoke_callbacks();
+        // The producer has actually joined above. Descendant futures and
+        // blocking Code retain independent join owners, so join those too
+        // before Q tries to acquire their flow locks. This is not native/D proof.
+        body.engine
+            .as_ref()
+            .ok_or(Error::Busy)?
+            .stop_owned_execution()
+            .await?;
         body.fence.as_mut().ok_or(Error::Busy)?.quiesce()?;
         let proof = body
             .fence

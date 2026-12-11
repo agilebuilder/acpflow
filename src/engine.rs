@@ -8,6 +8,9 @@ mod independent_renew_parent;
 mod owned_code;
 #[cfg(feature = "integration")]
 mod owned_family;
+#[cfg(all(test, feature = "integration"))]
+#[path = "../tests/support/m3_pre_q_owned_independent.rs"]
+mod pre_q_owned_independent;
 
 #[cfg(test)]
 #[path = "../tests/support/independent_startup_admission.rs"]
@@ -1018,7 +1021,7 @@ impl Engine {
         Ok(())
     }
     #[cfg(feature = "integration")]
-    pub(crate) async fn stop_quarantined_driver(&self) -> Result<()> {
+    fn close_owned_admission(&self) -> Result<()> {
         let mut failure = self.owned_code.request_stop().err();
         if let Err(error) = self.owned_family.request_stop() {
             failure.get_or_insert(error);
@@ -1042,20 +1045,31 @@ impl Engine {
                 failure.get_or_insert(error);
             }
         }
-        // Poll both branches: a blocked Code join must not prevent Runtime
-        // shutdown from starting within the transport's bounded wait.
-        let (joined, (), family) = tokio::join!(
+        failure.map_or(Ok(()), Err)
+    }
+    /// Join actual owned work before acquiring family flow locks for Q.
+    /// This neither shuts down the native pool nor settles durable liabilities.
+    #[cfg(all(feature = "integration", any(windows, test)))]
+    pub(crate) async fn stop_owned_execution(&self) -> Result<()> {
+        let admission = self.close_owned_admission();
+        let joined = self.join_owned_execution().await;
+        admission.and(joined)
+    }
+    #[cfg(feature = "integration")]
+    async fn join_owned_execution(&self) -> Result<()> {
+        let (joined, family) = tokio::join!(
             self.owned_code.interrupt_and_join(),
-            self.shutdown(),
             self.owned_family.join()
         );
-        if let Err(error) = family {
-            failure.get_or_insert(error);
-        }
-        if let Err(error) = joined {
-            failure.get_or_insert(error);
-        }
-        failure.map_or(Ok(()), Err)
+        family.and(joined)
+    }
+    #[cfg(feature = "integration")]
+    pub(crate) async fn stop_quarantined_driver(&self) -> Result<()> {
+        // Preserve the post-Q ordering: close admission before either join or
+        // pool shutdown. Poll shutdown even while owned work is still joining.
+        let admission = self.close_owned_admission();
+        let (joined, ()) = tokio::join!(self.join_owned_execution(), self.shutdown());
+        admission.and(joined)
     }
     pub fn drive<'a>(
         &'a self,
