@@ -675,6 +675,10 @@ async fn independent_mcp_observer_rejects_missing_and_corrupt_close_copies() {
                 .is_some()
         );
         let connection = rusqlite::Connection::open(&copy).unwrap();
+        // This owned negative copy must permit deletion of a referenced event
+        // so the refusal Oracle can run. Production connections and the real
+        // original remain untouched; restore FK enforcement before observing.
+        connection.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
         let triggers = {
             let mut statement=connection.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='event_log' ORDER BY name").unwrap();
             statement
@@ -707,6 +711,13 @@ async fn independent_mcp_observer_rejects_missing_and_corrupt_close_copies() {
         for (_, sql) in &triggers {
             connection.execute_batch(sql).unwrap();
         }
+        connection.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        assert_eq!(
+            connection
+                .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
         drop(connection);
         let changes = api.store.connection.total_changes();
         assert!(matches!(

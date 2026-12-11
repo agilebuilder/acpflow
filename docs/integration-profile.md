@@ -236,3 +236,26 @@ The separate permission_v1 profile supplies the actual Engine mapping and
 owned host UI; old read_only_v1/approval_v1 revisions still deny tool permissions.
 The permissions-only path does not itself supply native questions or active
 detach/recovery. See the separate question and replay guides for those APIs.
+
+## Explicit Windows Plain-Agent ACP carrier
+
+The additive `acpflow-acp serve --profile ABS_PROFILE --plain-agent-host ABS_HOST`
+entry reads both owner-protected files before validating the existing database.
+Each new Session uses the same frozen role/deployment configuration and its own
+authenticated caller. No declaration, credential, command, environment or worker
+can be supplied through ACP requests. Supplying a Code worker is refused.
+
+This checkpoint is awaiting independent dynamic qualification. Its scope is one
+non-secret Windows Plain Agent with optional gates/approval and declared human
+questions, on an already provisioned schema11/guard2 installation. Native load,
+cold recovery, Code, secret injection, fan-out and loops remain separate gates.
+The old profile-only serving entry and profile-v1 bytes remain unchanged.
+
+An interim human-wait turn keeps the real producer in custody. Answering a form
+records its decision; only explicit Continue resumes work. Final output requires
+both terminal business and authenticated native cleanup completion. Unknown
+cleanup remains pending, including across read-only replays. Canonical delivery
+stops before a withheld terminal source and resumes with the same original item
+after confirmation; it never invents a replacement terminal event. EOF revokes
+all incurred producers, joins cleanup within one shared window, and preserves
+unconfirmed ownership. EOF does not request business cancellation.

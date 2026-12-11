@@ -19,18 +19,47 @@ async fn main() {
             }
         }
     }
-    if args.len() != 3 || args[0] != "serve" || args[1] != "--profile" {
-        eprintln!("usage: acpflow-acp serve --profile <protected-profile>");
+    let usage = || {
+        eprintln!(
+            "usage: acpflow-acp serve --profile <protected-profile> [--plain-agent-host <protected-host>]"
+        );
         std::process::exit(2);
+    };
+    if args.first().is_none_or(|arg| arg != "serve") || !matches!(args.len(), 3 | 5) {
+        usage();
     }
-    let profile = match LaunchProfile::open(std::path::Path::new(&args[2])) {
-        Ok(profile) => profile,
+    let mut profile = None;
+    let mut host = None;
+    for pair in args[1..].as_chunks::<2>().0 {
+        match pair[0].to_str() {
+            Some("--profile") if profile.is_none() => {
+                profile = Some(std::path::Path::new(&pair[1]))
+            }
+            Some("--plain-agent-host") if host.is_none() => {
+                host = Some(std::path::Path::new(&pair[1]))
+            }
+            _ => usage(),
+        }
+    }
+    let Some(profile) = profile else {
+        usage();
+        return;
+    };
+    let result = if let Some(host) = host {
+        acp::serve_with_plain_host(profile, host, tokio::io::stdin(), tokio::io::stdout()).await
+    } else {
+        match LaunchProfile::open(profile) {
+            Ok(profile) => Ok(acp::serve(profile, tokio::io::stdin(), tokio::io::stdout()).await),
+            Err(error) => Err(error),
+        }
+    };
+    let reason = match result {
+        Ok(reason) => reason,
         Err(_) => {
             eprintln!("integration_bootstrap_refused");
             std::process::exit(2);
         }
     };
-    let reason = acp::serve(profile, tokio::io::stdin(), tokio::io::stdout()).await;
     if reason != acpflow::integration::wire::Disconnect::Eof {
         eprintln!("integration_connection_closed");
         std::process::exit(1);

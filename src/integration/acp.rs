@@ -26,6 +26,10 @@ use tokio::{
     task::JoinHandle,
 };
 
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "acp_retained_owner_independent.rs"]
+mod acp_retained_owner_independent;
+
 const META: &str = "acpflow/integration";
 const TURN_WAIT: Duration = Duration::from_secs(300);
 const MAX_SESSIONS: usize = 64;
@@ -51,6 +55,7 @@ fn start_error(cause: crate::Error) -> Error {
 struct Completion {
     snapshot: Value,
     error: Option<i32>,
+    pending_native: bool,
 }
 struct ContinueJob {
     request: Request,
@@ -65,9 +70,12 @@ struct Slot {
     driver: Option<JoinHandle<()>>,
     commands: Option<mpsc::Sender<ContinueJob>>,
     cancel: Option<Arc<Notify>>,
+    #[cfg(windows)]
+    native_owners: Vec<Arc<super::marked_owner::Owner>>,
 }
 struct Session {
-    caller: Caller,
+    caller: Arc<Caller>,
+    native: bool,
     conversation: Conversation,
     api: Mutex<Integration>,
     slot: Mutex<Slot>,
@@ -77,10 +85,16 @@ struct Session {
     publisher: Mutex<Option<JoinHandle<()>>>,
 }
 impl Session {
-    fn new(api: Integration, caller: Caller, conversation: Conversation) -> Arc<Self> {
+    fn new(
+        api: Integration,
+        caller: Caller,
+        conversation: Conversation,
+        native: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             api: Mutex::new(api),
-            caller,
+            caller: Arc::new(caller),
+            native,
             conversation,
             slot: Mutex::default(),
             prompt: AtomicBool::new(false),
@@ -92,6 +106,7 @@ impl Session {
 }
 struct Adapter {
     profile: Arc<LaunchProfile>,
+    plain_host: Option<Arc<super::plain_host_file::PlainHostFile>>,
     ready: AtomicBool,
     approval: AtomicBool,
     permission: AtomicBool,
@@ -145,8 +160,15 @@ impl Adapter {
         // queued inside the SDK when the transport closes.
         *self.open.lock().unwrap_or_else(|p| p.into_inner()) = false;
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(windows)]
+        for session in sessions.values().filter(|session| session.native) {
+            for owner in super::marked_owner::incurred(&session.caller) {
+                owner.request_stop();
+            }
+        }
         let controls: Vec<_> = sessions
             .values()
+            .filter(|session| !session.native)
             .filter_map(|s| {
                 s.slot
                     .lock()
@@ -215,9 +237,41 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    serve_inner(profile, None, input, output).await
+}
+
+/// Whole protected native carrier. Configuration cannot come from wire input.
+/// Keeps the capable connector private and preserves the old serve operation.
+pub async fn serve_with_plain_host<R, W>(
+    profile: &std::path::Path,
+    host: &std::path::Path,
+    input: R,
+    output: W,
+) -> crate::Result<Disconnect>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (profile, host) = LaunchProfile::open_with_plain_host(profile, host)?;
+    if profile.worker().is_some() {
+        return Err(crate::Error::PermissionDenied);
+    }
+    Ok(serve_inner(profile, Some(Arc::new(host)), input, output).await)
+}
+async fn serve_inner<R, W>(
+    profile: LaunchProfile,
+    plain_host: Option<Arc<super::plain_host_file::PlainHostFile>>,
+    input: R,
+    output: W,
+) -> Disconnect
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let (channel, sink, wire) = Wire::with_questions();
     let adapter = Arc::new(Adapter {
         profile: Arc::new(profile),
+        plain_host,
         ready: AtomicBool::new(false),
         approval: AtomicBool::new(false),
         permission: AtomicBool::new(false),
@@ -249,8 +303,8 @@ where
                 && request.meta.as_ref().and_then(|m|m.get(META)).is_some_and(|m|m["interactions"]==true);
             initialize.question.store(questions,Ordering::Release);
             let mut response = InitializeResponse::new(ProtocolVersion::V1);
-            response.agent_capabilities.load_session=true;
-            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":true,"conversationVersion":1,"interactions":questions,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"eventReplay":true,"projectionVersion":1}})).map_err(unavailable)?);
+            response.agent_capabilities.load_session=initialize.plain_host.is_none();
+            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":initialize.plain_host.is_none(),"conversationVersion":1,"interactions":questions,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"eventReplay":true,"projectionVersion":1}})).map_err(unavailable)?);
             responder.respond(response)
         },agent_client_protocol::on_receive_request!())
         .on_receive_request(async move |request:NewSessionRequest,responder,_cx| {
@@ -260,10 +314,12 @@ where
             if !request.mcp_servers.is_empty() {return Err(error(-32012));}
             let mut sessions = new_session.sessions.lock().map_err(unavailable)?;
             if sessions.len() >= MAX_SESSIONS {return Err(error(-32010));}
-            let (api,caller) = new_session.profile.connect().map_err(|_|error(-32014))?;
+            let (api,caller) = if let Some(host) = &new_session.plain_host {
+                new_session.profile.connect_with_plain_host(host)
+            } else { new_session.profile.connect() }.map_err(|_|error(-32014))?;
             let conversation=api.new_conversation(&caller).map_err(start_error)?;
             let id=conversation.id().to_owned();
-            let session=Session::new(api,caller,conversation);
+            let session=Session::new(api,caller,conversation,new_session.plain_host.is_some());
             start_publisher(&session,new_session.sink.clone())?;
             sessions.insert(id.clone(),session);
             // request.cwd deliberately grants no filesystem authority.
@@ -298,6 +354,15 @@ where
         .run(input, output, move |notice| cancel.cancel(notice))
         .await;
     let controls = adapter.quarantine();
+    #[cfg(windows)]
+    let native_owners: Vec<_> = adapter
+        .sessions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .filter(|session| session.native)
+        .flat_map(|session| super::marked_owner::incurred(&session.caller))
+        .collect();
     // Capture strong ownership before aborting LiveController/Engine callers.
     let engines: Vec<_> = controls
         .iter()
@@ -314,14 +379,22 @@ where
     // Bounded local join only; retained quiescing state is not native proof.
     // Poll every retained Engine so one blocked join cannot prevent another
     // session's stop gate or Runtime shutdown from being initiated.
-    let _ = tokio::time::timeout(
-        Duration::from_secs(30),
-        futures_util::future::join_all(
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        let legacy = futures_util::future::join_all(
             engines
                 .iter()
                 .map(|(control, engine)| control.stop_retained_runtime(engine.clone())),
-        ),
-    )
+        );
+        #[cfg(windows)]
+        {
+            let native = futures_util::future::join_all(
+                native_owners.iter().map(|owner| owner.close_once()),
+            );
+            let _ = tokio::join!(legacy, native);
+        }
+        #[cfg(not(windows))]
+        let _ = legacy.await;
+    })
     .await;
     sdk.abort();
     let _ = sdk.await;
@@ -358,13 +431,37 @@ fn start_publisher(session: &Arc<Session>, sink: EventSink) -> Result<(), Error>
     Ok(())
 }
 fn bundle(session: &Session) -> Result<ConversationLoad, Error> {
-    session
-        .api
-        .lock()
-        .map_err(unavailable)?
-        .conversation_load(&session.caller, &session.conversation)
+    let api = session.api.lock().map_err(unavailable)?;
+    #[cfg(windows)]
+    if session.native {
+        let ids = api
+            .conversation_operations(&session.caller, &session.conversation)
+            .map_err(start_error)?
+            .into_iter()
+            .map(|op| op.operation_id)
+            .collect::<Vec<_>>();
+        return super::acp_native::read(
+            &api,
+            &session.caller,
+            &ids,
+            Some(&session.conversation),
+            |released| {
+                Ok(
+                    api.conversation_load_released(
+                        &session.caller,
+                        &session.conversation,
+                        released,
+                    ),
+                )
+            },
+        )
+        .map_err(start_error)?
+        .map_err(conversation_error);
+    }
+    api.conversation_load(&session.caller, &session.conversation)
         .map_err(conversation_error)
 }
+
 fn preflight_view(sid: &SessionId, view: &Value) -> Result<(), Error> {
     if serde_json::to_vec(&json!({"jsonrpc":"2.0","method":"_acpflow/view","params":{"sessionId":sid,"_meta":{META:view}}})).map_err(unavailable)?.len()+1>MAX_BYTES {return Err(error(-32013));}
     Ok(())
@@ -424,7 +521,7 @@ async fn load(
     adapter: Arc<Adapter>,
     request: LoadSessionRequest,
 ) -> Result<LoadSessionResponse, Error> {
-    if !request.mcp_servers.is_empty() {
+    if adapter.plain_host.is_some() || !request.mcp_servers.is_empty() {
         return Err(error(-32012));
     }
     let id = request.session_id.to_string();
@@ -461,7 +558,7 @@ async fn load(
                 return Err(error(-32014));
             }
         }
-        let session = Session::new(api, caller, context);
+        let session = Session::new(api, caller, context, false);
         let mut bundle = bundle(&session)?;
         bundle
             .history
@@ -563,12 +660,48 @@ async fn turn(
         ) {
             return Err(error(-32012));
         }
-        let mut receipt = api
-            .start_in_conversation(&session.caller, &session.conversation, &invocation)
-            .map_err(start_error)?;
+        #[cfg(windows)]
+        let replay = if session.native {
+            let incurred = super::marked_owner::incurred(&session.caller);
+            if !incurred.is_empty() {
+                let view = api
+                    .replay_start(&session.caller, &invocation)
+                    .map_err(start_error)?
+                    .ok_or(error(-32010))?;
+                Some(super::facade::StartReceipt {
+                    view,
+                    controller: None,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let replay: Option<super::facade::StartReceipt> = None;
+        let mut receipt = if let Some(replay) = replay {
+            replay
+        } else {
+            api.start_in_conversation(&session.caller, &session.conversation, &invocation)
+                .map_err(start_error)?
+        };
         let operation = receipt.view.operation_id.clone();
-        if let Some(mut controller) = receipt.controller.take() {
+        if let Some(controller) = receipt.controller.take() {
             let control = controller.control();
+            let mut held = Some(controller);
+            #[cfg(windows)]
+            let retained = if session.native {
+                let owner = super::marked_owner::Owner::register(
+                    held.take().expect("accepted controller"),
+                    session.caller.clone(),
+                )
+                .ok();
+                slot.native_owners = super::marked_owner::incurred(&session.caller);
+                Some(owner)
+            } else {
+                None
+            };
             let (sender, receiver) = watch::channel(None);
             slot.active = true;
             slot.operation = Some(operation.clone());
@@ -584,48 +717,117 @@ async fn turn(
                 Ok(())
             });
             let sid = request.session_id.clone();
-            if matches!(
-                profile.as_str(),
-                "approval_v1" | "permission_v1" | "interactive_v1"
-            ) {
-                let live = controller
-                    .into_live(&session.caller, observer, adapter.profile.worker())
-                    .map_err(start_error)?;
-                let (commands, receive) = mpsc::channel(4);
-                let cancel = Arc::new(Notify::new());
-                slot.commands = Some(commands);
-                slot.cancel = Some(cancel.clone());
-                slot.driver = Some(tokio::spawn(live_actor(LiveActor {
-                    adapter: driver_adapter,
-                    session: driver_session,
-                    sid,
-                    operation: op,
-                    live,
-                    commands: receive,
-                    cancel,
-                    initial: sender,
-                    connection,
-                })));
+            if session.native {
+                #[cfg(windows)]
+                {
+                    let owner = retained.flatten();
+                    let (commands, receive) = mpsc::channel(4);
+                    let cancel = Arc::new(Notify::new());
+                    slot.commands = Some(commands);
+                    slot.cancel = Some(cancel.clone());
+                    let deferred = Arc::new(Mutex::new(None));
+                    let final_deferred = deferred.clone();
+                    let initial = sender.clone();
+                    slot.driver = Some(tokio::spawn(async move {
+                        if let Some(owner) = owner {
+                            let actor_adapter = driver_adapter.clone();
+                            let actor_session = driver_session.clone();
+                            let actor_sid = sid.clone();
+                            let actor_op = op.clone();
+                            if owner
+                                .start_producer(observer, None, move |live, _path| {
+                                    live_actor(LiveActor {
+                                        adapter: actor_adapter,
+                                        session: actor_session,
+                                        sid: actor_sid,
+                                        operation: actor_op,
+                                        live,
+                                        commands: receive,
+                                        cancel,
+                                        initial,
+                                        connection,
+                                        deferred: Some(deferred),
+                                    })
+                                })
+                                .await
+                                .is_ok()
+                            {
+                                let _ = owner.wait().await;
+                            }
+                        }
+                        // A reply wrapper never manufactures closure. Refresh the
+                        // gated projection after the retained owner's actual join.
+                        driver_session.changed.notify_one();
+                        let deferred = final_deferred
+                            .lock()
+                            .ok()
+                            .and_then(|mut value| value.take());
+                        let code = deferred.as_ref().and_then(DeferredReply::code);
+                        let completion =
+                            complete(&driver_adapter, &driver_session, &sid, &op, code).await;
+                        match deferred {
+                            Some(DeferredReply::Initial(reply, _)) => {
+                                let _ = reply.send(Some(completion));
+                            }
+                            Some(DeferredReply::Continue(reply, _)) => {
+                                let _ = reply.send(completion);
+                            }
+                            None if sender.borrow().is_none() => {
+                                let _ = sender.send(Some(completion));
+                            }
+                            None => {}
+                        }
+                    }));
+                }
             } else {
-                slot.commands = None;
-                slot.cancel = None;
-                slot.driver = Some(tokio::spawn(async move {
-                    let outcome = controller
-                        .drive(observer, driver_adapter.profile.worker())
+                let mut controller = held.take().ok_or(error(-32015))?;
+                if matches!(
+                    profile.as_str(),
+                    "approval_v1" | "permission_v1" | "interactive_v1"
+                ) {
+                    let live = controller
+                        .into_live(&session.caller, observer, adapter.profile.worker())
+                        .map_err(start_error)?;
+                    let (commands, receive) = mpsc::channel(4);
+                    let cancel = Arc::new(Notify::new());
+                    slot.commands = Some(commands);
+                    slot.cancel = Some(cancel.clone());
+                    slot.driver = Some(tokio::spawn(async move {
+                        let _ = live_actor(LiveActor {
+                            adapter: driver_adapter,
+                            session: driver_session,
+                            sid,
+                            operation: op,
+                            live,
+                            commands: receive,
+                            cancel,
+                            initial: sender,
+                            connection,
+                            deferred: None,
+                        })
                         .await;
-                    if !outcome.as_ref().is_ok_and(|o| o.status.terminal()) {
-                        let _ = control.quarantine();
-                    }
-                    let completion = complete(
-                        &driver_adapter,
-                        &driver_session,
-                        &sid,
-                        &op,
-                        outcome.err().map(|_| -32015),
-                    )
-                    .await;
-                    let _ = sender.send(Some(completion));
-                }));
+                    }));
+                } else {
+                    slot.commands = None;
+                    slot.cancel = None;
+                    slot.driver = Some(tokio::spawn(async move {
+                        let outcome = controller
+                            .drive(observer, driver_adapter.profile.worker())
+                            .await;
+                        if !outcome.as_ref().is_ok_and(|o| o.status.terminal()) {
+                            let _ = control.quarantine();
+                        }
+                        let completion = complete(
+                            &driver_adapter,
+                            &driver_session,
+                            &sid,
+                            &op,
+                            outcome.err().map(|_| -32015),
+                        )
+                        .await;
+                        let _ = sender.send(Some(completion));
+                    }));
+                }
             }
             (operation, Some(receiver))
         } else {
@@ -653,9 +855,11 @@ async fn turn(
         }
     }
     // Idempotent read or an alive-stdio wait deadline: no new execution/cancel.
+    let (value, pending_native) = observed_snapshot(&session, &operation)?;
     let mut completion = Completion {
-        snapshot: snapshot(&session, &operation)?,
+        snapshot: value,
         error: None,
+        pending_native,
     };
     // Matching-key observations do not become messages or replace a live slot.
     let context = session
@@ -720,6 +924,71 @@ async fn read_events(adapter: &Adapter, request: ExtRequest) -> Result<Value, Er
         }
         let session = adapter.session(&query.session_id)?;
         let api = session.api.lock().map_err(unavailable)?;
+        #[cfg(windows)]
+        if session.native {
+            let context = api
+                .operation_conversation(&session.caller, &query.operation_id)
+                .and_then(|id| {
+                    id.map(|id| api.load_conversation(&session.caller, &id))
+                        .transpose()
+                })
+                .map_err(start_error)?;
+            let operations = if let Some(context) = &context {
+                api.conversation_operations(&session.caller, context)
+                    .map_err(start_error)?
+                    .into_iter()
+                    .map(|op| op.operation_id)
+                    .collect::<Vec<_>>()
+            } else {
+                vec![query.operation_id.clone()]
+            };
+            super::acp_native::read(
+                &api,
+                &session.caller,
+                &operations,
+                context.as_ref(),
+                |released| {
+                    let closed = released.contains(&query.operation_id);
+                    let barrier = if closed {
+                        None
+                    } else {
+                        super::acp_native::barrier(&api, &session.caller, &query.operation_id)?
+                    };
+                    let floor = if let Some(context) = &context {
+                        let load = api
+                            .conversation_load_released(&session.caller, context, released)
+                            .map_err(|cause| match cause {
+                                ConversationError::Source(error) => error,
+                                _ => crate::Error::Corrupt,
+                            })?;
+                        load.history
+                            .excluded_through
+                            .get(&query.operation_id)
+                            .map_or(Ok(0), |value| {
+                                value.parse::<i64>().map_err(|_| crate::Error::Corrupt)
+                            })?
+                    } else {
+                        0
+                    };
+                    Ok(api.events_released(
+                        &session.caller,
+                        &query.operation_id,
+                        query.after.as_deref(),
+                        query.limit,
+                        (barrier, floor, closed),
+                    ))
+                },
+            )
+            .map_err(start_error)?
+        } else {
+            api.events(
+                &session.caller,
+                &query.operation_id,
+                query.after.as_deref(),
+                query.limit,
+            )
+        }
+        #[cfg(not(windows))]
         api.events(
             &session.caller,
             &query.operation_id,
@@ -878,9 +1147,11 @@ async fn continue_turn(
             Err(_) => {}
         }
     }
+    let (value, pending_native) = observed_snapshot(&session, &operation)?;
     let completion = Completion {
-        snapshot: snapshot(&session, &operation)?,
+        snapshot: value,
         error: None,
+        pending_native,
     };
     deliver(&session, &adapter.sink, true).await?;
     response(completion)
@@ -892,15 +1163,17 @@ async fn complete(
     operation: &str,
     code: Option<i32>,
 ) -> Completion {
-    let Ok(value) = snapshot(session, operation) else {
+    let Ok((value, pending_native)) = observed_snapshot(session, operation) else {
         return Completion {
             snapshot: Value::Null,
             error: Some(-32015),
+            pending_native: session.native,
         };
     };
     let mut completion = Completion {
         snapshot: value,
         error: code,
+        pending_native,
     };
     if let Err(cause) = deliver(session, &adapter.sink, true).await {
         let code = i32::from(cause.code);
@@ -928,6 +1201,18 @@ async fn complete(
     }
     completion
 }
+enum DeferredReply {
+    Initial(watch::Sender<Option<Completion>>, Option<i32>),
+    Continue(oneshot::Sender<Completion>, Option<i32>),
+}
+impl DeferredReply {
+    #[cfg(windows)]
+    fn code(&self) -> Option<i32> {
+        match self {
+            Self::Initial(_, code) | Self::Continue(_, code) => *code,
+        }
+    }
+}
 struct LiveActor {
     adapter: Arc<Adapter>,
     session: Arc<Session>,
@@ -938,8 +1223,9 @@ struct LiveActor {
     cancel: Arc<Notify>,
     initial: watch::Sender<Option<Completion>>,
     connection: ClientConnection,
+    deferred: Option<Arc<Mutex<Option<DeferredReply>>>>,
 }
-async fn live_actor(actor: LiveActor) {
+async fn live_actor(actor: LiveActor) -> crate::Result<Value> {
     let LiveActor {
         adapter,
         session,
@@ -950,8 +1236,18 @@ async fn live_actor(actor: LiveActor) {
         cancel,
         initial,
         connection,
+        deferred,
     } = actor;
     let outcome = live.drive_initial().await;
+    if let Some(reply) = &deferred
+        && !live.paused()
+    {
+        *reply.lock().map_err(|_| crate::Error::Storage)? = Some(DeferredReply::Initial(
+            initial,
+            outcome.err().map(|_| -32015),
+        ));
+        return Ok(Value::Null);
+    }
     let completion = complete(
         &adapter,
         &session,
@@ -974,8 +1270,8 @@ async fn live_actor(actor: LiveActor) {
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let _ = live.control().quarantine();
-                    return;
+                    fence_actor(&session, &live.control());
+                    return Ok(Value::Null);
                 }
             }
         }
@@ -994,8 +1290,8 @@ async fn live_actor(actor: LiveActor) {
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let _ = live.control().quarantine();
-                    return;
+                    fence_actor(&session, &live.control());
+                    return Ok(Value::Null);
                 }
             }
         }
@@ -1019,41 +1315,79 @@ async fn live_actor(actor: LiveActor) {
             _=cancel.notified()=>{
                 let outcome=live.finish_cancelled().await;
                 let _=complete(&adapter,&session,&sid,&operation,outcome.err().map(|_|-32015)).await;
-                return;
+                return Ok(Value::Null);
             }
             job=commands.recv()=>{
-                let Some(job)=job else {return;};
+                let Some(job)=job else {return Ok(Value::Null);};
                 native=None;
                 question=None;
                 let outcome=live.continue_operation(&session.caller,&job.request).await;
-                let completion=complete(&adapter,&session,&sid,&operation,outcome.err().map(|e|start_error(e).code.into())).await;
+                let code=outcome.err().map(|e|start_error(e).code.into());
+                if let Some(reply)=&deferred && !live.paused() {
+                    *reply.lock().map_err(|_|crate::Error::Storage)?=Some(DeferredReply::Continue(job.reply,code));
+                    return Ok(Value::Null);
+                }
+                let completion=complete(&adapter,&session,&sid,&operation,code).await;
                 let _=job.reply.send(completion);
             }
         }
     }
+    Ok(Value::Null)
+}
+
+fn fence_actor(session: &Session, control: &Control) {
+    #[cfg(windows)]
+    if session.native {
+        for owner in super::marked_owner::incurred(&session.caller) {
+            owner.request_stop();
+        }
+        return;
+    }
+    let _ = session;
+    let _ = control.quarantine();
 }
 
 fn snapshot(session: &Session, operation: &str) -> Result<Value, Error> {
+    observed_snapshot(session, operation).map(|(value, _)| value)
+}
+fn observed_snapshot(session: &Session, operation: &str) -> Result<(Value, bool), Error> {
     let api = session.api.lock().map_err(unavailable)?;
-    let view = api
-        .inspect(&session.caller, operation)
-        .map_err(start_error)?;
+    #[cfg(windows)]
+    if session.native {
+        return super::acp_native::read(
+            &api,
+            &session.caller,
+            &[operation.to_owned()],
+            None,
+            |released| {
+                let mut value = snapshot_value(&api, &session.caller, operation)?;
+                let pending = !released.contains(operation);
+                if pending {
+                    value["output"] = Value::Null;
+                }
+                Ok((value, pending))
+            },
+        )
+        .map_err(start_error);
+    }
+    snapshot_value(&api, &session.caller, operation)
+        .map(|value| (value, false))
+        .map_err(start_error)
+}
+
+fn snapshot_value(api: &Integration, caller: &Caller, operation: &str) -> crate::Result<Value> {
+    let view = api.inspect(caller, operation)?;
     if matches!(
-        api.catalog_profile(&session.caller, &view.workflow, &view.revision)
-            .map_err(start_error)?
+        api.catalog_profile(caller, &view.workflow, &view.revision)?
             .as_str(),
         "approval_v1" | "permission_v1" | "interactive_v1"
     ) {
-        api.approval_snapshot(&session.caller, operation)
-            .map_err(start_error)
+        api.approval_snapshot(caller, operation)
     } else {
-        serde_json::to_value(
-            api.snapshot(&session.caller, operation)
-                .map_err(start_error)?,
-        )
-        .map_err(unavailable)
+        serde_json::to_value(api.snapshot(caller, operation)?).map_err(|_| crate::Error::Corrupt)
     }
 }
+
 fn message(sid: &SessionId, value: &Value) -> Result<SessionNotification, Error> {
     Ok(SessionNotification::new(
         sid.clone(),
@@ -1095,7 +1429,7 @@ fn response(completion: Completion) -> Result<PromptResponse, Error> {
         StopReason::EndTurn
     };
     let mut response = PromptResponse::new(reason);
-    response.meta = Some(serde_json::from_value(json!({META:{"v":1,"operation":completion.snapshot["operation"],"pending": completion.snapshot["operation"]["controllerPhase"] != "detached"}})).map_err(unavailable)?);
+    response.meta = Some(serde_json::from_value(json!({META:{"v":1,"operation":completion.snapshot["operation"],"pending": completion.pending_native || completion.snapshot["operation"]["controllerPhase"] != "detached"}})).map_err(unavailable)?);
     Ok(response)
 }
 

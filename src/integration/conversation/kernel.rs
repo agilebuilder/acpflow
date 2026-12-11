@@ -469,6 +469,7 @@ fn history(
     store: &Store,
     caller: &Caller,
     context: &Conversation,
+    released: Option<&BTreeSet<String>>,
 ) -> std::result::Result<ConversationHistory, ConversationError> {
     caller.check(&store.connection, None)?;
     context.check(caller)?;
@@ -493,7 +494,8 @@ fn history(
         operations.push(view);
     }
     let source = store.events(None)?;
-    let watermark = source.last().map_or(0, |e| e.seq);
+    let mut watermark = source.last().map_or(0, |e| e.seq);
+    let mut barrier: Option<i64> = None;
     let mut terminals = BTreeMap::new();
     for op in operations.iter().filter(|op| op.status.terminal()) {
         // Exactly the authoritative root terminal source, never a child failure
@@ -526,9 +528,17 @@ fn history(
         if candidates.len() != 1 {
             return Err(ConversationError::HistoryUnavailable);
         }
+        if released.is_some_and(|ids| !ids.contains(&op.operation_id)) {
+            let seq = candidates[0].seq;
+            barrier = Some(barrier.map_or(seq, |old| old.min(seq)));
+            continue;
+        }
         let snapshot = api.snapshot(caller, &op.operation_id)?;
         terminals.insert(candidates[0].event_id.clone(),
             json!({"v":1,"operationId":op.operation_id,"status":op.status,"output":snapshot.output}));
+    }
+    if let Some(before) = barrier {
+        watermark = watermark.min(before - 1);
     }
     let mut items = VecDeque::new();
     let mut bytes = 0usize;
@@ -536,7 +546,7 @@ fn history(
     let mut highs = BTreeMap::new();
     for e in source
         .iter()
-        .filter(|e| roots.contains_key(&e.flow_instance_id))
+        .filter(|e| e.seq <= watermark && roots.contains_key(&e.flow_instance_id))
     {
         let id = &roots[&e.flow_instance_id];
         highs.insert(id.clone(), e.seq.to_string());
@@ -568,15 +578,20 @@ fn history(
             }
         }
     }
-    let current = operations
+    let mut current = operations
         .last()
         .map(|o| api.snapshot(caller, &o.operation_id))
         .transpose()?;
+    if let Some(snapshot) = current.as_mut()
+        && released.is_some_and(|ids| !ids.contains(&snapshot.operation.operation_id))
+    {
+        snapshot.output = None;
+    }
     Ok(ConversationHistory {
         v: 1,
         conversation_id: context.id.clone(),
         conversation_version: 1,
-        complete: excluded.is_empty(),
+        complete: excluded.is_empty() && barrier.is_none(),
         items: items.into_iter().map(|(item, _)| item).collect(),
         source_watermark: watermark.to_string(),
         operation_watermarks: highs,
@@ -593,6 +608,17 @@ impl Integration {
         context: &Conversation,
     ) -> std::result::Result<ConversationHistory, ConversationError> {
         self.store
-            .consistent_read(|store| Ok(history(self, store, caller, context)))?
+            .consistent_read(|store| Ok(history(self, store, caller, context, None)))?
     }
+}
+
+#[cfg(windows)]
+pub(super) fn history_released(
+    api: &Integration,
+    store: &Store,
+    caller: &Caller,
+    context: &Conversation,
+    released: &BTreeSet<String>,
+) -> std::result::Result<ConversationHistory, ConversationError> {
+    history(api, store, caller, context, Some(released))
 }

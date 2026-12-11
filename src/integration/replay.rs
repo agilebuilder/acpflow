@@ -130,8 +130,30 @@ impl Integration {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ReplayPage, ReplayError> {
+        self.events_inner(caller, operation, after, limit, None)
+    }
+    #[cfg(windows)]
+    pub(crate) fn events_released(
+        &self,
+        caller: &Caller,
+        operation: &str,
+        after: Option<&str>,
+        limit: usize,
+        gate: (Option<i64>, i64, bool),
+    ) -> Result<ReplayPage, ReplayError> {
+        self.events_inner(caller, operation, after, limit, Some(gate))
+    }
+    fn events_inner(
+        &self,
+        caller: &Caller,
+        operation: &str,
+        after: Option<&str>,
+        limit: usize,
+        gate: Option<(Option<i64>, i64, bool)>,
+    ) -> Result<ReplayPage, ReplayError> {
         self.store.consistent_read(|store| {
-            let snapshot=self.snapshot(caller,operation)?;
+            let mut snapshot=self.snapshot(caller,operation)?;
+            if gate.is_some_and(|(_, _, released)| !released) { snapshot.output=None; }
             if !(1..=MAX_PAGE_ITEMS).contains(&limit) {return Ok(Err(ReplayError::InvalidCursor));}
             let root=&snapshot.operation.flow_id;
             let source=store.events(Some(root))?;
@@ -153,7 +175,7 @@ impl Integration {
             };
             if after>highest {return Ok(Err(ReplayError::CursorAhead));}
             if after!=0 && !source.iter().any(|e|e.seq==after) {return Ok(Err(ReplayError::InvalidCursor));}
-            let floor=match self.retained_floor(caller,operation,root) {
+            let floor=match gate.map_or_else(|| self.retained_floor(caller,operation,root), |(_,floor,_)| Ok(floor)) {
                 Ok(value)=>value,
                 Err(super::conversation::ConversationError::HistoryUnavailable)=>return Ok(Err(ReplayError::HistoryUnavailable)),
                 Err(super::conversation::ConversationError::OutputTooLarge)=>return Ok(Err(ReplayError::OutputTooLarge)),
@@ -164,13 +186,15 @@ impl Integration {
                 if serde_json::to_vec(&expired).map_err(|_|Error::Corrupt)?.len()+1>super::wire::MAX_BYTES {return Ok(Err(ReplayError::OutputTooLarge));}
                 return Ok(Err(ReplayError::CursorExpired(Box::new(expired))));
             }
+            let barrier=gate.and_then(|(barrier,_,_)|barrier);
+            if barrier.is_some_and(|before|after>=before) { return Ok(Err(ReplayError::CursorAhead)); }
             let mut scanned=after;let mut items=Vec::new();
-            for event in source.iter().filter(|e|e.seq>after) {
+            for event in source.iter().filter(|e|e.seq>after).take_while(|e|barrier.is_none_or(|before|e.seq<before)) {
                 scanned=event.seq;
                 if let Some(projected)=progress(&caller.installation,event)? {items.push(projected);}
                 if items.len()==limit {break;}
             }
-            let page=ReplayPage{v:1,projection_version:PROJECTION_VERSION,items,cursor:cursor(caller,operation,scanned)?,caught_up:scanned==highest,snapshot};
+            let page=ReplayPage{v:1,projection_version:PROJECTION_VERSION,items,cursor:cursor(caller,operation,scanned)?,caught_up:barrier.is_none() && scanned==highest,snapshot};
             if serde_json::to_vec(&page).map_err(|_|Error::Corrupt)?.len()+1>super::wire::MAX_BYTES {return Ok(Err(ReplayError::OutputTooLarge));}
             Ok(Ok(page))
         })?

@@ -158,23 +158,66 @@ impl Integration {
         caller: &Caller,
         context: &Conversation,
     ) -> std::result::Result<ConversationLoad, ConversationError> {
-        self.store.consistent_read(|_| Ok((|| -> std::result::Result<_,ConversationError> {
-            let history=self.conversation_history(caller,context)?;
-            let mut cursors=serde_json::Map::new();
-            for (operation,seq) in &history.operation_watermarks {
-                let seq=seq.parse().map_err(|_|Error::Corrupt)?;
-                cursors.insert(operation.clone(),serde_json::json!(super::replay::cursor(caller,operation,seq)?));
-            }
-            let snapshot=history.current.as_ref().map(|current| {
-                let op=&current.operation;
-                let profile=self.catalog_profile(caller,&op.workflow,&op.revision)?;
-                if matches!(profile.as_str(),"approval_v1"|"permission_v1"|"interactive_v1") {
-                    self.approval_snapshot(caller,&op.operation_id)
-                } else {serde_json::to_value(current).map_err(|_|Error::Corrupt)}
-            }).transpose()?;
-            let view=serde_json::json!({"v":1,"kind":"current","conversationId":context.id(),"sourceWatermark":history.source_watermark,"operationCursors":cursors,"snapshot":snapshot});
-            Ok(ConversationLoad{history,view})
-        })()))?
+        self.store.consistent_read(|_| {
+            Ok((|| -> std::result::Result<_, ConversationError> {
+                let history = self.conversation_history(caller, context)?;
+                self.load_view(caller, context, history)
+            })())
+        })?
+    }
+    fn load_view(
+        &self,
+        caller: &Caller,
+        context: &Conversation,
+        history: ConversationHistory,
+    ) -> std::result::Result<ConversationLoad, ConversationError> {
+        let mut cursors = serde_json::Map::new();
+        for (operation, seq) in &history.operation_watermarks {
+            let seq = seq.parse().map_err(|_| Error::Corrupt)?;
+            cursors.insert(
+                operation.clone(),
+                serde_json::json!(super::replay::cursor(caller, operation, seq)?),
+            );
+        }
+        let snapshot = history
+            .current
+            .as_ref()
+            .map(|current| {
+                let op = &current.operation;
+                let profile = self.catalog_profile(caller, &op.workflow, &op.revision)?;
+                if matches!(
+                    profile.as_str(),
+                    "approval_v1" | "permission_v1" | "interactive_v1"
+                ) {
+                    {
+                        let mut value = self.approval_snapshot(caller, &op.operation_id)?;
+                        value["output"] =
+                            serde_json::to_value(&current.output).map_err(|_| Error::Corrupt)?;
+                        Ok(value)
+                    }
+                } else {
+                    serde_json::to_value(current).map_err(|_| Error::Corrupt)
+                }
+            })
+            .transpose()?;
+        let view = serde_json::json!({"v":1,"kind":"current","conversationId":context.id(),"sourceWatermark":history.source_watermark,"operationCursors":cursors,"snapshot":snapshot});
+        Ok(ConversationLoad { history, view })
+    }
+    /// Internal carrier projection, after batch read exclusions and membership
+    /// revalidation. Withheld terminal sources are barriers, not retention loss.
+    #[cfg(windows)]
+    pub(crate) fn conversation_load_released(
+        &self,
+        caller: &Caller,
+        context: &Conversation,
+        released: &std::collections::BTreeSet<String>,
+    ) -> std::result::Result<ConversationLoad, ConversationError> {
+        self.store.consistent_read(|store| {
+            Ok((|| {
+                let history = kernel::history_released(self, store, caller, context, released)?;
+                self.load_view(caller, context, history)
+            })())
+        })?
     }
     pub(crate) fn retained_floor(
         &self,

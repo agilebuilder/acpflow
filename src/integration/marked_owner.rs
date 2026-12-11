@@ -37,6 +37,19 @@ pub(in crate::integration) fn unreleased(path: &Path, operation: &str) -> Result
     }))
 }
 
+/// Enumerate only the exact authenticated Session's actual incurred entries.
+/// Includes conservative registration collisions, never synthesized owners.
+pub(in crate::integration) fn incurred(caller: &Arc<Caller>) -> Vec<Arc<Owner>> {
+    registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .flatten()
+        .filter(|owner| Arc::ptr_eq(&owner.caller, caller) && !owner.released())
+        .cloned()
+        .collect()
+}
+
 struct Fence {
     entry: Arc<()>,
     authority: Arc<super::guard::Authority>,
@@ -119,6 +132,7 @@ pub(crate) struct Owner {
     stopping: AtomicBool,
     stop: Notify,
     released: AtomicBool,
+    cleanup_failed: AtomicBool,
     output: Mutex<Option<Value>>,
 }
 impl Owner {
@@ -147,6 +161,7 @@ impl Owner {
             stopping: AtomicBool::new(false),
             stop: Notify::new(),
             released: AtomicBool::new(false),
+            cleanup_failed: AtomicBool::new(false),
             output: Mutex::new(None),
         });
         let collision = {
@@ -204,7 +219,7 @@ impl Owner {
             }
         }
         let owned = self.clone();
-        *worker = Some(tokio::spawn(async move { owned.complete().await }));
+        *worker = Some(tokio::spawn(async move { owned.run_cleanup().await }));
         Ok(())
     }
     /// Keep the existing MCP producer as a wrapper over the same retained owner.
@@ -271,8 +286,29 @@ impl Owner {
         let path = self.control.path.clone();
         body.task = Some(tokio::spawn(producer(live, path)));
         let owned = self.clone();
-        *worker = Some(tokio::spawn(async move { owned.complete().await }));
+        *worker = Some(tokio::spawn(async move { owned.run_cleanup().await }));
         Ok(())
+    }
+    /// One explicit lifetime close. Only a failure incurred before this trigger
+    /// permits continuation; a new failure in this close is never retried here.
+    pub(crate) async fn close_once(self: &Arc<Self>) -> Result<()> {
+        let previous_failure = self.cleanup_failed.load(Ordering::Acquire);
+        self.request_stop();
+        if previous_failure && !self.released() {
+            self.confirm_cleanup().await?;
+        }
+        let _ = self.wait().await;
+        if self.released() {
+            Ok(())
+        } else {
+            Err(Error::Busy)
+        }
+    }
+    async fn run_cleanup(self: &Arc<Self>) -> Result<()> {
+        let result = self.complete().await;
+        self.cleanup_failed
+            .store(result.is_err(), Ordering::Release);
+        result
     }
     async fn complete(self: &Arc<Self>) -> Result<()> {
         let mut body = self.body.lock().await;
