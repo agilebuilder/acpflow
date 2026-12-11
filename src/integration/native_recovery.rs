@@ -20,8 +20,13 @@ pub enum NativeCleanupState {
 }
 
 struct Progress {
-    recovery: Arc<ColdRecovery>,
+    recovery: RecoverySource,
     step: Step,
+}
+enum RecoverySource {
+    Cold(Arc<ColdRecovery>),
+    // An authenticated historical observation, never a cleanup/native proof.
+    Historical,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -65,21 +70,24 @@ impl NativeRecovery {
     pub fn confirm_cleanup(&self) -> Result<NativeCleanupState> {
         let mut progress = self.accepted.progress.lock().map_err(|_| Error::Storage)?;
         while progress.step != Step::Complete {
+            let RecoverySource::Cold(recovery) = &progress.recovery else {
+                return Err(Error::Corrupt);
+            };
             progress.step = match progress.step {
                 Step::Fence => {
-                    progress.recovery.fence()?;
+                    recovery.fence()?;
                     Step::Code
                 }
                 Step::Code => {
-                    progress.recovery.recover_code()?;
+                    recovery.recover_code()?;
                     Step::Plain
                 }
                 Step::Plain => {
-                    progress.recovery.recover_plain()?;
+                    recovery.recover_plain()?;
                     Step::Finish
                 }
                 Step::Finish => {
-                    progress.recovery.finish()?;
+                    recovery.finish()?;
                     Step::Complete
                 }
                 Step::Complete => unreachable!(),
@@ -114,7 +122,7 @@ pub(super) fn begin(
     };
     // Authenticate current Caller and exact frozen scope before registry lookup,
     // lock disclosure or cleanup acceptance. Data alone never creates a host.
-    api.store.consistent_read(|store| {
+    let phase = api.store.consistent_read(|store| {
         let view = api.inspect(caller, operation_id)?;
         let version: i64 = crate::store::sql(store.connection.query_row(
             "PRAGMA user_version",
@@ -127,7 +135,7 @@ pub(super) fn begin(
         if view.controller_epoch != *controller_epoch
             || !matches!(
                 view.controller_phase,
-                ControllerPhase::Active | ControllerPhase::Quiescing
+                ControllerPhase::Active | ControllerPhase::Quiescing | ControllerPhase::Detached
             )
         {
             return Err(Error::Conflict);
@@ -145,7 +153,8 @@ pub(super) fn begin(
             return Err(Error::PermissionDenied);
         }
         host.matches_definition(&flow.definition)?;
-        crate::agent_process::plain_bindings::validate_scope(&flow.definition, &flow.workspace)
+        crate::agent_process::plain_bindings::validate_scope(&flow.definition, &flow.workspace)?;
+        Ok(view.controller_phase)
     })?;
     let key = (
         api.store
@@ -171,23 +180,64 @@ pub(super) fn begin(
             accepted: saved.clone(),
         });
     }
-    let recovery = ColdRecovery::begin(
-        api.store.database_path(),
-        &caller.installation,
-        operation_id,
-        *controller_epoch,
-    )?;
+    let progress = if phase == ControllerPhase::Detached {
+        // Never select historical completion while a retained attempt owns the
+        // resources. Existing registry entries above have priority; exact OS
+        // locks and the original owner registry exclude all other live custody.
+        if super::marked_owner::unreleased(api.store.database_path(), operation_id)? {
+            return Err(Error::Busy);
+        }
+        let _operation =
+            crate::store::Store::maintenance_lock(api.store.database_path(), operation_id)?;
+        if super::marked_owner::unreleased(api.store.database_path(), operation_id)? {
+            return Err(Error::Busy);
+        }
+        let flow = api.inspect(caller, operation_id)?.flow_id;
+        let _root = crate::store::Store::maintenance_lock(api.store.database_path(), &flow)?;
+        api.store.consistent_read(|store| {
+            let snapshot = super::mcp_observation::plain_cleanup_in_snapshot(
+                api,
+                caller,
+                operation_id,
+                store,
+            )?
+            .ok_or(Error::Busy)?;
+            if snapshot.operation.controller_epoch != *controller_epoch
+                || snapshot.operation.flow_id != flow
+            {
+                return Err(Error::Conflict);
+            }
+            // Repeat exact deployment matching inside this final authenticated
+            // read, rather than deriving acknowledgment from the earlier phase.
+            host.matches_store(store)?;
+            host.matches_definition(&store.flow(&flow)?.definition)?;
+            Ok(())
+        })?;
+        Progress {
+            recovery: RecoverySource::Historical,
+            step: Step::Complete,
+        }
+    } else {
+        Progress {
+            recovery: RecoverySource::Cold(ColdRecovery::begin(
+                api.store.database_path(),
+                &caller.installation,
+                operation_id,
+                *controller_epoch,
+            )?),
+            step: Step::Fence,
+        }
+    };
     let accepted = Arc::new(Accepted {
         key: key.clone(),
         installation: caller.installation.clone(),
         principal: caller.principal.clone(),
         epoch: *controller_epoch,
         host,
-        progress: Mutex::new(Progress {
-            recovery,
-            step: Step::Fence,
-        }),
+        progress: Mutex::new(progress),
     });
-    map.insert(key, accepted.clone());
+    if phase != ControllerPhase::Detached {
+        map.insert(key, accepted.clone());
+    }
     Ok(NativeRecovery { accepted })
 }

@@ -1,4 +1,5 @@
-//! Read completed marked operations without acquiring execution or cleanup rights.
+//! Authenticate detached marked operations without execution or cleanup rights.
+//! MCP requires terminal business state; native cleanup may acknowledge history.
 use super::facade::{Caller, Integration};
 use crate::{Error, Result};
 use serde_json::Value;
@@ -77,6 +78,35 @@ pub(super) fn completed_in_snapshot(
     operation: &str,
     store: &crate::store::Store,
 ) -> Result<Option<super::facade::OperationSnapshot>> {
+    detached_in_snapshot(api, caller, operation, store, Observation::Terminal)
+}
+
+#[cfg(windows)]
+enum Observation {
+    Terminal,
+    PlainCleanup,
+}
+
+/// Historical acknowledgment only; the caller holds actual operation/root read
+/// exclusion. This creates neither ColdComplete nor a native receipt.
+#[cfg(windows)]
+pub(super) fn plain_cleanup_in_snapshot(
+    api: &Integration,
+    caller: &Caller,
+    operation: &str,
+    store: &crate::store::Store,
+) -> Result<Option<super::facade::OperationSnapshot>> {
+    detached_in_snapshot(api, caller, operation, store, Observation::PlainCleanup)
+}
+
+#[cfg(windows)]
+fn detached_in_snapshot(
+    api: &Integration,
+    caller: &Caller,
+    operation: &str,
+    store: &crate::store::Store,
+    observation: Observation,
+) -> Result<Option<super::facade::OperationSnapshot>> {
     use super::facade::{Bundle, ControllerPhase};
     use crate::{
         agent_process::plain_protocol,
@@ -93,7 +123,7 @@ pub(super) fn completed_in_snapshot(
     if view.controller_phase != ControllerPhase::Detached
         || history.phase != ControllerPhase::Detached
         || history.epoch != view.controller_epoch
-        || !view.status.terminal()
+        || (matches!(observation, Observation::Terminal) && !view.status.terminal())
     {
         return Ok(None);
     }
@@ -104,6 +134,9 @@ pub(super) fn completed_in_snapshot(
         .as_ref()
         .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE)
     {
+        if matches!(observation, Observation::PlainCleanup) {
+            return Err(Error::PermissionDenied);
+        }
         return completed_family(store, snapshot, operation, history.epoch);
     }
     let bundle = Bundle::read(&store.connection, &view.workflow, &view.revision)?;
