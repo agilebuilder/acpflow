@@ -214,18 +214,8 @@ impl<'a> Scope<'a> {
                 _ => None,
             })
             .ok_or(Error::Corrupt)?;
-        let child_definition = loaded.fan_out_child(collector)?;
-        let mut expected = child_definition.freeze();
-        expected.execution_policy = flow.definition.execution_policy.clone();
-        expected.engine_semantics = flow.definition.engine_semantics.clone();
-        crate::vault::bindings::inherit(&flow.definition, &mut expected)?;
-        crate::agent_process::macos_bindings::inherit(&flow.definition, &mut expected)?;
-        crate::agent_process::plain_bindings::inherit_fan_out(
-            &flow.definition,
-            &mut expected,
-            &input.parent.node_id,
-            &flow.workspace,
-        )?;
+        let (child_definition, expected) =
+            crate::fan_out::expected_child(&flow, &loaded, collector)?;
         let expected_input =
             serde_json::json!({"prompt": batch.prompts[input.index], "context": flow.input});
         let entry = child_definition

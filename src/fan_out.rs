@@ -11,6 +11,28 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// The same pure derivation is used by guarded birth and historical validation.
+/// This constructs expected data; it does not grant membership or write rights.
+pub(crate) fn expected_child(
+    parent: &store::FlowInstance,
+    original: &LoadedDefinition,
+    agent: &AgentNode,
+) -> Result<(LoadedDefinition, crate::definition::FrozenDefinition)> {
+    let child = original.fan_out_child(agent)?;
+    let mut frozen = child.freeze();
+    frozen.execution_policy = parent.definition.execution_policy.clone();
+    frozen.engine_semantics = parent.definition.engine_semantics.clone();
+    crate::vault::bindings::inherit(&parent.definition, &mut frozen)?;
+    crate::agent_process::macos_bindings::inherit(&parent.definition, &mut frozen)?;
+    crate::agent_process::plain_bindings::inherit_fan_out(
+        &parent.definition,
+        &mut frozen,
+        &agent.id,
+        &parent.workspace,
+    )?;
+    Ok((child, frozen))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FrozenBatch {
@@ -369,23 +391,15 @@ pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
                         _ => None,
                     })
                     .ok_or(Error::Corrupt)?;
-                let expected_definition = original.fan_out_child(agent)?;
                 let parent_flow = store.flow(flow_id)?;
-                if parent_flow.definition.plain_agent_custody.is_some() {
-                    let mut projected = expected_definition.freeze();
-                    projected.execution_policy = parent_flow.definition.execution_policy.clone();
-                    projected.engine_semantics = parent_flow.definition.engine_semantics.clone();
-                    crate::vault::bindings::inherit(&parent_flow.definition, &mut projected)?;
-                    crate::agent_process::macos_bindings::inherit(
-                        &parent_flow.definition,
-                        &mut projected,
-                    )?;
-                    crate::agent_process::plain_bindings::inherit_fan_out(
-                        &parent_flow.definition,
-                        &mut projected,
-                        &node.node_id,
-                        &parent_flow.workspace,
-                    )?;
+                let (expected_definition, projected) =
+                    if parent_flow.definition.plain_agent_custody.is_some() {
+                        let (definition, frozen) = expected_child(&parent_flow, &original, agent)?;
+                        (definition, Some(frozen))
+                    } else {
+                        (original.fan_out_child(agent)?, None)
+                    };
+                if let Some(projected) = projected {
                     let parent_start =
                         store::find_event(&store.connection, &format!("{flow_id}:start"))?
                             .ok_or(Error::Corrupt)?;
