@@ -45,6 +45,26 @@ pub fn command(name: &str, args: &[OsString]) -> Result<serde_json::Value> {
             LaunchProfile::create_directory(&directory)?;
             Ok(serde_json::json!({"created":true}))
         }
+        "plain-host" => {
+            let database = path("--db")?;
+            let node = flags
+                .remove("--node")
+                .and_then(|value| value.into_string().ok())
+                .ok_or(Error::Configuration)?;
+            let launcher = flags
+                .remove("--launcher")
+                .map(PathBuf::from)
+                .ok_or(Error::Configuration)?;
+            let output = flags
+                .remove("--out")
+                .map(PathBuf::from)
+                .ok_or(Error::Configuration)?;
+            if !flags.is_empty() {
+                return Err(Error::Configuration);
+            }
+            super::plain_host_file::PlainHostFile::create(&output, &database, &node, &launcher)?;
+            Ok(serde_json::json!({"created":true}))
+        }
         "init" => {
             let profile = path("--profile")?;
             let db = path("--db")?;
@@ -67,6 +87,10 @@ pub fn command(name: &str, args: &[OsString]) -> Result<serde_json::Value> {
                 _ => return Err(Error::Configuration),
             };
             let questions = flags.remove("--questions").map(PathBuf::from);
+            let plain_host = flags.remove("--plain-agent-host").map(PathBuf::from);
+            if plain_host.is_some() && (interaction != 3 || worker.is_some()) {
+                return Err(Error::Configuration);
+            }
             if (interaction == 3) != questions.is_some() {
                 return Err(Error::Configuration);
             }
@@ -83,6 +107,20 @@ pub fn command(name: &str, args: &[OsString]) -> Result<serde_json::Value> {
                     .map_err(|_| Error::Configuration)?;
                 let questions = super::question::QuestionPolicy::parse(&bytes)
                     .map_err(|_| Error::Configuration)?;
+                if let Some(host) = plain_host {
+                    let catalog = LaunchProfile::provision_plain_interactive(
+                        &profile,
+                        &db,
+                        &[Registration {
+                            id: &workflow,
+                            definition: &definition,
+                            workspace: &workspace,
+                        }],
+                        &questions,
+                        &host,
+                    )?;
+                    return serde_json::to_value(catalog).map_err(|_| Error::Storage);
+                }
                 let catalog = LaunchProfile::provision_interactive(
                     &profile,
                     &db,

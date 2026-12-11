@@ -16,6 +16,12 @@ pub(crate) use owner::{
     resume_cold_records, retire_cold_record, retire_cold_record_with_lease,
 };
 
+/// Configuration integrity only. Actual spawn retains its own fresh exact pin.
+pub(crate) fn check_launcher(asset: &super::plain_model::Asset) -> Result<()> {
+    let _pinned = super::plain_windows_asset::PinnedLauncher::open(asset)?;
+    Ok(())
+}
+
 /// One fresh committed authorization bound to actual live native custody.
 /// Parsing/readback cannot construct it; consuming it never authorizes twice.
 pub struct PlainLaunchPermit {

@@ -302,14 +302,18 @@ impl Controller {
         observer: crate::engine::Observer,
         worker: Option<&Path>,
     ) -> Result<Arc<crate::engine::Engine>> {
-        self.make_engine_with_host(observer, worker, None)
+        self.make_engine_with_host(observer, worker, None, None)
     }
     pub(crate) fn make_engine_with_host(
         &mut self,
         observer: crate::engine::Observer,
         worker: Option<&Path>,
         host: Option<Arc<dyn crate::permission::PermissionHost>>,
+        retained: Option<&mut Option<Arc<crate::engine::Engine>>>,
     ) -> Result<Arc<crate::engine::Engine>> {
+        if self.plain_host.is_some() && retained.is_none() {
+            return Err(Error::PermissionDenied);
+        }
         if self.authority.tool_permissions && host.is_none() {
             return Err(Error::PermissionDenied);
         }
@@ -348,6 +352,9 @@ impl Controller {
         self.started = true;
         binding.engine = Some(Arc::downgrade(&engine));
         binding.phase = super::control::DrivePhase::Driving;
+        if let Some(slot) = retained {
+            *slot = Some(engine.clone());
+        }
         Ok(engine)
     }
     pub(crate) fn finish_terminal(&mut self) -> Result<()> {
@@ -504,14 +511,21 @@ impl Integration {
         self.plain_selection = Some(Arc::new(selection));
         Ok(self)
     }
-    #[cfg(all(test, windows))]
-    pub(crate) fn with_plain_agent_host_checkpoint(
+    #[cfg(windows)]
+    pub(crate) fn with_plain_agent_host(
         mut self,
         host: super::native::PlainAgentHost,
     ) -> Result<Self> {
         host.matches_store(&self.store)?;
         self.plain_host = Some(Arc::new(host));
         Ok(self)
+    }
+    #[cfg(all(test, windows))]
+    pub(crate) fn with_plain_agent_host_checkpoint(
+        self,
+        host: super::native::PlainAgentHost,
+    ) -> Result<Self> {
+        self.with_plain_agent_host(host)
     }
     fn native_owner(
         &self,

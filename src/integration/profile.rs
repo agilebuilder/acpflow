@@ -15,6 +15,19 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(all(test, windows, feature = "test-hooks"))]
+std::thread_local! {
+    static FAIL_PLAIN_PROFILE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, windows))]
+#[path = "plain_host_file_independent.rs"]
+mod plain_host_file_independent;
+#[cfg(all(test, windows, feature = "test-hooks"))]
+pub(super) fn fail_next_plain_profile_write_for_test() {
+    FAIL_PLAIN_PROFILE_WRITE.with(|flag| assert!(!flag.replace(true)));
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogEntry {
@@ -68,7 +81,15 @@ impl LaunchProfile {
         registrations: &[Registration<'_>],
         worker: Option<&Path>,
     ) -> Result<Vec<CatalogEntry>> {
-        Self::provision_mode(path, database, registrations, worker, "read_only_v1", None)
+        Self::provision_mode(
+            path,
+            database,
+            registrations,
+            worker,
+            "read_only_v1",
+            None,
+            None,
+        )
     }
     /// Explicit operator selection of workflow-approval interaction support.
     /// This does not grant tool permissions, questions, secrets or recovery.
@@ -78,7 +99,15 @@ impl LaunchProfile {
         registrations: &[Registration<'_>],
         worker: Option<&Path>,
     ) -> Result<Vec<CatalogEntry>> {
-        Self::provision_mode(path, database, registrations, worker, "approval_v1", None)
+        Self::provision_mode(
+            path,
+            database,
+            registrations,
+            worker,
+            "approval_v1",
+            None,
+            None,
+        )
     }
     /// Explicit current tool-permission plus workflow-approval profile.
     pub fn provision_permissions(
@@ -87,7 +116,15 @@ impl LaunchProfile {
         registrations: &[Registration<'_>],
         worker: Option<&Path>,
     ) -> Result<Vec<CatalogEntry>> {
-        Self::provision_mode(path, database, registrations, worker, "permission_v1", None)
+        Self::provision_mode(
+            path,
+            database,
+            registrations,
+            worker,
+            "permission_v1",
+            None,
+            None,
+        )
     }
     /// Explicit owner setup for declared questions. The same policy must be
     /// valid for every registration. This does not negotiate a native client.
@@ -105,6 +142,26 @@ impl LaunchProfile {
             worker,
             "interactive_v1",
             Some(questions),
+            None,
+        )
+    }
+    /// Explicit trusted registration with an existing protected Windows host
+    /// declaration. This returns catalog metadata, never a launch capability.
+    pub fn provision_plain_interactive(
+        path: &Path,
+        database: &Path,
+        registrations: &[Registration<'_>],
+        questions: &super::question::QuestionPolicy,
+        plain_host: &Path,
+    ) -> Result<Vec<CatalogEntry>> {
+        Self::provision_mode(
+            path,
+            database,
+            registrations,
+            None,
+            "interactive_v1",
+            Some(questions),
+            Some(plain_host),
         )
     }
     fn provision_mode(
@@ -114,6 +171,7 @@ impl LaunchProfile {
         worker: Option<&Path>,
         profile: &str,
         questions: Option<&super::question::QuestionPolicy>,
+        plain_host: Option<&Path>,
     ) -> Result<Vec<CatalogEntry>> {
         if registrations.is_empty() || registrations.len() > 64 {
             return Err(Error::Configuration);
@@ -144,14 +202,30 @@ impl LaunchProfile {
         {
             return Err(Error::Conflict);
         }
+        let plain = plain_host
+            .map(super::plain_host_file::PlainHostFile::read)
+            .transpose()?;
+        if plain.is_some() && (worker.is_some() || profile != "interactive_v1") {
+            return Err(Error::Configuration);
+        }
         let worker = worker
             .map(|p| dunce::canonicalize(p).map_err(|_| Error::Configuration))
             .transpose()?;
         if worker.as_ref().is_some_and(|p| !p.is_file()) {
             return Err(Error::Configuration);
         }
-        let mut integration = Integration::setup(Store::open(database)?)?;
-        if questions.is_some() {
+        let mut integration = if plain.is_some() {
+            Integration::open(database)?
+        } else {
+            Integration::setup(Store::open(database)?)?
+        };
+        if let Some(plain) = &plain {
+            plain.matches_store(&integration.store)?;
+            for entry in registrations {
+                plain.validate_registration(entry.definition, entry.workspace)?;
+            }
+            integration = integration.with_plain_agent_selection(plain.selection()?)?;
+        } else if questions.is_some() {
             integration.store.enable_integration_questions()?;
         }
         let mut catalog = vec![];
@@ -210,6 +284,12 @@ impl LaunchProfile {
             };
             let bytes =
                 Zeroizing::new(serde_json::to_vec(&material).map_err(|_| Error::Configuration)?);
+            // Exercise the actual disabled-principal -> failed write -> revoke
+            // path without granting a test capability or changing legacy setup.
+            #[cfg(all(test, windows, feature = "test-hooks"))]
+            if plain.is_some() && FAIL_PLAIN_PROFILE_WRITE.with(|flag| flag.replace(false)) {
+                return Err(Error::Configuration);
+            }
             file.write(&bytes, false, &lock)
                 .map_err(|_| Error::Configuration)
         })();
@@ -225,6 +305,22 @@ impl LaunchProfile {
     /// Owner/namespace/size checks use the existing native private-file code.
     /// All DB/credential checks are read-only and never migrate/unlock anything.
     pub fn open(path: &Path) -> Result<Self> {
+        let profile = Self::read_profile(path)?;
+        profile.validate()?;
+        Ok(profile)
+    }
+    // Both protected files are read before any database validation. Neither
+    // this connector nor a capable Integration is exposed to external callers.
+    pub(crate) fn open_with_plain_host(
+        path: &Path,
+        host: &Path,
+    ) -> Result<(Self, super::plain_host_file::PlainHostFile)> {
+        let profile = Self::read_profile(path)?;
+        let host = super::plain_host_file::PlainHostFile::read(host)?;
+        profile.validate_inner(Some(&host))?;
+        Ok((profile, host))
+    }
+    fn read_profile(path: &Path) -> Result<Self> {
         let bytes = Zeroizing::new(
             PrivateFile::new(path)
                 .and_then(|f| f.read())
@@ -257,10 +353,12 @@ impl LaunchProfile {
             material,
             credential: Credential::from_bytes(*token),
         };
-        profile.validate()?;
         Ok(profile)
     }
     fn validate(&self) -> Result<()> {
+        self.validate_inner(None)
+    }
+    fn validate_inner(&self, plain: Option<&super::plain_host_file::PlainHostFile>) -> Result<()> {
         Store::with_read_only_snapshot(&self.material.database, |store| {
             if !matches!(store.schema_version, 10 | 11) {
                 return Err(Error::Configuration);
@@ -286,6 +384,9 @@ impl LaunchProfile {
                 }
                 super::facade::Bundle::read(&store.connection, &entry.workflow, &entry.revision)?;
             }
+            if let Some(plain) = plain {
+                plain.validate_catalog(store, &self.material.catalog)?;
+            }
             Ok(())
         })
     }
@@ -299,6 +400,29 @@ impl LaunchProfile {
             return Err(Error::PermissionDenied);
         }
         Ok((integration, caller))
+    }
+    pub(crate) fn connect_with_plain_host(
+        &self,
+        plain: &super::plain_host_file::PlainHostFile,
+    ) -> Result<(Integration, Caller)> {
+        if !cfg!(windows) {
+            return Err(Error::Configuration);
+        }
+        self.validate_inner(Some(plain))?;
+        let (integration, caller) = self.connect()?;
+        #[cfg(windows)]
+        {
+            let host = integration.store.consistent_read(|store| {
+                plain.validate_catalog(store, &self.material.catalog)?;
+                plain.capability(store)
+            })?;
+            Ok((integration.with_plain_agent_host(host)?, caller))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (integration, caller);
+            Err(Error::Configuration)
+        }
     }
     pub fn catalog(&self) -> &[CatalogEntry] {
         &self.material.catalog

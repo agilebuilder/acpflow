@@ -144,11 +144,8 @@ impl Controller {
             } else {
                 (None, None)
             };
-        let engine = controller.make_engine_with_host(observer, worker, host)?;
         let retained_owner = engine_slot.is_some();
-        if let Some(slot) = engine_slot {
-            *slot = Some(engine.clone());
-        }
+        let engine = controller.make_engine_with_host(observer, worker, host, engine_slot)?;
         if resumed {
             // The old driver was proven stopped before acquisition. No new
             // driver has run: decisions may be recorded, but only an explicit

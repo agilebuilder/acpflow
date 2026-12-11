@@ -16,14 +16,14 @@ struct Attempt {
 enum Policy {
     #[default]
     NoCode,
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     Marked(Arc<crate::integration::native::PlainAgentHost>),
 }
 impl Policy {
     fn validate(&self, store: &Store, authority: &Authority, ids: &[String]) -> Result<()> {
         match self {
             Self::NoCode => static_family(store, authority, ids),
-            #[cfg(all(test, windows))]
+            #[cfg(windows)]
             Self::Marked(host) => {
                 if ids.len() != 1 || ids[0] != authority.flow || !authority.questions {
                     return Err(Error::PermissionDenied);
@@ -116,7 +116,7 @@ fn expected_after(before: &Snapshot, event: &Event) -> Result<Snapshot> {
 }
 
 impl Progress {
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(in crate::integration) fn marked(
         host: Arc<crate::integration::native::PlainAgentHost>,
     ) -> Self {

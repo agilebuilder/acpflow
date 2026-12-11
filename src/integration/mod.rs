@@ -23,6 +23,7 @@ mod mcp_schema;
 pub mod mcp_stdio;
 pub mod native;
 pub(crate) mod plain_history;
+pub(crate) mod plain_host_file;
 pub mod plain_metadata;
 pub mod profile;
 pub mod question;
@@ -38,5 +39,5 @@ pub mod upgrade;
 mod upgrade_schema;
 pub mod wire;
 
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 pub(crate) mod marked_owner;

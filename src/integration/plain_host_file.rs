@@ -1,0 +1,214 @@
+//! Explicit owner-protected declarations, never a transport/native grant.
+use super::{facade::Bundle, native::PlainAgentSelection, profile::CatalogEntry};
+use crate::{
+    Error, Result,
+    agent_process::plain_model::{Asset, Deployment, MAX_ASSET_BYTES},
+    definition::LoadedDefinition,
+    permission::{ExecutionPolicy, PermissionPolicy},
+    store::{Store, sql},
+    vault::private_file::{NamespaceError, PrivateFile},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Declaration {
+    version: u8,
+    database: PathBuf,
+    installation: String,
+    nodes: BTreeMap<String, Deployment>,
+}
+
+// No public constructor or Deserialize implementation for an admitted host.
+pub(crate) struct PlainHostFile {
+    declaration: Declaration,
+}
+
+fn verify_asset(asset: &Asset) -> Result<()> {
+    #[cfg(windows)]
+    {
+        crate::agent_process::plain_custody::check_launcher(asset)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = asset;
+        Err(Error::Configuration)
+    }
+}
+
+impl PlainHostFile {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
+        if !cfg!(windows) {
+            return Err(Error::Configuration);
+        }
+        let bytes = PrivateFile::new(path)
+            .and_then(|file| file.read())
+            .map_err(|_| Error::Configuration)?;
+        let mut declaration: Declaration =
+            crate::agent_process::macos_model::parse_metadata(&bytes)
+                .map_err(|_| Error::Configuration)?;
+        if declaration.version != 1
+            || declaration.installation.is_empty()
+            || !declaration.database.is_absolute()
+            || declaration.nodes.len() != 1
+        {
+            return Err(Error::Configuration);
+        }
+        declaration.database =
+            dunce::canonicalize(&declaration.database).map_err(|_| Error::Configuration)?;
+        for (node, deployment) in &mut declaration.nodes {
+            if !crate::definition::identifier(node) {
+                return Err(Error::Configuration);
+            }
+            let Deployment::WindowsJob { launcher } = deployment else {
+                return Err(Error::Configuration);
+            };
+            Deployment::WindowsJob {
+                launcher: launcher.clone(),
+            }
+            .validate_local()?;
+            launcher.path = dunce::canonicalize(&launcher.path)
+                .map_err(|_| Error::Configuration)?
+                .to_str()
+                .ok_or(Error::Configuration)?
+                .into();
+            verify_asset(launcher)?;
+        }
+        Ok(Self { declaration })
+    }
+
+    pub(crate) fn matches_store(&self, store: &Store) -> Result<()> {
+        if !cfg!(windows)
+            || store.schema_version != 11
+            || super::guard::version(&store.connection)? != 2
+            || dunce::canonicalize(store.database_path()).map_err(|_| Error::Configuration)?
+                != self.declaration.database
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let installation: String = sql(store.connection.query_row(
+            "SELECT installation_id FROM integration_installation WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        ))?;
+        if installation != self.declaration.installation {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn selection(&self) -> Result<PlainAgentSelection> {
+        PlainAgentSelection::new(self.declaration.nodes.clone())
+    }
+
+    pub(crate) fn validate_registration(
+        &self,
+        definition: &LoadedDefinition,
+        workspace: &Path,
+    ) -> Result<()> {
+        let mut frozen = definition.freeze();
+        frozen.execution_policy = Some(ExecutionPolicy {
+            permission_policy: PermissionPolicy::Host,
+            ..ExecutionPolicy::default()
+        });
+        let workspace = workspace.canonicalize().map_err(|_| Error::Workspace)?;
+        self.selection()?.freeze(&mut frozen, &workspace)?;
+        super::native::matches_plain_selection(&frozen, &self.declaration.nodes)
+    }
+
+    pub(crate) fn validate_catalog(&self, store: &Store, catalog: &[CatalogEntry]) -> Result<()> {
+        self.matches_store(store)?;
+        for entry in catalog {
+            let bundle = Bundle::read(&store.connection, &entry.workflow, &entry.revision)?;
+            if bundle.definition.plain_agent_custody.is_some() {
+                if bundle.profile != "interactive_v1" {
+                    return Err(Error::PermissionDenied);
+                }
+                super::native::matches_plain_selection(
+                    &bundle.definition,
+                    &self.declaration.nodes,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn capability(&self, store: &Store) -> Result<super::native::PlainAgentHost> {
+        self.matches_store(store)?;
+        super::native::PlainAgentHost::windows_selected(store, self.declaration.nodes.clone())
+    }
+
+    /// Trusted local convenience only; neither registers a workflow nor launches.
+    pub(crate) fn create(path: &Path, database: &Path, node: &str, launcher: &Path) -> Result<()> {
+        if !cfg!(windows) || !crate::definition::identifier(node) {
+            return Err(Error::Configuration);
+        }
+        let file = PrivateFile::new(path).map_err(|_| Error::Configuration)?;
+        let lock = file.try_lock().map_err(|error| match error {
+            NamespaceError::Busy => Error::Busy,
+            _ => Error::Configuration,
+        })?;
+        if file
+            .read_if_exists()
+            .map_err(|_| Error::Configuration)?
+            .is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        let database = dunce::canonicalize(database).map_err(|_| Error::Configuration)?;
+        let installation = Store::with_read_only_snapshot(&database, |store| {
+            if store.schema_version != 11 || super::guard::version(&store.connection)? != 2 {
+                return Err(Error::Transition);
+            }
+            sql(store.connection.query_row(
+                "SELECT installation_id FROM integration_installation WHERE singleton=1",
+                [],
+                |row| row.get::<_, String>(0),
+            ))
+        })?;
+        let launcher = dunce::canonicalize(launcher).map_err(|_| Error::Configuration)?;
+        let mut input = std::fs::File::open(&launcher).map_err(|_| Error::Configuration)?;
+        let mut digest = Sha256::new();
+        let mut bytes = 0u64;
+        let mut buffer = [0u8; 65536];
+        loop {
+            let count = match input.read(&mut buffer) {
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Error::Configuration),
+            };
+            if count == 0 {
+                break;
+            }
+            bytes = bytes
+                .checked_add(count as u64)
+                .ok_or(Error::Configuration)?;
+            if bytes > MAX_ASSET_BYTES {
+                return Err(Error::Configuration);
+            }
+            digest.update(&buffer[..count]);
+        }
+        let asset = Asset {
+            path: launcher.to_str().ok_or(Error::Configuration)?.into(),
+            bytes,
+            sha256: format!("{:x}", digest.finalize()),
+        };
+        verify_asset(&asset)?;
+        let declaration = Declaration {
+            version: 1,
+            database,
+            installation,
+            nodes: BTreeMap::from([(node.to_owned(), Deployment::WindowsJob { launcher: asset })]),
+        };
+        let data = serde_json::to_vec(&declaration).map_err(|_| Error::Configuration)?;
+        file.write(&data, false, &lock)
+            .map_err(|_| Error::Configuration)
+    }
+}

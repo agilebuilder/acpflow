@@ -146,12 +146,15 @@ impl PlainAgentSelection {
 pub(crate) struct PlainAgentHost {
     database: PathBuf,
     installation: String,
+    expected:
+        Option<std::collections::BTreeMap<String, crate::agent_process::plain_model::Deployment>>,
 }
 impl PlainAgentHost {
     #[cfg(all(test, windows))]
     pub(crate) fn windows_checkpoint(database: &Path) -> Result<Self> {
         let api = super::facade::Integration::open(database)?;
         let host = Self {
+            expected: None,
             database: dunce::canonicalize(api.store.database_path())
                 .map_err(|_| Error::Configuration)?,
             installation: crate::store::sql(api.store.connection.query_row(
@@ -182,38 +185,41 @@ impl PlainAgentHost {
         Ok(())
     }
     pub(crate) fn matches_definition(&self, frozen: &FrozenDefinition) -> Result<()> {
-        let descriptor = frozen
-            .plain_agent_custody
-            .as_ref()
-            .ok_or(Error::PermissionDenied)?;
-        if frozen.secret_bindings.is_some()
-            || frozen.definition.loop_region.is_some()
-            || descriptor.nodes.len() != 1
-        {
-            return Err(Error::PermissionDenied);
+        if let Some(expected) = &self.expected {
+            matches_plain_selection(frozen, expected)
+        } else {
+            matches_plain_shape(frozen)
         }
-        let mut agents = 0;
-        for node in &frozen.definition.nodes {
-            match node {
-                Node::Agent(agent)
-                    if agent.secrets.is_empty()
-                        && agent.fan_out.is_none()
-                        && !matches!(
-                            agent.permission,
-                            crate::definition::Permission::AutoApprove
-                        )
-                        && descriptor.nodes.contains_key(&agent.id) =>
-                {
-                    agents += 1
-                }
-                Node::Gate(_) | Node::Approval(_) => {}
-                _ => return Err(Error::PermissionDenied),
+    }
+    #[cfg(windows)]
+    pub(in crate::integration) fn windows_selected(
+        store: &crate::store::Store,
+        expected: std::collections::BTreeMap<String, crate::agent_process::plain_model::Deployment>,
+    ) -> Result<Self> {
+        if expected.len() != 1 {
+            return Err(Error::Configuration);
+        }
+        for deployment in expected.values() {
+            if !matches!(
+                deployment,
+                crate::agent_process::plain_model::Deployment::WindowsJob { .. }
+            ) {
+                return Err(Error::Configuration);
             }
+            deployment.validate_local()?;
         }
-        if agents != 1 {
-            return Err(Error::PermissionDenied);
-        }
-        Ok(())
+        let host = Self {
+            database: dunce::canonicalize(store.database_path())
+                .map_err(|_| Error::Configuration)?,
+            installation: crate::store::sql(store.connection.query_row(
+                "SELECT installation_id FROM integration_installation WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            ))?,
+            expected: Some(expected),
+        };
+        host.matches_store(store)?;
+        Ok(host)
     }
     pub(crate) fn configure(self: &Arc<Self>, engine: Engine) -> Result<Engine> {
         #[cfg(windows)]
@@ -226,4 +232,82 @@ impl PlainAgentHost {
             Err(Error::PermissionDenied)
         }
     }
+}
+
+/// Pure frozen validation; creates no host, launch or cleanup authority.
+pub(crate) fn matches_plain_shape(frozen: &FrozenDefinition) -> Result<()> {
+    let descriptor = frozen
+        .plain_agent_custody
+        .as_ref()
+        .ok_or(Error::PermissionDenied)?;
+    descriptor.validate().map_err(|_| Error::PermissionDenied)?;
+    if descriptor.deployments.len() != 1
+        || descriptor.nodes.values().any(|binding| {
+            binding.executor != crate::agent_process::plain_model::Executor::WindowsJob
+        })
+        || descriptor.deployments.values().any(|value| {
+            !matches!(
+                value,
+                crate::agent_process::plain_model::Deployment::WindowsJob { .. }
+            )
+        })
+    {
+        return Err(Error::PermissionDenied);
+    }
+    if frozen.secret_bindings.is_some()
+        || frozen.definition.loop_region.is_some()
+        || descriptor.nodes.len() != 1
+    {
+        return Err(Error::PermissionDenied);
+    }
+    let mut agents = 0;
+    for node in &frozen.definition.nodes {
+        match node {
+            Node::Agent(agent)
+                if agent.secrets.is_empty()
+                    && agent.fan_out.is_none()
+                    && !matches!(agent.permission, crate::definition::Permission::AutoApprove)
+                    && descriptor.nodes.contains_key(&agent.id) =>
+            {
+                agents += 1
+            }
+            Node::Gate(_) | Node::Approval(_) => {}
+            _ => return Err(Error::PermissionDenied),
+        }
+    }
+    if agents != 1 {
+        return Err(Error::PermissionDenied);
+    }
+    Ok(())
+}
+
+pub(crate) fn matches_plain_selection(
+    frozen: &FrozenDefinition,
+    expected: &std::collections::BTreeMap<String, crate::agent_process::plain_model::Deployment>,
+) -> Result<()> {
+    matches_plain_shape(frozen)?;
+    let descriptor = frozen
+        .plain_agent_custody
+        .as_ref()
+        .ok_or(Error::PermissionDenied)?;
+    if expected.len() != 1 || descriptor.deployments.len() != 1 {
+        return Err(Error::PermissionDenied);
+    }
+    for (node, deployment) in expected {
+        if !matches!(
+            deployment,
+            crate::agent_process::plain_model::Deployment::WindowsJob { .. }
+        ) {
+            return Err(Error::PermissionDenied);
+        }
+        let binding = descriptor.nodes.get(node).ok_or(Error::PermissionDenied)?;
+        let hash = deployment.fingerprint()?;
+        if binding.deployment_sha256 != hash
+            || descriptor.deployments.get(&hash) != Some(deployment)
+            || binding.executor != crate::agent_process::plain_model::Executor::WindowsJob
+        {
+            return Err(Error::PermissionDenied);
+        }
+    }
+    Ok(())
 }
