@@ -1,4 +1,4 @@
-//! Trusted owner metadata setup, not family execution or cleanup authority.
+//! Installation-bound family configuration; execution also requires its actual owner.
 use super::{
     guard,
     native::{PlainAgentSelection, SecretAgentHost},
@@ -14,7 +14,7 @@ use std::{
     sync::Arc,
 };
 
-pub(super) struct FamilySetup {
+pub(crate) struct FamilySetup {
     database: PathBuf,
     installation: String,
     plain: PlainAgentSelection,
@@ -23,6 +23,107 @@ pub(super) struct FamilySetup {
 }
 
 impl FamilySetup {
+    #[cfg(windows)]
+    pub(super) fn secret_host(&self) -> Arc<SecretAgentHost> {
+        self.secrets.clone()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn configure(
+        self: &Arc<Self>,
+        engine: crate::engine::Engine,
+    ) -> Result<crate::engine::Engine> {
+        engine.with_family_agent_host(self.clone())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn matches_family(
+        &self,
+        store: &Store,
+        authority: &super::guard::Authority,
+        ids: &[String],
+    ) -> Result<()> {
+        self.matches_store(store)?;
+        if authority.installation != self.installation {
+            return Err(Error::PermissionDenied);
+        }
+        let root = store.flow(&authority.flow)?;
+        self.matches_root(store, &root.definition, &root.workspace)?;
+        if super::family_snapshot::validate(store, &authority.flow)? != ids {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn matches_engine(
+        &self,
+        store: &Store,
+        authority: &Arc<super::guard::Authority>,
+    ) -> Result<Vec<String>> {
+        store.consistent_read(|store| {
+            // Drop the context mutex before guard SQL invokes its UDF.
+            let original_owner = store
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, authority));
+            if !original_owner {
+                return Err(Error::PermissionDenied);
+            }
+            super::guard::check(&store.connection, &authority.flow)?;
+            let ids = super::cleanup::family(&store.connection, &authority.flow)?;
+            self.matches_family(store, authority, &ids)?;
+            Ok(ids)
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn matches_dispatch(
+        &self,
+        store: &Store,
+        authority: &Arc<super::guard::Authority>,
+        node: &crate::store::NodeInstance,
+        agent: &crate::definition::AgentNode,
+        workspace: &Path,
+    ) -> Result<()> {
+        store.consistent_read(|store| {
+            let ids = self.matches_engine(store, authority)?;
+            super::guard::check(&store.connection, &node.flow_instance_id)?;
+            if !ids.contains(&node.flow_instance_id) {
+                return Err(Error::PermissionDenied);
+            }
+            let member = store.flow(&node.flow_instance_id)?;
+            let actual = store.node(&node.id)?;
+            let declared = member
+                .definition
+                .definition
+                .nodes
+                .iter()
+                .find_map(|spec| match spec {
+                    crate::definition::Node::Agent(value) if value.id == node.node_id => {
+                        Some(value)
+                    }
+                    _ => None,
+                })
+                .ok_or(Error::PermissionDenied)?;
+            if actual.flow_instance_id != node.flow_instance_id
+                || actual.node_id != node.node_id
+                || actual.attempt != node.attempt
+                || actual.region_id.is_some()
+                || workspace != member.workspace.as_path()
+                || crate::event::canonical_encode(declared)?
+                    != crate::event::canonical_encode(agent)?
+                || (node.flow_instance_id == authority.flow && agent.secrets.is_empty())
+                || (node.flow_instance_id != authority.flow
+                    && (!agent.secrets.is_empty() || agent.fan_out.is_some()))
+            {
+                return Err(Error::PermissionDenied);
+            }
+            Ok(())
+        })
+    }
     pub(super) fn new(
         store: &Store,
         plain: PlainAgentSelection,
@@ -87,6 +188,9 @@ impl FamilySetup {
         if frozen.integration_worker.as_ref() != Some(&self.worker) {
             return Err(Error::PermissionDenied);
         }
+        if frozen.agent_executor.as_deref() != Some(self.secrets.protocol()) {
+            return Err(Error::PermissionDenied);
+        }
         IntegrationWorker::validate_frozen(frozen)?;
         crate::agent_process::plain_bindings::validate_scope(frozen, workspace)?;
         // Recompute only expected metadata on a private copy. Never rewrite the
@@ -112,3 +216,7 @@ fn installation(store: &Store) -> Result<String> {
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../tests/support/m3_family_owner_setup_independent.rs"]
 mod independent;
+
+#[cfg(all(test, windows, feature = "integration"))]
+#[path = "../../tests/support/m3_family_execution_independent.rs"]
+mod independent_execution;

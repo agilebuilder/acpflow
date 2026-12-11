@@ -243,8 +243,15 @@ pub struct Controller {
     pub(in crate::integration) worker_pin: Option<Arc<super::mixed_worker::PinnedWorker>>,
     native_host: Option<Arc<super::native::SecretAgentHost>>,
     plain_host: Option<Arc<super::native::PlainAgentHost>>,
+    family_setup: Option<Arc<super::family_setup::FamilySetup>>,
 }
 impl Controller {
+    #[cfg(windows)]
+    pub(in crate::integration) fn family_owner_capability(
+        &self,
+    ) -> Option<Arc<super::family_setup::FamilySetup>> {
+        self.family_setup.clone()
+    }
     #[cfg(windows)]
     pub(in crate::integration) fn marked_owner_capability(
         &self,
@@ -322,7 +329,7 @@ impl Controller {
         host: Option<Arc<dyn crate::permission::PermissionHost>>,
         retained: Option<&mut Option<Arc<crate::engine::Engine>>>,
     ) -> Result<Arc<crate::engine::Engine>> {
-        if self.plain_host.is_some() && retained.is_none() {
+        if (self.plain_host.is_some() || self.family_setup.is_some()) && retained.is_none() {
             return Err(Error::PermissionDenied);
         }
         if self.authority.tool_permissions && host.is_none() {
@@ -357,6 +364,15 @@ impl Controller {
             return Err(Error::PermissionDenied);
         }
         let engine = crate::engine::Engine::new(store, observer);
+        #[cfg(windows)]
+        let engine = if let Some(family) = &self.family_setup {
+            family.secret_host().configure(engine)?
+        } else if let Some(host) = &self.native_host {
+            host.configure(engine)?
+        } else {
+            engine
+        };
+        #[cfg(not(windows))]
         let engine = if let Some(host) = &self.native_host {
             host.configure(engine)?
         } else {
@@ -364,6 +380,12 @@ impl Controller {
         };
         let engine = if let Some(host) = &self.plain_host {
             host.configure(engine)?
+        } else {
+            engine
+        };
+        #[cfg(windows)]
+        let engine = if let Some(family) = &self.family_setup {
+            family.configure(engine)?
         } else {
             engine
         };
@@ -492,6 +514,7 @@ impl DetachedAcquisition {
             worker_pin: None,
             native_host: None,
             plain_host: None,
+            family_setup: None,
         })
     }
 }
@@ -509,6 +532,7 @@ pub struct Integration {
     plain_selection: Option<Arc<super::native::PlainAgentSelection>>,
     integration_worker: Option<crate::code::integration_worker::IntegrationWorker>,
     family_setup: Option<Arc<super::family_setup::FamilySetup>>,
+    family_host: Option<Arc<super::family_setup::FamilySetup>>,
 }
 impl Integration {
     pub fn setup(mut store: Store) -> Result<Self> {
@@ -520,6 +544,7 @@ impl Integration {
             plain_selection: None,
             integration_worker: None,
             family_setup: None,
+            family_host: None,
         })
     }
     pub fn open(path: &Path) -> Result<Self> {
@@ -532,6 +557,7 @@ impl Integration {
             plain_selection: None,
             integration_worker: None,
             family_setup: None,
+            family_host: None,
         })
     }
     /// Local owner capability only. Caller tokens and catalog references cannot
@@ -562,8 +588,8 @@ impl Integration {
         Ok(self)
     }
     /// Trusted local-owner catalog setup only. It never unlocks a Vault or
-    /// accepts configuration from RPC. Family Start remains unavailable until
-    /// the whole-family custody/cleanup gate is implemented and qualified.
+    /// accepts configuration from RPC. This metadata-only selection cannot
+    /// Start a family; execution requires the distinct owning-host selection.
     pub fn with_same_process_family_setup(
         mut self,
         plain: super::native::PlainAgentSelection,
@@ -585,6 +611,19 @@ impl Integration {
             worker,
         )?));
         Ok(self)
+    }
+    /// Explicit trusted local execution selection. Metadata-only setup remains
+    /// a separate operation; no request/profile can construct this capability.
+    /// The original Owner must retain the Engine before admitting its producer.
+    pub fn with_same_process_family_host(
+        self,
+        plain: super::native::PlainAgentSelection,
+        secrets: super::native::SecretAgentHost,
+        worker: crate::code::integration_worker::IntegrationWorker,
+    ) -> Result<Self> {
+        let mut api = self.with_same_process_family_setup(plain, secrets, worker)?;
+        api.family_host = api.family_setup.clone();
+        Ok(api)
     }
     pub(crate) fn with_plain_code_selection(
         mut self,
@@ -643,10 +682,14 @@ impl Integration {
             .as_ref()
             .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE)
         {
-            let setup = self.family_setup.as_ref().ok_or(Error::PermissionDenied)?;
+            let setup = self.family_host.as_ref().ok_or(Error::PermissionDenied)?;
             setup.matches_root(&self.store, frozen, workspace)?;
-            // Registration is not a grant to use the old root-only Owner/Q/D.
-            // B must supply the real full-family producer before lifting this.
+            if profile != "interactive_v1" {
+                return Err(Error::PermissionDenied);
+            }
+            #[cfg(windows)]
+            return Ok(Some(setup.secret_host()));
+            #[cfg(not(windows))]
             return Err(Error::PermissionDenied);
         }
         // Only the installation-bound local capability enables this private
@@ -1167,6 +1210,13 @@ impl Integration {
                     native_host,
                     plain_host: if bundle.definition.plain_agent_custody.is_some() {
                         self.plain_host.clone()
+                    } else {
+                        None
+                    },
+                    family_setup: if bundle.definition.integration_worker.as_ref().is_some_and(
+                        |worker| worker.mode == crate::code::integration_worker::FAMILY_MODE,
+                    ) {
+                        self.family_host.clone()
                     } else {
                         None
                     },

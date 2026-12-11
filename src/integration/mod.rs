@@ -11,7 +11,9 @@ pub mod control;
 pub(crate) mod controller_history;
 pub mod conversation;
 pub mod facade;
-mod family_setup;
+pub(crate) mod family_setup;
+#[cfg(windows)]
+mod family_snapshot;
 pub(crate) mod guard;
 pub(crate) mod guard2;
 pub(crate) mod inner_question;

@@ -436,7 +436,7 @@ fn event_changes(tx: &Transaction<'_>, event: &Event) -> Result<Vec<Change>> {
     Ok(changes)
 }
 
-fn family(connection: &Connection, root: &str) -> Result<Vec<String>> {
+pub(in crate::integration) fn family(connection: &Connection, root: &str) -> Result<Vec<String>> {
     let mut query = sql(connection.prepare("WITH RECURSIVE descendants(id) AS (SELECT ?1 UNION SELECT c.child_flow_id FROM descendants d JOIN node_instances n ON n.flow_instance_id=d.id JOIN fan_out_children c ON c.parent_node_id=n.id) SELECT id FROM descendants ORDER BY id"))?;
     let ids = sql(query.query_map([root], |row| row.get::<_, String>(0)))?
         .collect::<rusqlite::Result<Vec<_>>>()

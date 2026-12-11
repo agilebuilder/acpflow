@@ -18,6 +18,8 @@ enum Policy {
     NoCode,
     #[cfg(windows)]
     Marked(Arc<crate::integration::native::PlainAgentHost>),
+    #[cfg(windows)]
+    Family(Arc<crate::integration::family_setup::FamilySetup>),
 }
 impl Policy {
     fn validate(&self, store: &Store, authority: &Authority, ids: &[String]) -> Result<()> {
@@ -30,6 +32,13 @@ impl Policy {
                 }
                 host.matches_store(store)?;
                 host.matches_definition(&store.flow(&authority.flow)?.definition)
+            }
+            #[cfg(windows)]
+            Self::Family(host) => {
+                if !authority.questions {
+                    return Err(Error::PermissionDenied);
+                }
+                host.matches_family(store, authority, ids)
             }
         }
     }
@@ -116,6 +125,15 @@ fn expected_after(before: &Snapshot, event: &Event) -> Result<Snapshot> {
 }
 
 impl Progress {
+    #[cfg(windows)]
+    pub(in crate::integration) fn family(
+        host: Arc<crate::integration::family_setup::FamilySetup>,
+    ) -> Self {
+        Self {
+            policy: Policy::Family(host),
+            ..Self::default()
+        }
+    }
     #[cfg(windows)]
     pub(in crate::integration) fn marked(
         host: Arc<crate::integration::native::PlainAgentHost>,

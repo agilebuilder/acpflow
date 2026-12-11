@@ -98,6 +98,14 @@ pub(super) fn completed_in_snapshot(
         return Ok(None);
     }
     let flow = store.flow(&view.flow_id)?;
+    if flow
+        .definition
+        .integration_worker
+        .as_ref()
+        .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE)
+    {
+        return completed_family(store, snapshot, operation, history.epoch);
+    }
     let bundle = Bundle::read(&store.connection, &view.workflow, &view.revision)?;
     if bundle.profile != "interactive_v1"
         || bundle.workspace != flow.workspace
@@ -209,6 +217,155 @@ pub(super) fn completed_in_snapshot(
     Ok(Some(snapshot))
 }
 
+/// Pure family observation. It cannot configure a host or resume an obligation.
+#[cfg(windows)]
+fn completed_family(
+    store: &crate::store::Store,
+    snapshot: super::facade::OperationSnapshot,
+    operation: &str,
+    epoch: u64,
+) -> Result<Option<super::facade::OperationSnapshot>> {
+    use crate::{
+        definition::Node,
+        state::NodeStatus,
+        store::{self, sql},
+    };
+    let root = &snapshot.operation.flow_id;
+    let ids = super::family_snapshot::validate(store, root)?;
+    if super::cleanup::unconfirmed_code(store.database_path(), operation)? {
+        return Ok(None);
+    }
+    let closed = store::find_event(
+        &store.connection,
+        &format!("{root}:controller-closed:{epoch}"),
+    )?
+    .ok_or(Error::Corrupt)?;
+    if closed.kind != "IntegrationDriverDetached"
+        || closed.node_instance_id.is_some()
+        || closed.payload["operation_id"].as_str() != Some(operation)
+        || closed.payload["controller_epoch"].as_u64() != Some(epoch)
+    {
+        return Err(Error::Corrupt);
+    }
+    for id in &ids {
+        let flow = store.flow(id)?;
+        let active_pins: bool = sql(store.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM secret_pins WHERE flow_instance_id=?1 AND released=0)",
+            [id],
+            |row| row.get(0),
+        ))?;
+        if active_pins {
+            return Ok(None);
+        }
+        if id == root && !mixed_code_complete(store, &flow, operation, closed.seq)? {
+            return Ok(None);
+        }
+        if id != root {
+            let code_rows: bool = sql(store.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM code_runs c JOIN node_instances n ON n.id=c.node_instance_id WHERE n.flow_instance_id=?1)",
+                [id], |row| row.get(0),
+            ))?;
+            if code_rows
+                || store
+                    .events(Some(id))?
+                    .iter()
+                    .any(|event| event.kind.starts_with("Code"))
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+        let launches = store.agent_launches(id)?;
+        for launch in &launches {
+            let node = store.node(&launch.birth_node_id)?;
+            let agent = flow
+                .definition
+                .definition
+                .nodes
+                .iter()
+                .find_map(|spec| match spec {
+                    Node::Agent(agent) if agent.id == node.node_id => Some(agent),
+                    _ => None,
+                })
+                .ok_or(Error::Corrupt)?;
+            if node.flow_instance_id != *id
+                || launch.birth_attempt == 0
+                || launch.birth_attempt > node.attempt
+                || agent.fan_out.is_some()
+            {
+                return Err(Error::Corrupt);
+            }
+            if !launch.closed {
+                return Ok(None);
+            }
+            if agent.secrets.is_empty() {
+                let purpose = launch.purpose.as_ref().ok_or(Error::Corrupt)?;
+                purpose.validate()?;
+                if purpose.operation_id != operation
+                    || purpose.root_flow_id != *root
+                    || purpose.birth_flow_id != *id
+                    || purpose.physical_node_id != node.id
+                    || purpose.controller_epoch > epoch
+                    || purpose.attempt != launch.birth_attempt
+                    || launch.revoked
+                {
+                    return Err(Error::Corrupt);
+                }
+                let request =
+                    super::plain_history::request(&store.connection, purpose, &launch.nonce)?;
+                if request.request_hash != launch.request_hash
+                    || request.protocol != crate::agent_process::plain_protocol::WINDOWS_PROTOCOL
+                {
+                    return Err(Error::Corrupt);
+                }
+                if let Some(ready) = &launch.ready {
+                    let ready = ready.plain()?;
+                    if ready.purpose != *purpose || ready.nonce != launch.nonce {
+                        return Err(Error::Corrupt);
+                    }
+                }
+            } else {
+                if launch.purpose.is_some() || id != root {
+                    return Err(Error::Corrupt);
+                }
+                if let Some(ready) = &launch.ready {
+                    let ready = ready.legacy()?;
+                    if ready.nonce != launch.nonce
+                        || ready.protocol != crate::agent_process::PROTOCOL
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                }
+            }
+            let retired = store::find_event(
+                &store.connection,
+                &format!("agent:{}:AgentLaunchClosed", launch.nonce),
+            )?
+            .ok_or(Error::Corrupt)?;
+            if retired.kind != "AgentLaunchClosed"
+                || retired.seq >= closed.seq
+                || retired.flow_instance_id != *id
+                || retired.node_instance_id.as_deref() != Some(node.id.as_str())
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+        for node in store.nodes(id)? {
+            if flow.definition.definition.nodes.iter().any(|spec|
+                matches!(spec, Node::Agent(agent) if agent.id == node.node_id && agent.fan_out.is_none()))
+                && !launches.iter().any(|launch| launch.birth_node_id == node.id)
+                && !matches!(node.status, NodeStatus::Skipped | NodeStatus::Cancelled | NodeStatus::Failed | NodeStatus::Pending)
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+    }
+    if snapshot.operation.status == crate::state::FlowStatus::Succeeded && snapshot.output.is_none()
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(Some(snapshot))
+}
+
 /// Pure mixed ledger check. No worker open, settlement, retry or cleanup grant.
 #[cfg(windows)]
 fn mixed_code_complete(
@@ -221,8 +378,17 @@ fn mixed_code_complete(
     if super::cleanup::unconfirmed_code(store.database_path(), operation)? {
         return Ok(false);
     }
+    let family = flow
+        .definition
+        .integration_worker
+        .as_ref()
+        .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE);
     let pins: bool = sql(store.connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM secret_pins WHERE flow_instance_id=?1)",
+        if family {
+            "SELECT EXISTS(SELECT 1 FROM secret_pins WHERE flow_instance_id=?1 AND released=0)"
+        } else {
+            "SELECT EXISTS(SELECT 1 FROM secret_pins WHERE flow_instance_id=?1)"
+        },
         [&flow.id],
         |r| r.get(0),
     ))?;

@@ -76,12 +76,21 @@ impl Fence {
             .engine
             .check_integration_owner(&self.authority, &joined.path)?;
         Ok(Quiesced {
-            mixed: self
+            kind: match self
                 .store
                 .flow(&self.authority.flow)?
                 .definition
                 .integration_worker
-                .is_some(),
+            {
+                None => CompletionKind::Plain,
+                Some(worker) if worker.mode == crate::code::integration_worker::MODE => {
+                    CompletionKind::Code
+                }
+                Some(worker) if worker.mode == crate::code::integration_worker::FAMILY_MODE => {
+                    CompletionKind::Family
+                }
+                _ => return Err(Error::PermissionDenied),
+            },
             authority: self.authority.clone(),
             engine: joined.engine.clone(),
             path: joined.path.clone(),
@@ -97,17 +106,23 @@ struct Joined {
     engine: Arc<Engine>,
     path: PathBuf,
 }
+// Duty selection from the Q-validated mode; never a standalone join proof.
+enum CompletionKind {
+    Plain,
+    Code,
+    Family,
+}
 /// Actual joined producer plus confirmed original-connection Q, not native D.
 /// Contains no SQLite reference across an await.
 pub(in crate::integration) struct Quiesced {
-    mixed: bool,
+    kind: CompletionKind,
     authority: Arc<super::guard::Authority>,
     engine: Arc<Engine>,
     path: PathBuf,
 }
 impl Quiesced {
     pub(in crate::integration) fn mixed(&self) -> bool {
-        self.mixed
+        matches!(&self.kind, CompletionKind::Code | CompletionKind::Family)
     }
     pub(in crate::integration) fn check(
         &self,
@@ -288,15 +303,22 @@ impl Owner {
         }
         if body.fence.is_none() {
             let controller = body.held.as_ref().ok_or(Error::Corrupt)?;
-            let host = controller.marked_owner_capability()?;
             let store = controller.open_store()?;
-            host.matches_store(&store)?;
-            host.matches_definition(&store.flow(&self.control.authority.flow)?.definition)?;
+            let progress = if let Some(family) = controller.family_owner_capability() {
+                let ids = super::cleanup::family(&store.connection, &self.control.authority.flow)?;
+                family.matches_family(&store, &self.control.authority, &ids)?;
+                Progress::family(family)
+            } else {
+                let host = controller.marked_owner_capability()?;
+                host.matches_store(&store)?;
+                host.matches_definition(&store.flow(&self.control.authority.flow)?.definition)?;
+                Progress::marked(host)
+            };
             body.fence = Some(Fence {
                 entry: self.entry.clone(),
                 authority: self.control.authority.clone(),
                 store,
-                progress: Progress::marked(host),
+                progress,
             });
         }
         let Body { held, engine, .. } = &mut *body;

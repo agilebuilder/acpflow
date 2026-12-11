@@ -608,6 +608,8 @@ pub struct Engine {
     #[cfg(all(windows, feature = "integration"))]
     plain_question_host: Option<Arc<crate::integration::native::PlainAgentHost>>,
     #[cfg(all(windows, feature = "integration"))]
+    family_agent_host: Option<Arc<crate::integration::family_setup::FamilySetup>>,
+    #[cfg(all(windows, feature = "integration"))]
     plain_question_continue: RetainedQuestionSlot,
     #[cfg(feature = "integration")]
     native_authority: Option<Arc<crate::integration::guard::Authority>>,
@@ -680,6 +682,8 @@ impl Engine {
             #[cfg(all(windows, feature = "integration"))]
             plain_question_host: None,
             #[cfg(all(windows, feature = "integration"))]
+            family_agent_host: None,
+            #[cfg(all(windows, feature = "integration"))]
             plain_question_continue: RetainedQuestionSlot::default(),
             #[cfg(feature = "integration")]
             native_authority,
@@ -687,10 +691,37 @@ impl Engine {
     }
     /// Actual typed Controller branch; no public wire or catalog switch.
     #[cfg(all(windows, feature = "integration"))]
+    pub(crate) fn with_family_agent_host(
+        mut self,
+        host: Arc<crate::integration::family_setup::FamilySetup>,
+    ) -> Result<Self> {
+        if self.plain_question_host.is_some() || self.family_agent_host.is_some() {
+            return Err(Error::Conflict);
+        }
+        let authority = self
+            .native_authority
+            .as_ref()
+            .ok_or(Error::PermissionDenied)?;
+        if !authority.questions {
+            return Err(Error::PermissionDenied);
+        }
+        {
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            host.matches_engine(&store, authority)?;
+        }
+        self.family_agent_host = Some(host);
+        self.plain_custody_checkpoint = true;
+        Ok(self)
+    }
+    /// The legacy single-root host keeps its original matching policy.
+    #[cfg(all(windows, feature = "integration"))]
     pub(crate) fn with_plain_agent_host(
         mut self,
         host: Arc<crate::integration::native::PlainAgentHost>,
     ) -> Result<Self> {
+        if self.family_agent_host.is_some() {
+            return Err(Error::Conflict);
+        }
         {
             let authority = self
                 .native_authority
@@ -2794,6 +2825,18 @@ impl Engine {
         let policy = flow.definition.execution_policy.clone();
         #[cfg(all(windows, feature = "integration"))]
         let plain_dispatch = {
+            if let Some(family) = &self.family_agent_host {
+                let authority = self
+                    .native_authority
+                    .as_ref()
+                    .ok_or(Error::PermissionDenied)?;
+                let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+                family.matches_dispatch(&store, authority, node, agent, workspace)?;
+                // Retained child forms and cold continuation have separate gates.
+                if recovering && node.flow_instance_id != authority.flow {
+                    return Err(Error::PermissionDenied);
+                }
+            }
             let family_marked = if let Some(authority) = &self.native_authority {
                 self.state
                     .store
