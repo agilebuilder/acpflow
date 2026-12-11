@@ -378,11 +378,12 @@ fn mixed_code_complete(
     if super::cleanup::unconfirmed_code(store.database_path(), operation)? {
         return Ok(false);
     }
-    let family = flow
+    let mode = flow
         .definition
         .integration_worker
         .as_ref()
-        .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE);
+        .map(|worker| worker.mode.as_str());
+    let family = mode == Some(crate::code::integration_worker::FAMILY_MODE);
     let pins: bool = sql(store.connection.query_row(
         if family {
             "SELECT EXISTS(SELECT 1 FROM secret_pins WHERE flow_instance_id=?1 AND released=0)"
@@ -407,13 +408,15 @@ fn mixed_code_complete(
         .ok_or(Error::Corrupt)?;
     let nodes = store.nodes(&flow.id)?;
     let Some(code) = nodes.iter().find(|n| n.node_id == logical.id) else {
-        // Nodes are materialized on dispatch. An early family cancellation or
-        // failure may never reach Code; absence is not settlement of any work.
-        if !family
-            || !matches!(
-                flow.status,
-                crate::state::FlowStatus::Cancelled | crate::state::FlowStatus::Failed
+        // Nodes are materialized on dispatch. A legal marked branch may finish
+        // before Code; absence is not settlement of any executed work.
+        if !matches!(
+            mode,
+            Some(
+                crate::code::integration_worker::MODE
+                    | crate::code::integration_worker::FAMILY_MODE
             )
+        ) || !flow.status.terminal()
         {
             return Err(Error::Corrupt);
         }

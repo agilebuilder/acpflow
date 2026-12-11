@@ -316,6 +316,7 @@
     "tests/m3_admission.rs",
     "tests/m3_admission_independent.rs",
     "tests/m3_approval.rs",
+    "tests/m3_approval_bypass_independent.rs",
     "tests/m3_approval_independent.rs",
     "tests/m3_bootstrap.rs",
     "tests/m3_code_b_acp_independent.rs",
