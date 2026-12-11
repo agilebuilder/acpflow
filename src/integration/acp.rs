@@ -803,6 +803,7 @@ async fn turn(
                             cancel,
                             initial: sender,
                             connection,
+                            #[cfg(windows)]
                             deferred: None,
                         })
                         .await;
@@ -1201,12 +1202,13 @@ async fn complete(
     }
     completion
 }
+#[cfg(windows)]
 enum DeferredReply {
     Initial(watch::Sender<Option<Completion>>, Option<i32>),
     Continue(oneshot::Sender<Completion>, Option<i32>),
 }
+#[cfg(windows)]
 impl DeferredReply {
-    #[cfg(windows)]
     fn code(&self) -> Option<i32> {
         match self {
             Self::Initial(_, code) | Self::Continue(_, code) => *code,
@@ -1223,6 +1225,7 @@ struct LiveActor {
     cancel: Arc<Notify>,
     initial: watch::Sender<Option<Completion>>,
     connection: ClientConnection,
+    #[cfg(windows)]
     deferred: Option<Arc<Mutex<Option<DeferredReply>>>>,
 }
 async fn live_actor(actor: LiveActor) -> crate::Result<Value> {
@@ -1236,9 +1239,11 @@ async fn live_actor(actor: LiveActor) -> crate::Result<Value> {
         cancel,
         initial,
         connection,
+        #[cfg(windows)]
         deferred,
     } = actor;
     let outcome = live.drive_initial().await;
+    #[cfg(windows)]
     if let Some(reply) = &deferred
         && !live.paused()
     {
@@ -1323,6 +1328,7 @@ async fn live_actor(actor: LiveActor) -> crate::Result<Value> {
                 question=None;
                 let outcome=live.continue_operation(&session.caller,&job.request).await;
                 let code=outcome.err().map(|e|start_error(e).code.into());
+                #[cfg(windows)]
                 if let Some(reply)=&deferred && !live.paused() {
                     *reply.lock().map_err(|_|crate::Error::Storage)?=Some(DeferredReply::Continue(job.reply,code));
                     return Ok(Value::Null);
