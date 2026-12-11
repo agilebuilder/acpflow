@@ -471,7 +471,41 @@ async fn independent_family_authorized_cancel_during_two_live_children_drains_or
     f.both_prompted().await;
     f.pin_held();
     let control = owner.control();
-    let scopes = crate::acp::callback_scope::Scope::retained_scopes(&control.authority).unwrap();
+    // Plain scopes are registered by the real prepared launch nonce; unlike
+    // Secret scopes they are not indexed by Scope::bind_native_owner.
+    let store = f.store();
+    let ids = crate::integration::family_snapshot::validate(&store, &root).unwrap();
+    assert_eq!(ids.len(), 3);
+    let mut scopes = Vec::new();
+    let mut scope_nonces = BTreeSet::new();
+    for id in ids.iter().filter(|id| id.as_str() != root) {
+        let launches = store.agent_launches(id).unwrap();
+        assert_eq!(launches.len(), 1);
+        let launch = &launches[0];
+        let purpose = launch.purpose.as_ref().expect("actual derived Plain birth");
+        let node = store.node(&launch.birth_node_id).unwrap();
+        assert_eq!(purpose.root_flow_id, root);
+        assert_eq!(purpose.birth_flow_id, *id);
+        assert_eq!(purpose.operation_id, op);
+        assert_eq!(purpose.controller_epoch, control.authority.epoch);
+        assert_eq!(purpose.physical_node_id, node.id);
+        assert_eq!(purpose.attempt, launch.birth_attempt);
+        assert_eq!(launch.birth_attempt, node.attempt);
+        assert_eq!(node.flow_instance_id, *id);
+        assert!(!launch.closed);
+        let ready = launch.ready.as_ref().unwrap().plain().unwrap();
+        assert!(ready.purpose == *purpose, "exact actual Plain origin");
+        assert!(
+            ready.nonce == launch.nonce,
+            "exact actual Plain launch nonce"
+        );
+        assert!(scope_nonces.insert(launch.nonce.clone()));
+        let scope = crate::acp::callback_scope::Scope::registered(&launch.nonce)
+            .unwrap()
+            .expect("actual live Plain callback scope remains registered");
+        assert!(!scopes.iter().any(|prior| Arc::ptr_eq(prior, &scope)));
+        scopes.push(scope);
+    }
     assert_eq!(scopes.len(), 2);
     for scope in &scopes {
         drop(scope.enter().unwrap());
