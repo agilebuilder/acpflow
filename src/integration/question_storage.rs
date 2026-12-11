@@ -406,6 +406,9 @@ pub(crate) struct ResumedQuestionBinding {
 }
 #[cfg(windows)]
 impl ResumedQuestionBinding {
+    pub(crate) fn node_id(&self) -> &str {
+        &self.source.node_instance
+    }
     pub(crate) fn matches_node(&self, node: &crate::store::NodeInstance) -> bool {
         self.source.node_instance == node.id
             && self.source.flow == node.flow_instance_id

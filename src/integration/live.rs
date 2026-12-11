@@ -31,18 +31,28 @@ struct ContinueQuestion {
 #[cfg(windows)]
 pub(crate) struct RetainedQuestionContinue {
     engine: std::sync::Weak<Engine>,
-    host: Arc<super::native::PlainAgentHost>,
+    host: RootQuestionHost,
     authority: Arc<super::guard::Authority>,
     database: std::path::PathBuf,
     request: String,
     binding: super::question_storage::ResumedQuestionBinding,
 }
 #[cfg(windows)]
+enum RootQuestionHost {
+    Plain(Arc<super::native::PlainAgentHost>),
+    Loop(Arc<super::family_setup::FamilySetup>),
+}
+#[cfg(windows)]
+pub(crate) enum RootQuestionHostRef<'a> {
+    Plain(&'a Arc<super::native::PlainAgentHost>),
+    Loop(&'a Arc<super::family_setup::FamilySetup>),
+}
+#[cfg(windows)]
 impl RetainedQuestionContinue {
     pub(crate) fn verify(
         &self,
         engine: &Engine,
-        host: &Arc<super::native::PlainAgentHost>,
+        host: RootQuestionHostRef<'_>,
         authority: &Arc<super::guard::Authority>,
         store: &Store,
         node: Option<&crate::store::NodeInstance>,
@@ -55,7 +65,6 @@ impl RetainedQuestionContinue {
             .clone();
         if !std::ptr::eq(self.engine.as_ptr(), engine)
             || self.engine.upgrade().is_none()
-            || !Arc::ptr_eq(&self.host, host)
             || !Arc::ptr_eq(&self.authority, authority)
             || !current
                 .as_ref()
@@ -67,8 +76,38 @@ impl RetainedQuestionContinue {
         {
             return Err(Error::PermissionDenied);
         }
-        host.matches_store(store)?;
-        host.matches_definition(&store.flow(&authority.flow)?.definition)
+        match (&self.host, host) {
+            (RootQuestionHost::Plain(expected), RootQuestionHostRef::Plain(actual))
+                if Arc::ptr_eq(expected, actual) =>
+            {
+                actual.matches_store(store)?;
+                actual.matches_definition(&store.flow(&authority.flow)?.definition)
+            }
+            (RootQuestionHost::Loop(expected), RootQuestionHostRef::Loop(actual))
+                if Arc::ptr_eq(expected, actual) && actual.is_loop() =>
+            {
+                store.consistent_read(|store| {
+                    let node = store.node(self.binding.node_id())?;
+                    let flow = store.flow(&authority.flow)?;
+                    let agent = flow
+                        .definition
+                        .definition
+                        .nodes
+                        .iter()
+                        .find_map(|n| match n {
+                            crate::definition::Node::Agent(a)
+                                if a.id == node.node_id && a.secrets.is_empty() =>
+                            {
+                                Some(a)
+                            }
+                            _ => None,
+                        })
+                        .ok_or(Error::PermissionDenied)?;
+                    actual.matches_dispatch(store, authority, &node, agent, &flow.workspace)
+                })
+            }
+            _ => Err(Error::PermissionDenied),
+        }
     }
 }
 
@@ -447,7 +486,15 @@ impl LiveController {
                 }
                 let proof = RetainedQuestionContinue {
                     engine: Arc::downgrade(&self.engine),
-                    host: self.controller.marked_owner_capability()?,
+                    host: if let Some(host) = self
+                        .controller
+                        .family_owner_capability()
+                        .filter(|host| host.is_loop())
+                    {
+                        RootQuestionHost::Loop(host)
+                    } else {
+                        RootQuestionHost::Plain(self.controller.marked_owner_capability()?)
+                    },
                     authority: self.controller.authority.clone(),
                     database: self.controller.path.clone(),
                     binding: store.resumed_question_binding(&question.request, &known)?,

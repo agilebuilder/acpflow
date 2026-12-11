@@ -98,11 +98,12 @@ pub(super) fn completed_in_snapshot(
         return Ok(None);
     }
     let flow = store.flow(&view.flow_id)?;
-    if flow
-        .definition
-        .integration_worker
-        .as_ref()
-        .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE)
+    if super::family_setup::loop_shape(&flow.definition)
+        || flow
+            .definition
+            .integration_worker
+            .as_ref()
+            .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE)
     {
         return completed_family(store, snapshot, operation, history.epoch);
     }
@@ -231,7 +232,13 @@ fn completed_family(
         store::{self, sql},
     };
     let root = &snapshot.operation.flow_id;
-    let ids = super::family_snapshot::validate(store, root)?;
+    let root_flow = store.flow(root)?;
+    let loop_mode = super::family_setup::loop_shape(&root_flow.definition);
+    let ids = if loop_mode {
+        super::loop_snapshot::validate(store, root)?
+    } else {
+        super::family_snapshot::validate(store, root)?
+    };
     if super::cleanup::unconfirmed_code(store.database_path(), operation)? {
         return Ok(None);
     }
@@ -257,10 +264,10 @@ fn completed_family(
         if active_pins {
             return Ok(None);
         }
-        if id == root && !mixed_code_complete(store, &flow, operation, closed.seq)? {
+        if id == root && !loop_mode && !mixed_code_complete(store, &flow, operation, closed.seq)? {
             return Ok(None);
         }
-        if id != root {
+        if id != root || loop_mode {
             let code_rows: bool = sql(store.connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM code_runs c JOIN node_instances n ON n.id=c.node_instance_id WHERE n.flow_instance_id=?1)",
                 [id], |row| row.get(0),
@@ -350,9 +357,16 @@ fn completed_family(
             }
         }
         for node in store.nodes(id)? {
+            let covered = if loop_mode {
+                loop_native_coverage(store, &flow, &node, &launches)?
+            } else {
+                launches
+                    .iter()
+                    .any(|launch| launch.birth_node_id == node.id)
+            };
             if flow.definition.definition.nodes.iter().any(|spec|
                 matches!(spec, Node::Agent(agent) if agent.id == node.node_id && agent.fan_out.is_none()))
-                && !launches.iter().any(|launch| launch.birth_node_id == node.id)
+                && !covered
                 && !matches!(node.status, NodeStatus::Skipped | NodeStatus::Cancelled | NodeStatus::Failed | NodeStatus::Pending)
             {
                 return Err(Error::Corrupt);
@@ -364,6 +378,53 @@ fn completed_family(
         return Err(Error::Corrupt);
     }
     Ok(Some(snapshot))
+}
+
+/// Authenticate an existing role-transfer prefix, never create a new origin or
+/// interpret transfer metadata as dispatch authority. Both roles use the same
+/// existing private role-owner history, nonce and frozen fingerprint checks.
+#[cfg(windows)]
+fn loop_native_coverage(
+    store: &crate::store::Store,
+    flow: &crate::store::FlowInstance,
+    node: &crate::store::NodeInstance,
+    launches: &[crate::agent_process::journal::LaunchRecord],
+) -> Result<bool> {
+    let events = store.events(Some(&flow.id))?;
+    for launch in launches {
+        let ready = events.iter().rev().find(|event| {
+            event.kind == "SessionReady"
+                && event.node_instance_id.as_deref() == Some(node.id.as_str())
+                && event
+                    .event_id
+                    .starts_with(&format!("{}:{}:SessionReady:", node.id, node.attempt))
+                && event.payload["agent_launch_nonce"].as_str() == Some(launch.nonce.as_str())
+        });
+        let Some(ready) = ready else {
+            continue;
+        };
+        if launch.birth_node_id == node.id && launch.birth_attempt == node.attempt {
+            return Ok(true);
+        }
+        let born = store.node(&launch.birth_node_id)?;
+        if crate::loop_region::native_role_link(
+            &store.connection,
+            &events,
+            crate::loop_region::NativeRoleBinding {
+                born: &born,
+                birth_attempt: launch.birth_attempt,
+                current: node,
+                attempt: node.attempt,
+                nonce: &launch.nonce,
+            },
+            ready.seq,
+        )
+        .is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Pure mixed ledger check. No worker open, settlement, retry or cleanup grant.

@@ -92,14 +92,22 @@ impl Bundle {
     fn loaded_checked(&self, family_checkpoint: bool) -> Result<LoadedDefinition> {
         // A known family marker enables static catalog validation only. Actual
         // execution still requires its separate positive owner capability.
-        let family_checkpoint = (family_checkpoint
-            && self.definition.plain_agent_custody.is_some())
+        let loop_mode = super::family_setup::loop_shape(&self.definition);
+        let family_checkpoint = loop_mode
+            || (family_checkpoint && self.definition.plain_agent_custody.is_some())
             || self
                 .definition
                 .integration_worker
                 .as_ref()
                 .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE);
         let loaded = LoadedDefinition::from_frozen(self.definition.clone())?;
+        if loop_mode {
+            if self.profile != "interactive_v1" {
+                return Err(Error::PermissionDenied);
+            }
+            #[cfg(windows)]
+            super::loop_snapshot::questions(&self.definition, self.questions.as_ref())?;
+        }
         if self.definition.integration_worker.is_some() && self.profile != "interactive_v1" {
             return Err(Error::PermissionDenied);
         }
@@ -625,6 +633,37 @@ impl Integration {
         api.family_host = api.family_setup.clone();
         Ok(api)
     }
+    /// Trusted loop catalog selection only; this does not admit execution.
+    pub fn with_same_process_loop_setup(
+        mut self,
+        plain: super::native::PlainAgentSelection,
+        secrets: super::native::SecretAgentHost,
+    ) -> Result<Self> {
+        if self.family_setup.is_some()
+            || self.native_host.is_some()
+            || self.plain_host.is_some()
+            || self.plain_selection.is_some()
+            || self.integration_worker.is_some()
+        {
+            return Err(Error::PermissionDenied);
+        }
+        self.family_setup = Some(Arc::new(super::family_setup::FamilySetup::new_loop(
+            &self.store,
+            plain,
+            secrets,
+        )?));
+        Ok(self)
+    }
+    /// Explicit original loop owner. No request or profile constructs this host.
+    pub fn with_same_process_loop_host(
+        self,
+        plain: super::native::PlainAgentSelection,
+        secrets: super::native::SecretAgentHost,
+    ) -> Result<Self> {
+        let mut api = self.with_same_process_loop_setup(plain, secrets)?;
+        api.family_host = api.family_setup.clone();
+        Ok(api)
+    }
     pub(crate) fn with_plain_code_selection(
         mut self,
         selection: super::native::PlainAgentSelection,
@@ -677,10 +716,11 @@ impl Integration {
         profile: &str,
         workspace: &Path,
     ) -> Result<Option<Arc<super::native::SecretAgentHost>>> {
-        if frozen
-            .integration_worker
-            .as_ref()
-            .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE)
+        if super::family_setup::loop_shape(frozen)
+            || frozen
+                .integration_worker
+                .as_ref()
+                .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE)
         {
             let setup = self.family_host.as_ref().ok_or(Error::PermissionDenied)?;
             setup.matches_root(&self.store, frozen, workspace)?;
@@ -1213,9 +1253,14 @@ impl Integration {
                     } else {
                         None
                     },
-                    family_setup: if bundle.definition.integration_worker.as_ref().is_some_and(
-                        |worker| worker.mode == crate::code::integration_worker::FAMILY_MODE,
-                    ) {
+                    family_setup: if super::family_setup::loop_shape(&bundle.definition)
+                        || bundle
+                            .definition
+                            .integration_worker
+                            .as_ref()
+                            .is_some_and(|worker| {
+                                worker.mode == crate::code::integration_worker::FAMILY_MODE
+                            }) {
                         self.family_host.clone()
                     } else {
                         None

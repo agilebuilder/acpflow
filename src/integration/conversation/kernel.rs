@@ -292,12 +292,21 @@ struct Continue {
     controller_epoch: u64,
     continuation: u64,
 }
+#[cfg(windows)]
+fn question_continued(db: &Connection, a: &Authority, node: &str, request: &str) -> Result<bool> {
+    let epoch = i64::try_from(a.epoch).map_err(|_| Error::Corrupt)?;
+    let resumed: Option<i64> = sql(db.query_row("SELECT MAX(seq) FROM event_log WHERE kind='QuestionResumed' AND node_instance_id=?1 AND json_extract(payload,'$.request_id')=?2 AND json_extract(payload,'$.controller_epoch')=?3",rusqlite::params![node,request,epoch],|r|r.get(0)))?;
+    let resumed = resumed.ok_or(Error::Transition)?;
+    sql(db.query_row("SELECT EXISTS(SELECT 1 FROM event_log WHERE flow_instance_id=?1 AND kind='IntegrationContinueAccepted' AND seq>?2 AND json_extract(payload,'$.controller_epoch')=?3)",rusqlite::params![a.flow,resumed,epoch],|r|r.get(0)))
+}
+
 pub(super) fn accept_continue(store: &mut Store, a: &Authority) -> Result<()> {
     if marker_for(&store.connection, &a.flow)?.is_none() {
         return Ok(());
     }
     store.apply_events(|tx| {
-        let status=crate::store::get_flow(tx,&a.flow)?.status;
+        let flow=crate::store::get_flow(tx,&a.flow)?;
+        let status=flow.status;
         if status.terminal() {return Ok(Vec::new());}
         #[cfg(windows)]
         let family_wait=super::super::family_question::read(tx,&a.flow)?;
@@ -314,11 +323,15 @@ pub(super) fn accept_continue(store: &mut Store, a: &Authority) -> Result<()> {
             if !wait.answered {return Err(Error::AwaitingHuman);}
             // Reconcile a known durable resume and an uncertain marker write
             // without appending a second acceptance for this physical wait.
-            let epoch=i64::try_from(a.epoch).map_err(|_|Error::Corrupt)?;
-            let resumed:Option<i64>=sql(tx.query_row("SELECT MAX(seq) FROM event_log WHERE kind='QuestionResumed' AND node_instance_id=?1 AND json_extract(payload,'$.request_id')=?2 AND json_extract(payload,'$.controller_epoch')=?3",rusqlite::params![wait.node.id,wait.request,epoch],|r|r.get(0)))?;
-            let resumed=resumed.ok_or(Error::Transition)?;
-            let accepted:bool=sql(tx.query_row("SELECT EXISTS(SELECT 1 FROM event_log WHERE flow_instance_id=?1 AND kind='IntegrationContinueAccepted' AND seq>?2 AND json_extract(payload,'$.controller_epoch')=?3)",rusqlite::params![a.flow,resumed,epoch],|r|r.get(0)))?;
-            if accepted {return Ok(Vec::new());}
+            if question_continued(tx,a,&wait.node.id,&wait.request)? {return Ok(Vec::new());}
+        }
+        #[cfg(windows)]
+        if super::super::family_setup::loop_shape(&flow.definition) {
+            let id=flow.current_node_ids.first().ok_or(Error::Corrupt)?;
+            let node=crate::store::get_node(tx,id)?;
+            let (count,request):(i64,Option<String>)=sql(tx.query_row("SELECT COUNT(*),MAX(request_id) FROM integration_questions WHERE node_instance_id=?1 AND attempt=?2 AND status='answered'",rusqlite::params![id,node.attempt],|r|Ok((r.get(0)?,r.get(1)?))))?;
+            if count>1 {return Err(Error::Busy);}
+            if count==1 && question_continued(tx,a,id,&request.ok_or(Error::Corrupt)?)? {return Ok(Vec::new());}
         }
         let m=marker_for(tx,&a.flow)?.ok_or(Error::Corrupt)?;
         let n:i64=sql(tx.query_row("SELECT COUNT(*) FROM event_log WHERE flow_instance_id=?1 AND kind='IntegrationContinueAccepted'",[&a.flow],|r|r.get(0)))?;

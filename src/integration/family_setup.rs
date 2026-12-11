@@ -19,10 +19,33 @@ pub(crate) struct FamilySetup {
     installation: String,
     plain: PlainAgentSelection,
     secrets: Arc<SecretAgentHost>,
-    worker: IntegrationWorker,
+    kind: Kind,
+    worker: Option<IntegrationWorker>,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    FanOut,
+    Loop,
+}
+
+/// Classify immutable data only. This cannot construct the selected host.
+pub(crate) fn loop_shape(frozen: &FrozenDefinition) -> bool {
+    #[cfg(windows)]
+    {
+        super::loop_snapshot::recognizes(frozen)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = frozen;
+        false
+    }
 }
 
 impl FamilySetup {
+    pub(crate) fn is_loop(&self) -> bool {
+        matches!(self.kind, Kind::Loop)
+    }
     #[cfg(windows)]
     pub(super) fn secret_host(&self) -> Arc<SecretAgentHost> {
         self.secrets.clone()
@@ -49,7 +72,12 @@ impl FamilySetup {
         }
         let root = store.flow(&authority.flow)?;
         self.matches_root(store, &root.definition, &root.workspace)?;
-        if super::family_snapshot::validate(store, &authority.flow)? != ids {
+        let actual = if self.is_loop() {
+            super::loop_snapshot::validate(store, &authority.flow)?
+        } else {
+            super::family_snapshot::validate(store, &authority.flow)?
+        };
+        if actual != ids {
             return Err(Error::Busy);
         }
         Ok(())
@@ -88,6 +116,9 @@ impl FamilySetup {
         authority: &super::guard::Authority,
         flow: &str,
     ) -> Result<super::family_snapshot::Member> {
+        if self.is_loop() {
+            return Err(Error::PermissionDenied);
+        }
         store.consistent_read(|store| {
             let ids = super::cleanup::family(&store.connection, &authority.flow)?;
             self.matches_family(store, authority, &ids)?;
@@ -107,6 +138,15 @@ impl FamilySetup {
         store.consistent_read(|store| {
             let ids = self.matches_engine(store, authority)?;
             super::guard::check(&store.connection, &node.flow_instance_id)?;
+            if self.is_loop() {
+                return super::loop_snapshot::occurrence(
+                    store,
+                    &authority.flow,
+                    node,
+                    agent,
+                    workspace,
+                );
+            }
             if !ids.contains(&node.flow_instance_id) {
                 return Err(Error::PermissionDenied);
             }
@@ -150,12 +190,34 @@ impl FamilySetup {
         if !cfg!(windows) || worker.mode != FAMILY_MODE {
             return Err(Error::PermissionDenied);
         }
+        Self::selected(store, plain, secrets, Kind::FanOut, Some(worker))
+    }
+
+    pub(super) fn new_loop(
+        store: &Store,
+        plain: PlainAgentSelection,
+        secrets: SecretAgentHost,
+    ) -> Result<Self> {
+        Self::selected(store, plain, secrets, Kind::Loop, None)
+    }
+
+    fn selected(
+        store: &Store,
+        plain: PlainAgentSelection,
+        secrets: SecretAgentHost,
+        kind: Kind,
+        worker: Option<IntegrationWorker>,
+    ) -> Result<Self> {
+        if !cfg!(windows) {
+            return Err(Error::PermissionDenied);
+        }
         let setup = Self {
             database: dunce::canonicalize(store.database_path())
                 .map_err(|_| Error::Configuration)?,
             installation: installation(store)?,
             plain,
             secrets: Arc::new(secrets),
+            kind,
             worker,
         };
         setup.matches_store(store)?;
@@ -190,7 +252,7 @@ impl FamilySetup {
             return Err(Error::Conflict);
         }
         self.plain.freeze(frozen, workspace)?;
-        frozen.integration_worker = Some(self.worker.clone());
+        frozen.integration_worker = self.worker.clone();
         self.matches_root(store, frozen, workspace)
     }
 
@@ -201,13 +263,20 @@ impl FamilySetup {
         workspace: &Path,
     ) -> Result<()> {
         self.matches_store(store)?;
-        if frozen.integration_worker.as_ref() != Some(&self.worker) {
+        if frozen.integration_worker != self.worker {
             return Err(Error::PermissionDenied);
         }
         if frozen.agent_executor.as_deref() != Some(self.secrets.protocol()) {
             return Err(Error::PermissionDenied);
         }
-        IntegrationWorker::validate_frozen(frozen)?;
+        if self.is_loop() {
+            #[cfg(windows)]
+            super::loop_snapshot::shape(frozen)?;
+            #[cfg(not(windows))]
+            return Err(Error::PermissionDenied);
+        } else {
+            IntegrationWorker::validate_frozen(frozen)?;
+        }
         crate::agent_process::plain_bindings::validate_scope(frozen, workspace)?;
         // Recompute only expected metadata on a private copy. Never rewrite the
         // supplied snapshot or accept the role/deployment names as authority.
@@ -240,3 +309,7 @@ mod independent_execution;
 #[cfg(all(test, windows, feature = "integration"))]
 #[path = "../../tests/support/m3_family_child_question_independent.rs"]
 mod independent_child_question;
+
+#[cfg(all(test, windows, feature = "integration"))]
+#[path = "../../tests/support/m3_loop_role_independent.rs"]
+mod independent_loop_roles;
