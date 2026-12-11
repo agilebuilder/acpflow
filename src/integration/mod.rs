@@ -34,7 +34,7 @@ pub mod native;
 #[cfg(windows)]
 mod native_recovery;
 #[cfg(windows)]
-pub use native_recovery::{NativeCleanupState, NativeRecovery};
+pub use native_recovery::{NativeAttachmentState, NativeCleanupState, NativeRecovery};
 pub(crate) mod plain_code_host_file;
 pub(crate) mod plain_history;
 pub(crate) mod plain_host_file;

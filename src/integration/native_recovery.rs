@@ -19,6 +19,13 @@ pub enum NativeCleanupState {
     Complete,
 }
 
+/// Result of resolving this handle's own undelivered attachment only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeAttachmentState {
+    NotAcquired,
+    Detached,
+}
+
 struct Progress {
     recovery: RecoverySource,
     step: Step,
@@ -43,6 +50,7 @@ struct Accepted {
     epoch: u64,
     host: Arc<PlainAgentHost>,
     progress: Mutex<Progress>,
+    attachment: Mutex<Option<Arc<super::cleanup::acquisition::Pending>>>,
 }
 type Registry = BTreeMap<(PathBuf, String), Arc<Accepted>>;
 fn registry() -> &'static Mutex<Registry> {
@@ -56,6 +64,26 @@ pub struct NativeRecovery {
     accepted: Arc<Accepted>,
 }
 impl NativeRecovery {
+    /// Irrevocably abandon an accepted, undelivered attempt. This never borrows
+    /// today's Caller rights or reclaims an already delivered controller.
+    pub fn abandon_attachment(&self) -> Result<NativeAttachmentState> {
+        let accepted = self
+            .accepted
+            .attachment
+            .lock()
+            .map_err(|_| Error::Storage)?;
+        let Some(pending) = accepted.as_ref() else {
+            return Ok(NativeAttachmentState::NotAcquired);
+        };
+        match super::cleanup::acquisition::abandon(pending)? {
+            super::cleanup::acquisition::Abandonment::NotAcquired => {
+                Ok(NativeAttachmentState::NotAcquired)
+            }
+            super::cleanup::acquisition::Abandonment::Detached => {
+                Ok(NativeAttachmentState::Detached)
+            }
+        }
+    }
     pub fn state(&self) -> Result<NativeCleanupState> {
         let progress = self.accepted.progress.lock().map_err(|_| Error::Storage)?;
         Ok(if progress.step == Step::Complete {
@@ -235,6 +263,7 @@ pub(super) fn begin(
         epoch: *controller_epoch,
         host,
         progress: Mutex::new(progress),
+        attachment: Mutex::new(None),
     });
     if phase != ControllerPhase::Detached {
         map.insert(key, accepted.clone());

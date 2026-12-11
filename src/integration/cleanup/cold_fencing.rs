@@ -54,6 +54,40 @@ pub(crate) fn set_test_fault(fault: TestFault) {
 }
 
 impl Recovery {
+    #[cfg(windows)]
+    pub(in crate::integration::cleanup) fn adopt_attachment(
+        handoff: &mut super::super::acquisition::Handoff<'_>,
+    ) -> Result<Arc<Self>> {
+        let resources = handoff.resources()?;
+        let key = (
+            resources
+                .store
+                .database_path()
+                .canonicalize()
+                .map_err(|_| Error::Storage)?,
+            resources.authority.operation.clone(),
+        );
+        let mut map = registry().lock().map_err(|_| Error::Storage)?;
+        if map.contains_key(&key) {
+            return Err(Error::Busy);
+        }
+        let owner = ColdOwner::adopt_attachment(handoff)?;
+        let recovery = Arc::new(Self {
+            key: key.clone(),
+            body: Mutex::new(Body {
+                owner,
+                attempt: None,
+                confirmed: false,
+                finalization: None,
+                code: None,
+                plain: None,
+            }),
+        });
+        // No fallible step remains after taking the original Store. This strong
+        // registry entry owns it before the source releases its custody latch.
+        map.insert(key, recovery.clone());
+        Ok(recovery)
+    }
     /// Private local cleanup only. A target is never a business credential.
     pub(in crate::integration) fn begin(
         path: &Path,

@@ -32,6 +32,8 @@ pub(in crate::integration) struct ColdOwner {
     identity: Identity,
     locks: Vec<Arc<crate::store::DriverLock>>,
     lease: Option<Arc<super::family_lease::FamilyLease>>,
+    #[cfg(windows)]
+    attachment: Option<super::acquisition::AttachedRecord>,
 }
 
 fn inspect(store: &Store, installation: &str, operation: &str, epoch: u64) -> Result<Identity> {
@@ -93,6 +95,48 @@ fn inspect(store: &Store, installation: &str, operation: &str, epoch: u64) -> Re
 }
 
 impl ColdOwner {
+    #[cfg(windows)]
+    pub(super) fn adopt_attachment(handoff: &mut super::acquisition::Handoff<'_>) -> Result<Self> {
+        let resources = handoff.resources()?;
+        let authority = resources.authority;
+        if authority.live.load(Ordering::Acquire) {
+            return Err(Error::PermissionDenied);
+        }
+        let identity = resources.store.consistent_read(|store| {
+            inspect(
+                store,
+                &authority.installation,
+                &authority.operation,
+                authority.epoch,
+            )
+        })?;
+        if identity.principal != authority.principal
+            || identity.session != authority.session
+            || identity.flow != authority.flow
+            || identity.phase != ControllerPhase::Active
+            || identity.ids() != resources.ids
+        {
+            return Err(Error::Corrupt);
+        }
+        // Source still positively owns every original lock during all fallible
+        // registration/validation. These are aliases of the same OS handles.
+        let lease = super::family_lease::FamilyLease::from_retained(
+            resources.store,
+            authority,
+            resources.ids.to_vec(),
+            resources.locks.to_vec(),
+        )?;
+        lease.check(resources.store, authority)?;
+        let moved = handoff.take()?;
+        Ok(Self {
+            store: moved.store,
+            authority: moved.authority,
+            identity,
+            locks: moved.locks,
+            lease: Some(lease),
+            attachment: Some(moved.record),
+        })
+    }
     /// Local maintenance constructor. Expected identity is a target, not a
     /// caller credential. No business or SQL mutation authority is granted.
     pub(in crate::integration) fn prepare(
@@ -144,6 +188,8 @@ impl ColdOwner {
             identity,
             locks,
             lease: Some(lease),
+            #[cfg(windows)]
+            attachment: None,
         };
         owner.check()?;
         Ok(owner)
@@ -186,9 +232,15 @@ impl ColdOwner {
             return Err(Error::PermissionDenied);
         }
         let authority = &self.authority;
+        #[cfg(windows)]
+        let accepted_attachment = self
+            .attachment
+            .as_ref()
+            .is_some_and(|record| record.matches(&self.store, authority));
+        #[cfg(not(windows))]
+        let accepted_attachment = false;
         if authority.live.load(Ordering::Acquire)
-            || authority.tool_permissions
-            || authority.questions
+            || (!accepted_attachment && (authority.tool_permissions || authority.questions))
             || authority.installation != self.identity.installation
             || authority.principal != self.identity.principal
             || authority.session != self.identity.session

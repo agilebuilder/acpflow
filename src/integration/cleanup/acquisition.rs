@@ -103,8 +103,30 @@ struct Body {
     store: Store,
     authority: Option<Arc<Authority>>,
     ids: Vec<String>,
-    locks: Vec<crate::store::DriverLock>,
+    locks: Vec<Arc<crate::store::DriverLock>>,
     attempt: Option<Attempt>,
+}
+struct Custody {
+    original: Option<Body>,
+    // Established before any acquisition write; never reconstructed from rows.
+    candidate: Option<Arc<Authority>>,
+    abandoning: bool,
+    #[cfg(windows)]
+    cleanup: Option<CleanupProgress>,
+}
+#[cfg(windows)]
+struct CleanupProgress {
+    recovery: Arc<super::ColdRecovery>,
+    step: CleanupStep,
+}
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupStep {
+    Fence,
+    Code,
+    Plain,
+    Finish,
+    Complete,
 }
 pub(crate) struct Pending {
     path: PathBuf,
@@ -115,7 +137,82 @@ pub(crate) struct Pending {
     session: String,
     previous_epoch: u64,
     old_session: String,
-    body: Mutex<Body>,
+    body: Mutex<Custody>,
+}
+#[cfg(windows)]
+pub(super) struct AttachedRecord {
+    authority: Arc<Authority>,
+    path: PathBuf,
+    _original: Attempt,
+}
+#[cfg(windows)]
+impl AttachedRecord {
+    pub(super) fn matches(&self, store: &Store, authority: &Arc<Authority>) -> bool {
+        Arc::ptr_eq(authority, &self.authority) && store.database_path() == self.path
+    }
+}
+#[cfg(windows)]
+pub(super) struct Handoff<'a> {
+    original: &'a mut Option<Body>,
+}
+#[cfg(windows)]
+pub(super) struct ResourceRefs<'a> {
+    pub store: &'a Store,
+    pub authority: &'a Arc<Authority>,
+    pub ids: &'a [String],
+    pub locks: &'a [Arc<crate::store::DriverLock>],
+}
+#[cfg(windows)]
+pub(super) struct Transferred {
+    pub store: Store,
+    pub authority: Arc<Authority>,
+    pub locks: Vec<Arc<crate::store::DriverLock>>,
+    pub record: AttachedRecord,
+}
+#[cfg(windows)]
+impl Handoff<'_> {
+    pub(super) fn resources(&self) -> Result<ResourceRefs<'_>> {
+        let body = self.original.as_ref().ok_or(Error::Conflict)?;
+        Ok(ResourceRefs {
+            store: &body.store,
+            authority: body.authority.as_ref().ok_or(Error::Conflict)?,
+            ids: &body.ids,
+            locks: &body.locks,
+        })
+    }
+    pub(super) fn take(&mut self) -> Result<Transferred> {
+        // All fallible destination checks precede this single ownership move.
+        let mut body = self.original.take().ok_or(Error::Conflict)?;
+        if body.authority.is_none()
+            || !body
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.committed)
+        {
+            *self.original = Some(body);
+            return Err(Error::Busy);
+        }
+        let Some(authority) = body.authority.take() else {
+            *self.original = Some(body);
+            return Err(Error::Corrupt);
+        };
+        let Some(attempt) = body.attempt.take() else {
+            body.authority = Some(authority);
+            *self.original = Some(body);
+            return Err(Error::Corrupt);
+        };
+        let record = AttachedRecord {
+            authority: authority.clone(),
+            path: body.store.database_path().to_owned(),
+            _original: attempt,
+        };
+        Ok(Transferred {
+            store: body.store,
+            authority,
+            locks: body.locks,
+            record,
+        })
+    }
 }
 type Key = (PathBuf, String);
 fn registry() -> &'static Mutex<BTreeMap<Key, Arc<Pending>>> {
@@ -138,6 +235,31 @@ fn authorize(store: &Store, caller: &Caller, operation: &str) -> Result<Operatio
     let view = super::super::facade::read_view(&store.connection, caller, operation)?;
     caller.check(&store.connection, Some((&view.workflow, &view.revision)))?;
     controller_history::read(&store.connection, operation)?;
+    Ok(view)
+}
+fn cleanup_view(store: &Store, pending: &Pending) -> Result<OperationView> {
+    super::super::storage::preflight(&store.connection)?;
+    if super::super::guard::version(&store.connection)? != 2 {
+        return Err(Error::PermissionDenied);
+    }
+    crate::recovery::scan(store)?;
+    let installation: String = sql(store.connection.query_row(
+        "SELECT installation_id FROM integration_installation WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    ))?;
+    if installation != pending.installation {
+        return Err(Error::PermissionDenied);
+    }
+    let view = super::super::facade::recorded_view(
+        &store.connection,
+        &pending.principal,
+        &pending.operation,
+    )?;
+    if view.flow_id != pending.flow {
+        return Err(Error::Corrupt);
+    }
+    controller_history::read(&store.connection, &pending.operation)?;
     Ok(view)
 }
 fn closed(store: &Store, pending: &Pending, ids: &[String]) -> Result<()> {
@@ -174,6 +296,14 @@ fn check_old(
     ids: &[String],
 ) -> Result<OperationView> {
     let view = authorize(store, caller, &pending.operation)?;
+    check_old_view(store, pending, ids, view)
+}
+fn check_old_view(
+    store: &Store,
+    pending: &Pending,
+    ids: &[String],
+    view: OperationView,
+) -> Result<OperationView> {
     let old = controller_history::read(&store.connection, &pending.operation)?;
     if view.status.terminal()
         || old.epoch != pending.previous_epoch
@@ -247,7 +377,7 @@ pub(crate) fn begin(store: &Store, caller: &Caller, request: &Request) -> Result
     let ids = family(&original.connection, &view.flow_id)?;
     let locks = ids
         .iter()
-        .map(|id| Store::maintenance_lock(original.database_path(), id))
+        .map(|id| Store::maintenance_lock(original.database_path(), id).map(Arc::new))
         .collect::<Result<Vec<_>>>()?;
     let authority = Arc::new(Authority {
         installation: caller.installation.clone(),
@@ -271,16 +401,23 @@ pub(crate) fn begin(store: &Store, caller: &Caller, request: &Request) -> Result
         session: caller.session.clone(),
         previous_epoch: *controller_epoch,
         old_session: old.session,
-        body: Mutex::new(Body {
-            store: original,
-            authority: Some(authority),
-            ids,
-            locks,
-            attempt: None,
+        body: Mutex::new(Custody {
+            candidate: Some(authority.clone()),
+            abandoning: false,
+            #[cfg(windows)]
+            cleanup: None,
+            original: Some(Body {
+                store: original,
+                authority: Some(authority),
+                ids,
+                locks,
+                attempt: None,
+            }),
         }),
     });
     {
-        let body = pending.body.lock().map_err(|_| Error::Storage)?;
+        let state = pending.body.lock().map_err(|_| Error::Storage)?;
+        let body = state.original.as_ref().ok_or(Error::Corrupt)?;
         body.store
             .consistent_read(|s| check_old(s, &pending, caller, &body.ids))?;
     }
@@ -390,6 +527,15 @@ fn reconcile(
     ids: &[String],
     attempt: &Attempt,
 ) -> Result<bool> {
+    reconcile_original(store, pending, Some(caller), ids, attempt)
+}
+fn reconcile_original(
+    store: &Store,
+    pending: &Pending,
+    caller: Option<&Caller>,
+    ids: &[String],
+    attempt: &Attempt,
+) -> Result<bool> {
     #[cfg(all(test, feature = "test-hooks"))]
     if BLOCK.with(|f| f.replace(false)) {
         return Err(Error::Busy);
@@ -406,11 +552,15 @@ fn reconcile(
     }
     let reader = Store::open_read_only(store.database_path())?;
     reader.consistent_read(|reader| {
-        let view = authorize(reader, caller, &pending.operation)?;
+        let view = if let Some(caller) = caller {
+            authorize(reader, caller, &pending.operation)?
+        } else {
+            cleanup_view(reader, pending)?
+        };
         if view.controller_epoch == pending.previous_epoch
             && view.controller_phase == ControllerPhase::Detached
         {
-            check_old(reader, pending, caller, ids)?;
+            check_old_view(reader, pending, ids, view)?;
             let reversed = attempt
                 .rows
                 .0
@@ -481,14 +631,150 @@ fn release_unwritten(pending: &Arc<Pending>, body: &Body) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) enum Abandonment {
+    NotAcquired,
+    Detached,
+}
+
+/// Resolve only this original undelivered Pending. Current Caller privileges
+/// are neither restored nor required; no new business write is possible.
+#[cfg(windows)]
+pub(crate) fn abandon(pending: &Arc<Pending>) -> Result<Abandonment> {
+    let mut state = pending.body.lock().map_err(|_| Error::Storage)?;
+    if state.original.is_none() && state.cleanup.is_none() {
+        return if state.abandoning {
+            Ok(Abandonment::NotAcquired)
+        } else {
+            Err(Error::Conflict)
+        };
+    }
+    if state.cleanup.is_none() {
+        let candidate = state.candidate.as_ref().ok_or(Error::Conflict)?.clone();
+        let body = state.original.as_ref().ok_or(Error::Conflict)?;
+        let authority = body.authority.as_ref().ok_or(Error::Conflict)?;
+        if !Arc::ptr_eq(&candidate, authority) || authority.live.load(Ordering::Acquire) {
+            return Err(Error::PermissionDenied);
+        }
+        {
+            let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
+            if !operation
+                .as_ref()
+                .is_some_and(|lock| lock.proves(&pending.path, &pending.operation))
+                || body.locks.len() != body.ids.len()
+                || !body
+                    .locks
+                    .iter()
+                    .zip(&body.ids)
+                    .all(|(lock, id)| lock.proves(&pending.path, id))
+            {
+                return Err(Error::Busy);
+            }
+        }
+        // Permanent disposition, serialized against normal confirmation. Even
+        // re-enabling this principal later cannot restore candidate delivery.
+        state.abandoning = true;
+        let body = state.original.as_mut().ok_or(Error::Conflict)?;
+        let committed = if let Some(attempt) = &body.attempt {
+            let map = registry().lock().map_err(|_| Error::Storage)?;
+            if !map
+                .get(&key(&pending.path, &pending.operation)?)
+                .is_some_and(|saved| Arc::ptr_eq(saved, pending))
+            {
+                return Err(Error::Busy);
+            }
+            drop(map);
+            // Always check original rows/history even for a locally known
+            // commit. Concurrent outbox drift remains fail-closed.
+            reconcile_original(&body.store, pending, None, &body.ids, attempt)?
+        } else {
+            body.store.consistent_read(|store| {
+                let view = cleanup_view(store, pending)?;
+                check_old_view(store, pending, &body.ids, view).map(|_| ())
+            })?;
+            false
+        };
+        if !committed {
+            body.attempt = None;
+            release_unwritten(pending, body)?;
+            // Drop all candidate aliases while the actual Pending remains
+            // reachable. A public waiter alias cannot retain released locks.
+            state.original.take();
+            state.candidate.take();
+            return Ok(Abandonment::NotAcquired);
+        }
+        body.attempt.as_mut().ok_or(Error::Corrupt)?.committed = true;
+        {
+            let mut context = body
+                .store
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?;
+            if context
+                .as_ref()
+                .is_some_and(|actual| !Arc::ptr_eq(actual, &candidate))
+            {
+                return Err(Error::PermissionDenied);
+            }
+            *context = Some(candidate);
+        }
+        let recovery = super::ColdRecovery::adopt_attachment(&mut Handoff {
+            original: &mut state.original,
+        })?;
+        state.cleanup = Some(CleanupProgress {
+            recovery,
+            step: CleanupStep::Fence,
+        });
+        state.candidate.take();
+    }
+    let progress = state.cleanup.as_mut().ok_or(Error::Busy)?;
+    // The original undelivered candidate has never admitted an Engine/producer;
+    // nevertheless both journals and all old closed origins remain mandatory.
+    while progress.step != CleanupStep::Complete {
+        progress.step = match progress.step {
+            CleanupStep::Fence => {
+                progress.recovery.fence()?;
+                CleanupStep::Code
+            }
+            CleanupStep::Code => {
+                progress.recovery.recover_code()?;
+                CleanupStep::Plain
+            }
+            CleanupStep::Plain => {
+                progress.recovery.recover_plain()?;
+                CleanupStep::Finish
+            }
+            CleanupStep::Finish => {
+                progress.recovery.finish()?;
+                CleanupStep::Complete
+            }
+            CleanupStep::Complete => unreachable!(),
+        };
+    }
+    let k = key(&pending.path, &pending.operation)?;
+    let mut map = registry().lock().map_err(|_| Error::Storage)?;
+    if map.get(&k).is_some_and(|saved| Arc::ptr_eq(saved, pending)) {
+        map.remove(&k);
+    }
+    Ok(Abandonment::Detached)
+}
+
 /// Deliver the same committed acquisition once, never derive a new one on readback.
 pub(crate) fn confirm(
     pending: &Arc<Pending>,
     caller: &Caller,
 ) -> Result<(Arc<Authority>, PathBuf)> {
     caller_matches(pending, caller)?;
-    let mut body = pending.body.lock().map_err(|_| Error::Storage)?;
+    let mut state = pending.body.lock().map_err(|_| Error::Storage)?;
+    if state.abandoning {
+        return Err(Error::PermissionDenied);
+    }
+    let candidate = state.candidate.as_ref().ok_or(Error::Conflict)?.clone();
+    let body = state.original.as_mut().ok_or(Error::Conflict)?;
     let authority = body.authority.as_ref().ok_or(Error::Conflict)?.clone();
+    if !Arc::ptr_eq(&candidate, &authority) {
+        return Err(Error::PermissionDenied);
+    }
     {
         let operation = authority.lock.lock().map_err(|_| Error::Storage)?;
         if !operation
@@ -519,7 +805,7 @@ pub(crate) fn confirm(
             if body.attempt.is_none() {
                 // A failed preflight/rolled-back pre-COMMIT transaction incurs
                 // no permanent owner. Unknown original state stays retained.
-                let _ = release_unwritten(pending, &body);
+                let _ = release_unwritten(pending, body);
             }
             return Err(error);
         }
@@ -533,7 +819,7 @@ pub(crate) fn confirm(
             body.attempt.as_ref().ok_or(Error::Busy)?,
         )? {
             body.attempt = None;
-            release_unwritten(pending, &body)?;
+            release_unwritten(pending, body)?;
             return Err(Error::Busy);
         }
         body.attempt.as_mut().ok_or(Error::Busy)?.committed = true;
@@ -558,6 +844,7 @@ pub(crate) fn confirm(
     map.remove(&k);
     let result = body.authority.take().ok_or(Error::Conflict)?;
     body.locks.clear();
+    state.candidate.take();
     result.live.store(true, Ordering::Release);
     Ok((result, pending.path.clone()))
 }

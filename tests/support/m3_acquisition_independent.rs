@@ -471,7 +471,8 @@ fn independent_acquisition_unknown_commit_retains_original_lock_and_exact_attemp
                         "a proven rolled-back attempt has no positive registry obligation"
                     );
                     {
-                        let body = owner.body.lock().unwrap();
+                        let state = owner.body.lock().unwrap();
+                        let body = state.original.as_ref().unwrap();
                         assert!(body.store.connection.is_autocommit());
                         assert!(body.store.integration_cleanup.0.lock().unwrap().is_none());
                         assert!(body.attempt.is_none());
@@ -503,7 +504,8 @@ fn independent_acquisition_unknown_commit_retains_original_lock_and_exact_attemp
                         .unwrap()
                         .clone();
                     {
-                        let body = owner.body.lock().unwrap();
+                        let state = owner.body.lock().unwrap();
+                        let body = state.original.as_ref().unwrap();
                         assert!(body.store.connection.is_autocommit());
                         assert!(body.store.integration_cleanup.0.lock().unwrap().is_none());
                         assert!(body.attempt.is_some());

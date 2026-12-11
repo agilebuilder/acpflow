@@ -1314,8 +1314,18 @@ pub(crate) fn read_view(
     caller: &Caller,
     operation: &str,
 ) -> Result<OperationView> {
+    recorded_view(connection, &caller.principal, operation)
+}
+
+/// Data projection only. This does not check or create current Caller rights.
+/// Incurred-cleanup resolvers authenticate their private original custody first.
+pub(crate) fn recorded_view(
+    connection: &Connection,
+    principal: &str,
+    operation: &str,
+) -> Result<OperationView> {
     type ViewRow = (String, String, String, String, i64, String);
-    let row:Option<ViewRow>=sql(connection.query_row("SELECT o.flow_id,o.workflow_id,o.revision,f.status,c.epoch,c.phase FROM integration_operations o JOIN flow_instances f ON f.id=o.flow_id JOIN integration_controllers c ON c.operation_id=o.operation_id WHERE o.operation_id=?1 AND o.principal_id=?2",params![operation,caller.principal],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional())?;
+    let row:Option<ViewRow>=sql(connection.query_row("SELECT o.flow_id,o.workflow_id,o.revision,f.status,c.epoch,c.phase FROM integration_operations o JOIN flow_instances f ON f.id=o.flow_id JOIN integration_controllers c ON c.operation_id=o.operation_id WHERE o.operation_id=?1 AND o.principal_id=?2",params![operation,principal],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional())?;
     let (flow_id, workflow, revision, status, controller_epoch, controller_phase) =
         row.ok_or(Error::PermissionDenied)?;
     Ok(OperationView {
