@@ -235,6 +235,7 @@
     "src/integration/mixed_worker.rs",
     "src/integration/mod.rs",
     "src/integration/native.rs",
+    "src/integration/native_recovery.rs",
     "src/integration/plain_code_host_file.rs",
     "src/integration/plain_history.rs",
     "src/integration/plain_host_file.rs",

@@ -121,6 +121,21 @@ pub struct PlainAgentSelection {
     roles: std::collections::BTreeMap<String, crate::agent_process::plain_model::Deployment>,
 }
 impl PlainAgentSelection {
+    #[cfg(windows)]
+    pub(in crate::integration) fn recovery_host(
+        self,
+        store: &crate::store::Store,
+    ) -> Result<PlainAgentHost> {
+        let version: i64 = crate::store::sql(store.connection.query_row(
+            "PRAGMA user_version",
+            [],
+            |row| row.get(0),
+        ))?;
+        if version != 11 {
+            return Err(Error::PermissionDenied);
+        }
+        PlainAgentHost::windows_selected(store, self.roles)
+    }
     pub fn new(
         roles: std::collections::BTreeMap<String, crate::agent_process::plain_model::Deployment>,
     ) -> Result<Self> {

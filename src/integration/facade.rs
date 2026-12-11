@@ -527,6 +527,8 @@ pub struct StartReceipt {
 /// API, not a sandbox against a malicious Rust embedder or same-OS owner.
 pub struct Integration {
     pub(crate) store: Store,
+    #[cfg(windows)]
+    recovery_host: Option<Arc<super::native::PlainAgentHost>>,
     native_host: Option<Arc<super::native::SecretAgentHost>>,
     plain_host: Option<Arc<super::native::PlainAgentHost>>,
     plain_selection: Option<Arc<super::native::PlainAgentSelection>>,
@@ -539,6 +541,8 @@ impl Integration {
         store.enable_integration()?;
         Ok(Self {
             store,
+            #[cfg(windows)]
+            recovery_host: None,
             native_host: None,
             plain_host: None,
             plain_selection: None,
@@ -552,6 +556,8 @@ impl Integration {
         guard::verify(&store.connection)?;
         Ok(Self {
             store,
+            #[cfg(windows)]
+            recovery_host: None,
             native_host: None,
             plain_host: None,
             plain_selection: None,
@@ -559,6 +565,37 @@ impl Integration {
             family_setup: None,
             family_host: None,
         })
+    }
+    /// Explicit trusted Windows deployment selection for cold cleanup only.
+    /// This does not enable Start, Attach or automatic business continuation.
+    #[cfg(windows)]
+    pub fn with_windows_plain_recovery_host(
+        mut self,
+        selection: super::native::PlainAgentSelection,
+    ) -> Result<Self> {
+        if self.native_host.is_some()
+            || self.plain_host.is_some()
+            || self.plain_selection.is_some()
+            || self.family_setup.is_some()
+            || self.family_host.is_some()
+            || self.integration_worker.is_some()
+            || self.recovery_host.is_some()
+        {
+            return Err(Error::PermissionDenied);
+        }
+        self.recovery_host = Some(Arc::new(selection.recovery_host(&self.store)?));
+        Ok(self)
+    }
+    /// Accept incurred cleanup after actual creator loss. Caller and immutable
+    /// deployment are checked before inspecting locks or taking custody.
+    #[cfg(windows)]
+    pub fn begin_native_cleanup(
+        &self,
+        caller: &Caller,
+        request: &Request,
+    ) -> Result<super::NativeRecovery> {
+        let host = self.recovery_host.as_ref().ok_or(Error::PermissionDenied)?;
+        super::native_recovery::begin(self, caller, request, host.clone())
     }
     /// Local owner capability only. Caller tokens and catalog references cannot
     /// construct it, unlock a Vault, or select a native helper over a transport.
