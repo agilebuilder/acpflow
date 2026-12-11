@@ -118,6 +118,7 @@ struct Custody {
 struct CleanupProgress {
     recovery: Arc<super::ColdRecovery>,
     step: CleanupStep,
+    plain: bool,
 }
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -704,6 +705,28 @@ pub(crate) fn abandon(pending: &Arc<Pending>) -> Result<Abandonment> {
             return Ok(Abandonment::NotAcquired);
         }
         body.attempt.as_mut().ok_or(Error::Corrupt)?.committed = true;
+        let plain = body.store.consistent_read(|store| {
+            let mut marked = false;
+            for id in &body.ids {
+                let flow = store.flow(id)?;
+                if flow.definition.plain_agent_custody.is_some() {
+                    marked = true;
+                } else if flow
+                    .definition
+                    .definition
+                    .nodes
+                    .iter()
+                    .any(|node| matches!(node, crate::definition::Node::Agent(_)))
+                    || !store.agent_launches(id)?.is_empty()
+                {
+                    // This outlet supports the declared Plain slice and the
+                    // genuine legacy no-Agent acquisition; never infer a native
+                    // closure from absence of a marker on an Agent workflow.
+                    return Err(Error::PermissionDenied);
+                }
+            }
+            Ok(marked)
+        })?;
         {
             let mut context = body
                 .store
@@ -724,6 +747,7 @@ pub(crate) fn abandon(pending: &Arc<Pending>) -> Result<Abandonment> {
         state.cleanup = Some(CleanupProgress {
             recovery,
             step: CleanupStep::Fence,
+            plain,
         });
         state.candidate.take();
     }
@@ -741,7 +765,9 @@ pub(crate) fn abandon(pending: &Arc<Pending>) -> Result<Abandonment> {
                 CleanupStep::Plain
             }
             CleanupStep::Plain => {
-                progress.recovery.recover_plain()?;
+                if progress.plain {
+                    progress.recovery.recover_plain()?;
+                }
                 CleanupStep::Finish
             }
             CleanupStep::Finish => {
@@ -852,3 +878,7 @@ pub(crate) fn confirm(
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../../tests/support/m3_acquisition_independent.rs"]
 mod independent;
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../../tests/support/m3_original_acquisition_custody_independent.rs"]
+mod original_custody_independent;
