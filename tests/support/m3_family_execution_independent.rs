@@ -342,9 +342,9 @@ impl Fixture {
             .nodes(root)
             .unwrap()
             .into_iter()
-            .find(|n| n.node_id == "compute")
-            .unwrap();
+            .find(|n| n.node_id == "compute");
         if success {
+            let code = code.unwrap();
             assert_eq!(code.status, NodeStatus::Succeeded);
             let l = s.code_ledger(&code.id).unwrap().unwrap();
             l.validate().unwrap();
@@ -357,7 +357,10 @@ impl Fixture {
             );
             assert!(l.sealed && l.owner.is_none() && l.episode.is_none() && l.reserved.is_empty());
         } else {
-            assert!(s.code_ledger(&code.id).unwrap().is_none());
+            // Cancellation during P need not instantiate downstream Code.
+            if let Some(code) = code {
+                assert!(s.code_ledger(&code.id).unwrap().is_none());
+            }
             assert!(!events.iter().any(|e| e.kind.starts_with("Code")));
         }
         assert!(

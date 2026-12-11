@@ -406,10 +406,29 @@ fn mixed_code_complete(
         })
         .ok_or(Error::Corrupt)?;
     let nodes = store.nodes(&flow.id)?;
-    let code = nodes
-        .iter()
-        .find(|n| n.node_id == logical.id)
-        .ok_or(Error::Corrupt)?;
+    let Some(code) = nodes.iter().find(|n| n.node_id == logical.id) else {
+        // Nodes are materialized on dispatch. An early family cancellation or
+        // failure may never reach Code; absence is not settlement of any work.
+        if !family
+            || !matches!(
+                flow.status,
+                crate::state::FlowStatus::Cancelled | crate::state::FlowStatus::Failed
+            )
+        {
+            return Err(Error::Corrupt);
+        }
+        let events = store.events(Some(&flow.id))?;
+        if events.iter().any(|event| {
+            event.kind.starts_with("Code")
+                || (event.kind.starts_with("AgentLaunch") && event.seq >= cutoff)
+        }) {
+            return Err(Error::Corrupt);
+        }
+        // Journal replay also requires the physical Code ledger set to equal
+        // the empty event-derived set; an absent node never hides a ledger.
+        crate::code::journal::verify(store, &flow.id, &events)?;
+        return crate::code::journal::cleanup_complete(&events, cutoff - 1);
+    };
     let mut q = sql(store.connection.prepare("SELECT c.node_instance_id,c.attempt,c.last_event_seq FROM code_runs c JOIN node_instances n ON n.id=c.node_instance_id WHERE n.flow_instance_id=?1"))?;
     let rows = sql(q.query_map([&flow.id], |r| {
         Ok((
