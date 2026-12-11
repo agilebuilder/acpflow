@@ -79,6 +79,227 @@ CHECKPOINT_INVENTORY_BACKFILLS = {
                 "sha256": "0fea0a8f7767bfb12bd0386588da4f70ba77de9385e7119f9da8438828a10d64"
             }
         }
+    },
+    "cf5938febfa896577ea543346f706b5e91e5b31b": {
+        "tree": "ea33cebbbe6193df1934ff7ac21d83369e1c393e",
+        "inventory_blob": "4d3b139f68263c5f15f7c1457c3d68cbe02f9eef",
+        "inventory_sha256": "e501fb0c4b79eae62097538d64dec8fd5d93ad56a1fe51344b82ef84673ab746",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "a394ef0eeaa31743b4cec2b40bdbf023ba7ff50d": {
+        "tree": "38f610f4148c34c466a24cf0d1760f8e813d75b5",
+        "inventory_blob": "14bed7545283e36d75484fe8944dbd73856d83f0",
+        "inventory_sha256": "2d500abdf1fb389be1553b1431a1127a2b8050bb5e9e247c17fb32dcf464a484",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "476829f43ab4ce693abd43a4f5b38344162fb7ff": {
+        "tree": "d31e706846ebb1a5366b98dfd76c3240d533f4b0",
+        "inventory_blob": "14bed7545283e36d75484fe8944dbd73856d83f0",
+        "inventory_sha256": "2d500abdf1fb389be1553b1431a1127a2b8050bb5e9e247c17fb32dcf464a484",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "28f278a92a75b98d0fb581dadfcd67658eb38813": {
+        "tree": "d8dd97cd84a527b5c7919e54e7ab3186b95ed9ff",
+        "inventory_blob": "14bed7545283e36d75484fe8944dbd73856d83f0",
+        "inventory_sha256": "2d500abdf1fb389be1553b1431a1127a2b8050bb5e9e247c17fb32dcf464a484",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "28467ac2fda5343aa8e6039d61a78bd77c2bb604": {
+        "tree": "02fd7f351d2f6a2604905423c91cf876d485c5a2",
+        "inventory_blob": "dd90af6313781662bf11b49ccde827e118612fe1",
+        "inventory_sha256": "6c9cf95da291fe7b106376d1092c035d2bd129247d7968bad6ec2f167633a37b",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "1ac8250c5a7056cad1d77da0f77b920dcfa6342b": {
+        "tree": "417995f8f89b37c2b7293aae0c3d8db698c196f3",
+        "inventory_blob": "dd90af6313781662bf11b49ccde827e118612fe1",
+        "inventory_sha256": "6c9cf95da291fe7b106376d1092c035d2bd129247d7968bad6ec2f167633a37b",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "8aebbbb4a7fc48516e2c2f49078785952abf3d53": {
+        "tree": "0bd46d7fcbebb71727212aa4a9515562fdbbb214",
+        "inventory_blob": "dd90af6313781662bf11b49ccde827e118612fe1",
+        "inventory_sha256": "6c9cf95da291fe7b106376d1092c035d2bd129247d7968bad6ec2f167633a37b",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "1e2f60483e7ccf08311801026fad05948e944534": {
+        "tree": "2253caa8be504a7fb4f14daed956e2a81f7b5ec9",
+        "inventory_blob": "dd90af6313781662bf11b49ccde827e118612fe1",
+        "inventory_sha256": "6c9cf95da291fe7b106376d1092c035d2bd129247d7968bad6ec2f167633a37b",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "53ee1b70c31ad0c14cde263ba341015bc133a922": {
+        "tree": "68cee78998a39578148ea67140dea4355b2de56f",
+        "inventory_blob": "dd90af6313781662bf11b49ccde827e118612fe1",
+        "inventory_sha256": "6c9cf95da291fe7b106376d1092c035d2bd129247d7968bad6ec2f167633a37b",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "b94359e403d1d247f1dc10147a654b884bcc9edc": {
+        "tree": "b170bc0f911aec903000d3938a310a2db82e913e",
+        "inventory_blob": "dd90af6313781662bf11b49ccde827e118612fe1",
+        "inventory_sha256": "6c9cf95da291fe7b106376d1092c035d2bd129247d7968bad6ec2f167633a37b",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "bf20bfce4db9a321fa45db11b7c03099d12ab9eb": {
+        "tree": "b05e890feedcb38e8e870394d3571e00e038a10c",
+        "inventory_blob": "dd90af6313781662bf11b49ccde827e118612fe1",
+        "inventory_sha256": "6c9cf95da291fe7b106376d1092c035d2bd129247d7968bad6ec2f167633a37b",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "60a4e8ac61d052668131ca694a6c59a947d78590": {
+        "tree": "904b1f3d572392f273e370f75c72b39d35783246",
+        "inventory_blob": "dd90af6313781662bf11b49ccde827e118612fe1",
+        "inventory_sha256": "6c9cf95da291fe7b106376d1092c035d2bd129247d7968bad6ec2f167633a37b",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "7ebc104fa43696a5b1dcf920b20f2f3160850f2c": {
+        "tree": "3dc95eb8ec0b27b186b78c29eb3929dcc549486f",
+        "inventory_blob": "dd90af6313781662bf11b49ccde827e118612fe1",
+        "inventory_sha256": "6c9cf95da291fe7b106376d1092c035d2bd129247d7968bad6ec2f167633a37b",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "4782471b425a29687b7d39211be4bf7036ab0764": {
+        "tree": "64a1ceaa6e59629fb07d5c5e67571d5e2d430914",
+        "inventory_blob": "dd90af6313781662bf11b49ccde827e118612fe1",
+        "inventory_sha256": "6c9cf95da291fe7b106376d1092c035d2bd129247d7968bad6ec2f167633a37b",
+        "additions": {
+            "src/agent_process/macos_files_independent_tests.rs": {
+                "mode": "100644",
+                "blob": "236c07d42436aba15b3b748a2d608806f098bf71",
+                "bytes": 3526,
+                "sha256": "8b4a840b1235b0c041f11d544eed1afc6e05bd72c45c09c0d6bc61a0b16064f3"
+            }
+        }
+    },
+    "fc01ba17666fbe8fc451e550fbeb836cee776c7c": {
+        "tree": "4a66a6b0596548d0778cf49b233b682a351b8bab",
+        "inventory_blob": "852b3d91725b3a28a4690750daa074dc463fb7df",
+        "inventory_sha256": "6896b726ccfac05bd8fd2fd74ed9a41927020ff52a81652271431d46b2566022",
+        "additions": {
+            "src/metering_population_checks.rs": {
+                "mode": "100644",
+                "blob": "e1204cd1313f76ce447baad37b732161588d6017",
+                "bytes": 3420,
+                "sha256": "f1cab112855da49df15c02e36f04bdd4897c2e2d7f6fec3899eef10e870a5b03"
+            }
+        }
+    },
+    "f2d7efafe4c37cacb0be0c05e14f5ef429dce890": {
+        "tree": "9d330d3b8e2fc6a5bf849d6459d7575cb209c70e",
+        "inventory_blob": "ad499686e9c781a8080fae5b8902585f5ec85b52",
+        "inventory_sha256": "798dc2dd63e49e19b653aaa01b05f7dad5a26fbfb53a47b9a7c1d92fada32ef1",
+        "additions": {
+            "tests/macos_system_exec.rs": {
+                "mode": "100644",
+                "blob": "90937621ab4e88d7588db6f8af4e88f5cbc70947",
+                "bytes": 666,
+                "sha256": "c5b9ae640ff22f90158f78cd4a0ae822e73966fd9df2aa3dc4a38a241f63c1bc"
+            }
+        }
+    },
+    "e96a9b2cab837af226d6fa4a6f83f6189798a006": {
+        "tree": "180222c299c4788e63d1a5ecd963c04965395698",
+        "inventory_blob": "ad499686e9c781a8080fae5b8902585f5ec85b52",
+        "inventory_sha256": "798dc2dd63e49e19b653aaa01b05f7dad5a26fbfb53a47b9a7c1d92fada32ef1",
+        "additions": {
+            "tests/macos_system_exec.rs": {
+                "mode": "100644",
+                "blob": "90937621ab4e88d7588db6f8af4e88f5cbc70947",
+                "bytes": 666,
+                "sha256": "c5b9ae640ff22f90158f78cd4a0ae822e73966fd9df2aa3dc4a38a241f63c1bc"
+            }
+        }
     }
 }
 
