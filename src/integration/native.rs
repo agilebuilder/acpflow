@@ -234,6 +234,9 @@ impl PlainAgentHost {
         worker: crate::code::integration_worker::IntegrationWorker,
     ) -> Result<Self> {
         worker.validate()?;
+        if worker.mode != crate::code::integration_worker::MODE {
+            return Err(Error::PermissionDenied);
+        }
         let mut host = Self::windows_selected(store, expected)?;
         host.worker = Some(worker);
         Ok(host)
@@ -253,7 +256,10 @@ impl PlainAgentHost {
 
 /// Pure frozen validation; creates no host, launch or cleanup authority.
 pub(crate) fn matches_plain_shape(frozen: &FrozenDefinition) -> Result<()> {
-    if frozen.integration_worker.is_some() {
+    if let Some(worker) = &frozen.integration_worker {
+        if worker.mode != crate::code::integration_worker::MODE {
+            return Err(Error::PermissionDenied);
+        }
         return crate::code::integration_worker::IntegrationWorker::validate_frozen(frozen);
     }
     let descriptor = frozen

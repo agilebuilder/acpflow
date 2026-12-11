@@ -8,6 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MODE: &str = "windows_plain_code_v1";
+/// Static private-family selection; never an execution or native capability.
+pub const FAMILY_MODE: &str = "windows_same_process_family_v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,7 +22,7 @@ pub struct IntegrationWorker {
 impl IntegrationWorker {
     pub fn validate(&self) -> Result<()> {
         if self.version != 1
-            || self.mode != MODE
+            || !matches!(self.mode.as_str(), MODE | FAMILY_MODE)
             || self.executor != super::EXECUTOR_VERSION
             || !self.asset.path.to_ascii_lowercase().ends_with(".exe")
         {
@@ -39,6 +41,9 @@ impl IntegrationWorker {
             return Ok(());
         };
         worker.validate()?;
+        if worker.mode == FAMILY_MODE {
+            return validate_family(frozen, worker);
+        }
         if frozen.code_executor.as_deref() != Some(worker.executor.as_str())
             || frozen.secret_bindings.is_some()
             || frozen.definition.loop_region.is_some()
@@ -114,6 +119,102 @@ impl IntegrationWorker {
     }
 }
 
+/// Narrow immutable root shape only. Actual hosts, membership and closure are
+/// authenticated separately; this never turns a marker into launch authority.
+fn validate_family(frozen: &FrozenDefinition, worker: &IntegrationWorker) -> Result<()> {
+    if frozen.code_executor.as_deref() != Some(worker.executor.as_str())
+        || frozen.definition.loop_region.is_some()
+    {
+        return Err(Error::Corrupt);
+    }
+    let descriptor = frozen.plain_agent_custody.as_ref().ok_or(Error::Corrupt)?;
+    descriptor.validate()?;
+    if descriptor.nodes.len() != 1
+        || descriptor.deployments.len() != 1
+        || descriptor
+            .deployments
+            .values()
+            .any(|value| !matches!(value, Deployment::WindowsJob { .. }))
+    {
+        return Err(Error::Corrupt);
+    }
+    let (mut plain, mut secret, mut code) = (None, None, None);
+    for node in &frozen.definition.nodes {
+        match node {
+            Node::Agent(agent)
+                if plain.is_none()
+                    && agent.secrets.is_empty()
+                    && agent.fan_out.is_some()
+                    && descriptor.nodes.contains_key(&agent.id)
+                    && !matches!(agent.permission, crate::definition::Permission::AutoApprove) =>
+            {
+                plain = Some(agent);
+            }
+            Node::Agent(agent)
+                if secret.is_none()
+                    && !agent.secrets.is_empty()
+                    && agent.fan_out.is_none()
+                    && !descriptor.nodes.contains_key(&agent.id)
+                    && !matches!(agent.permission, crate::definition::Permission::AutoApprove) =>
+            {
+                secret = Some(agent);
+            }
+            Node::Code(node) if code.is_none() && node.secrets.is_empty() => code = Some(node),
+            Node::Gate(_) | Node::Approval(_) => {}
+            _ => return Err(Error::Corrupt),
+        }
+    }
+    let (plain, secret, code) = (
+        plain.ok_or(Error::Corrupt)?,
+        secret.ok_or(Error::Corrupt)?,
+        code.ok_or(Error::Corrupt)?,
+    );
+    if code.input.source != format!("nodes.{}.output", secret.id)
+        || !dominates(frozen, &plain.id, &secret.id)?
+        || !dominates(frozen, &secret.id, &code.id)?
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+/// Removing the dominator must make the target unreachable from every original
+/// graph root. Runtime conditions never remove an edge from this static check.
+fn dominates(frozen: &FrozenDefinition, dominator: &str, target: &str) -> Result<bool> {
+    let mut incoming: BTreeMap<&str, usize> = frozen
+        .definition
+        .nodes
+        .iter()
+        .map(|node| (node.id(), 0))
+        .collect();
+    incoming.insert("start", 0);
+    incoming.insert("end", 0);
+    let mut next: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for edge in &frozen.definition.edges {
+        if !incoming.contains_key(edge.from.as_str()) {
+            return Err(Error::Corrupt);
+        }
+        *incoming.get_mut(edge.to.as_str()).ok_or(Error::Corrupt)? += 1;
+        next.entry(&edge.from).or_default().push(&edge.to);
+    }
+    let mut pending: Vec<&str> = incoming
+        .iter()
+        .filter_map(|(id, count)| (*count == 0).then_some(*id))
+        .collect();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if id == dominator || !seen.insert(id) {
+            continue;
+        }
+        if id == target {
+            return Ok(false);
+        }
+        pending.extend(next.get(id).into_iter().flatten().copied());
+    }
+    // Definition::validate independently checks reachability and acyclicity.
+    Ok(true)
+}
+
 pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<IntegrationWorker>, D::Error> {
@@ -126,3 +227,7 @@ pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         .map_err(|_| D::Error::custom("invalid integration worker metadata"))?;
     Ok(Some(value))
 }
+
+#[cfg(all(test, windows, feature = "integration"))]
+#[path = "../../tests/support/m3_family_metadata_independent.rs"]
+mod family_independent;

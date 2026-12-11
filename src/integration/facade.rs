@@ -552,6 +552,9 @@ impl Integration {
         worker: crate::code::integration_worker::IntegrationWorker,
     ) -> Result<Self> {
         worker.validate()?;
+        if worker.mode != crate::code::integration_worker::MODE {
+            return Err(Error::PermissionDenied);
+        }
         self = self.with_plain_agent_selection(selection)?;
         self.integration_worker = Some(worker);
         Ok(self)
