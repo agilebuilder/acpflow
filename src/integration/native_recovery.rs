@@ -270,3 +270,7 @@ pub(super) fn begin(
     }
     Ok(NativeRecovery { accepted })
 }
+
+#[cfg(all(test, windows))]
+#[path = "../../tests/support/m3_public_native_cleanup_independent.rs"]
+mod independent;
