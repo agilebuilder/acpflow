@@ -450,33 +450,47 @@ async fn independent_mcp_observer_real_prelaunch_and_started_without_ready_failu
             crate::agent_process::journal::lose_next_commit_observation();
         }
         client.call(3).await;
+        if started {
+            let initial = client.response(3).await;
+            let result = error_payload(&initial);
+            let operation = result["operationId"].as_str().unwrap().to_owned();
+            pending(&initial, &operation);
+            let flow = f.flow(&operation);
+            assert_ready_none_pending(&f, &operation, &flow);
+            let before = ready_none_snapshot(&f, &flow);
+            client.call(4).await;
+            pending(&client.response(4).await, &operation);
+            assert_eq!(ready_none_snapshot(&f, &flow), before);
+            assert_ready_none_pending(&f, &operation, &flow);
+            client.close().await;
+            let mut observer = Client::open(&f).await;
+            observer.call(3).await;
+            pending(&observer.response(3).await, &operation);
+            observer.close().await;
+            assert_eq!(ready_none_snapshot(&f, &flow), before);
+            assert_ready_none_pending(&f, &operation, &flow);
+            continue;
+        }
         let result = error_payload(&client.response(3).await);
         assert_eq!(result["code"], "operation_failed");
         let operation = result["operationId"].as_str().unwrap().to_owned();
         let flow = f.flow(&operation);
         assert_eq!(f.store().flow(&flow).unwrap().status, FlowStatus::Failed);
         let launches = f.store().agent_launches(&flow).unwrap();
-        if started {
-            assert_eq!(launches.len(), 1);
-            assert!(launches[0].closed && launches[0].ready.is_none() && !launches[0].authorized);
-            assert!(launches[0].purpose.is_some());
-            f.closed_detached(&operation);
-        } else {
-            assert!(launches.is_empty());
-            assert!(
-                f.store()
-                    .events(Some(&flow))
-                    .unwrap()
-                    .iter()
-                    .all(|event| event.kind != "AgentLaunchStarted")
-            );
-            assert_eq!(
-                crate::integration::controller_history::read(&f.store().connection, &operation)
-                    .unwrap()
-                    .phase,
-                crate::integration::facade::ControllerPhase::Detached
-            );
-        }
+        assert!(launches.is_empty());
+        assert!(
+            f.store()
+                .events(Some(&flow))
+                .unwrap()
+                .iter()
+                .all(|event| event.kind != "AgentLaunchStarted")
+        );
+        assert_eq!(
+            crate::integration::controller_history::read(&f.store().connection, &operation)
+                .unwrap()
+                .phase,
+            crate::integration::facade::ControllerPhase::Detached
+        );
         assert!(f.trace().is_empty(), "no ACP Runtime in either failed path");
         let before = f.events(&flow);
         client.call(4).await;
@@ -487,6 +501,104 @@ async fn independent_mcp_observer_real_prelaunch_and_started_without_ready_failu
         assert!(f.trace().is_empty());
         client.close().await;
     }
+}
+
+fn assert_ready_none_pending(f: &Fixture, operation: &str, flow: &str) {
+    let store = f.store();
+    store.verify_chain().unwrap();
+    assert!(!store.flow(flow).unwrap().status.terminal());
+    let node = store
+        .node(&crate::store::node_instance_id(flow, "worker"))
+        .unwrap();
+    assert_eq!(node.status, crate::state::NodeStatus::Running);
+    let launches = store.agent_launches(flow).unwrap();
+    assert_eq!(launches.len(), 1);
+    let launch = &launches[0];
+    assert!(launch.closed && launch.ready.is_none() && !launch.authorized && !launch.revoked);
+    let purpose = launch.purpose.as_ref().expect("real marked birth required");
+    purpose.validate().unwrap();
+    assert_eq!(purpose.operation_id, operation);
+    assert_eq!(purpose.root_flow_id, flow);
+    assert_eq!(purpose.birth_flow_id, flow);
+    assert_eq!(purpose.physical_node_id, node.id);
+    assert_eq!(purpose.attempt, node.attempt);
+    assert_eq!(purpose.controller_epoch, 1);
+    assert_eq!(launch.birth_node_id, node.id);
+    assert_eq!(launch.birth_attempt, node.attempt);
+    let request =
+        crate::integration::plain_history::request(&store.connection, purpose, &launch.nonce)
+            .unwrap();
+    assert_eq!(request.origin, *purpose);
+    assert_eq!(request.request_hash, launch.request_hash);
+    assert_eq!(
+        request.protocol,
+        crate::agent_process::plain_protocol::WINDOWS_PROTOCOL
+    );
+    let events = store.events(Some(flow)).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "AgentLaunchStarted")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "AgentLaunchClosed")
+            .count(),
+        1
+    );
+    let birth = events
+        .iter()
+        .find(|event| event.event_id == format!("agent:{}:AgentLaunchStarted", launch.nonce))
+        .unwrap();
+    let closed = events
+        .iter()
+        .find(|event| event.event_id == format!("agent:{}:AgentLaunchClosed", launch.nonce))
+        .unwrap();
+    assert!(birth.seq < closed.seq);
+    assert_eq!(closed.node_instance_id.as_deref(), Some(node.id.as_str()));
+    assert_eq!(closed.payload["agent_control"]["nonce"], launch.nonce);
+    assert!(closed.payload["agent_control"]["ready_hash"].is_null());
+    assert!(matches!(
+        closed.payload["agent_control"]["callbacks"].as_str(),
+        Some("scope" | "parent_exited")
+    ));
+    assert!(events.iter().all(|event| !matches!(
+        event.kind.as_str(),
+        "AgentLaunchOwned"
+            | "AgentLaunchAuthorized"
+            | "AgentLaunchRevoked"
+            | "SessionReady"
+            | "prompt_dispatch"
+    )));
+    let metering = store.metering_view(flow).unwrap();
+    assert!(metering.turns.is_empty());
+    assert_eq!(metering.flow_totals.turns, 0);
+    assert_eq!(metering.flow_totals.input_tokens.known_sum, 0);
+    assert_eq!(metering.flow_totals.output_tokens.known_sum, 0);
+    assert!(f.trace().is_empty());
+    f.closed_detached(operation);
+}
+
+fn ready_none_snapshot(f: &Fixture, flow: &str) -> String {
+    let store = f.store();
+    store
+        .consistent_read(|store| {
+            // Hash only fixed fixture state; a failed equality never logs Runtime
+            // configuration or credential material. Reads confer no native proof.
+            let bytes = serde_json::to_vec(&json!({
+                "events": store.events(Some(flow))?,
+                "flow": store.flow(flow)?,
+                "nodes": store.nodes(flow)?,
+                "launches": store.agent_launches(flow)?,
+                "metering": store.metering_view(flow)?,
+            }))
+            .map_err(|_| crate::Error::Corrupt)?;
+            Ok(crate::event::digest(&bytes))
+        })
+        .unwrap()
 }
 
 fn copy_observer(
