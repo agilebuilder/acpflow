@@ -12,16 +12,21 @@ fn name(entry: &CatalogEntry) -> Result<String> {
     Ok(format!("flow_{}", event::digest(identity.as_bytes())))
 }
 
-fn supported(bundle: &Bundle, forms: bool) -> bool {
-    (bundle.profile == "read_only_v1" || (forms && bundle.profile == "approval_v1"))
-        && bundle.definition.definition.nodes.iter().all(|node| {
-            matches!(
-                node,
-                crate::definition::Node::Code(_) | crate::definition::Node::Gate(_)
-            ) || (forms
-                && bundle.profile == "approval_v1"
-                && matches!(node, crate::definition::Node::Approval(_)))
-        })
+fn supported(api: &Integration, bundle: &Bundle, forms: bool) -> Result<bool> {
+    if bundle.definition.plain_agent_custody.is_some() {
+        return Ok(forms && api.plain_mcp_supported(bundle)?);
+    }
+    Ok(
+        (bundle.profile == "read_only_v1" || (forms && bundle.profile == "approval_v1"))
+            && bundle.definition.definition.nodes.iter().all(|node| {
+                matches!(
+                    node,
+                    crate::definition::Node::Code(_) | crate::definition::Node::Gate(_)
+                ) || (forms
+                    && bundle.profile == "approval_v1"
+                    && matches!(node, crate::definition::Node::Approval(_)))
+            }),
+    )
 }
 
 pub(super) fn success(operation: &str, flow: &str, outputs: Value) -> Result<Value> {
@@ -46,6 +51,9 @@ pub(super) fn terminal_result(
     caller: &Caller,
     operation: &str,
 ) -> Result<Option<Value>> {
+    if super::mcp_observation::marked(api, caller, operation)? {
+        return super::mcp_observation::completed(api, caller, operation);
+    }
     let snapshot = api.snapshot(caller, operation)?;
     if snapshot.operation.status == crate::state::FlowStatus::Succeeded {
         return success(
@@ -83,7 +91,7 @@ pub(crate) fn tools_for(
             let read = || -> Result<Option<Value>> {
             caller.check(&store.connection, Some((&entry.workflow, &entry.revision)))?;
             let bundle = Bundle::read(&store.connection, &entry.workflow, &entry.revision)?;
-            if !supported(&bundle,forms) { return Ok(None); }
+            if !supported(api,&bundle,forms)? { return Ok(None); }
             Ok(Some(json!({"name":name(entry)?,
                 "title":entry.workflow,
                 "inputSchema":super::mcp_schema::input(bundle.definition.input_schema.as_ref())?,
@@ -95,9 +103,116 @@ pub(crate) fn tools_for(
     })
 }
 
+/// A call owns either its unchanged legacy driver or an actual marked Owner.
+pub struct Driver {
+    pub operation_id: String,
+    pub flow_id: String,
+    kind: DriverKind,
+}
+enum DriverKind {
+    Legacy(LegacyDriver),
+    #[cfg(windows)]
+    Marked {
+        owner: Arc<super::marked_owner::Owner>,
+        stopped: bool,
+        preparation_failed: bool,
+    },
+}
+impl Driver {
+    fn legacy(driver: LegacyDriver) -> Self {
+        Self {
+            operation_id: driver.operation_id.clone(),
+            flow_id: driver.flow_id.clone(),
+            kind: DriverKind::Legacy(driver),
+        }
+    }
+    pub(crate) fn retains_lock(&self) -> bool {
+        match &self.kind {
+            DriverKind::Legacy(driver) => driver.retains_lock(),
+            #[cfg(windows)]
+            DriverKind::Marked { owner, .. } => !owner.released(),
+        }
+    }
+    pub(crate) fn needs_completed_observation(&self) -> bool {
+        match &self.kind {
+            DriverKind::Legacy(_) => false,
+            #[cfg(windows)]
+            DriverKind::Marked { .. } => true,
+        }
+    }
+    pub(crate) fn epoch(&self) -> u64 {
+        match &self.kind {
+            DriverKind::Legacy(driver) => driver.epoch(),
+            #[cfg(windows)]
+            DriverKind::Marked { owner, .. } => owner.control().authority.epoch,
+        }
+    }
+    /// Fence/request only. No confirmation or native completion is inferred.
+    pub(crate) fn request_stop(&self) {
+        match &self.kind {
+            DriverKind::Legacy(driver) => {
+                let _ = driver.control.quarantine();
+            }
+            #[cfg(windows)]
+            DriverKind::Marked { owner, .. } => owner.request_stop(),
+        }
+    }
+    pub async fn result(&mut self) -> Result<Value> {
+        match &mut self.kind {
+            DriverKind::Legacy(driver) => driver.result().await,
+            #[cfg(windows)]
+            DriverKind::Marked {
+                owner,
+                preparation_failed,
+                ..
+            } => {
+                if *preparation_failed {
+                    return Err(Error::Busy);
+                }
+                owner.wait().await
+            }
+        }
+    }
+    pub async fn stop(&mut self) -> Result<()> {
+        match &mut self.kind {
+            DriverKind::Legacy(driver) => driver.stop().await,
+            #[cfg(windows)]
+            DriverKind::Marked { owner, stopped, .. } => {
+                if owner.released() {
+                    return Ok(());
+                }
+                if *stopped {
+                    // Only a later explicit stop/lifetime-close confirms the
+                    // original obligation; never a read or first-stop retry.
+                    owner.confirm_cleanup().await?;
+                } else {
+                    *stopped = true;
+                    owner.request_stop();
+                }
+                let _business = owner.wait().await;
+                if owner.released() {
+                    Ok(())
+                } else {
+                    Err(Error::Busy)
+                }
+            }
+        }
+    }
+}
+impl Drop for Driver {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let DriverKind::Marked { owner, .. } = &self.kind {
+            owner.request_stop();
+        }
+        // Legacy's unchanged Drop runs with its field. Marked work remains in
+        // its original registry, independent of this dropped reply carrier.
+    }
+}
+
 /// An active transport call retains its Engine independently of its async task.
 /// Stop joins local work; it does not certify native closure or detach.
-pub struct Driver {
+struct LegacyDriver {
     pub operation_id: String,
     pub flow_id: String,
     control: super::control::Control,
@@ -106,7 +221,7 @@ pub struct Driver {
     joined: bool,
 }
 
-impl Driver {
+impl LegacyDriver {
     pub(crate) fn retains_lock(&self) -> bool {
         // Only the sealed owner releases this handle after its terminal
         // cleanup transaction. Poisoned/unknown custody must be retained.
@@ -139,7 +254,7 @@ impl Driver {
     }
 }
 
-impl Drop for Driver {
+impl Drop for LegacyDriver {
     fn drop(&mut self) {
         // The stdio owner must await stop on EOF/cancellation. This fallback
         // fences callbacks even if the owner itself unwinds.
@@ -159,21 +274,93 @@ pub fn start(
     arguments: &Value,
     worker: Option<&Path>,
 ) -> Result<Call> {
-    start_for(api, caller, catalog, tool, arguments, worker, None)
+    let (profile, request) = prepare(api, caller, catalog, tool, arguments, false)?;
+    let receipt = api.start(caller, &request)?;
+    launch(api, caller, receipt, profile, worker, None)
 }
 
-pub(crate) fn start_for(
+pub(crate) async fn start_for(
     api: &mut Integration,
     caller: &Caller,
     catalog: &[CatalogEntry],
     tool: &str,
     arguments: &Value,
     worker: Option<&Path>,
-    broker: Option<super::mcp_form::Broker>,
+    mut broker: Option<super::mcp_form::Broker>,
 ) -> Result<Call> {
+    if let Some(broker) = &broker
+        && (broker.caller.installation != caller.installation
+            || broker.caller.principal != caller.principal
+            || broker.caller.session != caller.session)
+    {
+        return Err(Error::PermissionDenied);
+    }
     let (profile, request) = prepare(api, caller, catalog, tool, arguments, broker.is_some())?;
+    let marked_broker = if profile == "interactive_v1" {
+        Some(broker.take().ok_or(Error::PermissionDenied)?)
+    } else {
+        None
+    };
     let receipt = api.start(caller, &request)?;
+    if let Some(broker) = marked_broker {
+        #[cfg(windows)]
+        {
+            // All accepted custody is registered synchronously before await.
+            match register_marked(api, caller, receipt, &broker)? {
+                Call::Ready(value) => return Ok(Call::Ready(value)),
+                Call::Running(mut driver) => {
+                    if let DriverKind::Marked {
+                        owner,
+                        preparation_failed,
+                        ..
+                    } = &mut driver.kind
+                    {
+                        *preparation_failed = owner.start_broker(broker).await.is_err();
+                    }
+                    return Ok(Call::Running(driver));
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = broker;
+            return Err(Error::PermissionDenied);
+        }
+    }
     launch(api, caller, receipt, profile, worker, broker)
+}
+
+#[cfg(windows)]
+fn register_marked(
+    api: &Integration,
+    caller: &Caller,
+    receipt: super::facade::StartReceipt,
+    broker: &super::mcp_form::Broker,
+) -> Result<Call> {
+    let operation_id = receipt.view.operation_id;
+    let flow_id = receipt.view.flow_id;
+    let Some(controller) = receipt.controller else {
+        return Ok(Call::Ready(
+            terminal_result(api, caller, &operation_id)?.unwrap_or(pending(&operation_id)?),
+        ));
+    };
+    // Register itself retains the original Controller before it can fail.
+    let owner = match super::marked_owner::Owner::register(controller, broker.caller.clone()) {
+        Ok(owner) => owner,
+        Err(_) => {
+            api.inspect(caller, &operation_id)?;
+            return Ok(Call::Ready(pending(&operation_id)?));
+        }
+    };
+    Ok(Call::Running(Driver {
+        operation_id,
+        flow_id,
+        kind: DriverKind::Marked {
+            owner,
+            stopped: false,
+            preparation_failed: false,
+        },
+    }))
 }
 
 fn prepare(
@@ -191,7 +378,7 @@ fn prepare(
     let profile = api.store.consistent_read(|store| {
         caller.check(&store.connection, Some((&entry.workflow, &entry.revision)))?;
         let bundle = Bundle::read(&store.connection, &entry.workflow, &entry.revision)?;
-        if !supported(&bundle, forms) {
+        if !supported(api, &bundle, forms)? {
             return Err(Error::PermissionDenied);
         }
         Ok(bundle.profile)
@@ -233,19 +420,9 @@ fn launch(
     broker: Option<super::mcp_form::Broker>,
 ) -> Result<Call> {
     let Some(mut controller) = receipt.controller else {
-        let snapshot = api.snapshot(caller, &receipt.view.operation_id)?;
         return Ok(Call::Ready(
-            if snapshot.operation.status == crate::state::FlowStatus::Succeeded {
-                success(
-                    &snapshot.operation.operation_id,
-                    &snapshot.operation.flow_id,
-                    snapshot.output.ok_or(Error::Corrupt)?.structured,
-                )?
-            } else if snapshot.operation.status.terminal() {
-                failure(&snapshot.operation.operation_id, "operation_failed")?
-            } else {
-                pending(&snapshot.operation.operation_id)?
-            },
+            terminal_result(api, caller, &receipt.view.operation_id)?
+                .unwrap_or(pending(&receipt.view.operation_id)?),
         ));
     };
     let control = controller.control();
@@ -263,14 +440,14 @@ fn launch(
         let operation_id = receipt.view.operation_id;
         let flow_id = receipt.view.flow_id;
         let task = tokio::spawn(super::mcp_form::drive(live, path, broker));
-        return Ok(Call::Running(Driver {
+        return Ok(Call::Running(Driver::legacy(LegacyDriver {
             operation_id,
             flow_id,
             control,
             engine,
             task,
             joined: false,
-        }));
+        })));
     }
     let engine = controller.make_engine(Arc::new(|_| Ok(())), worker)?;
     let driver_engine = engine.clone();
@@ -298,12 +475,12 @@ fn launch(
             }
         }
     });
-    Ok(Call::Running(Driver {
+    Ok(Call::Running(Driver::legacy(LegacyDriver {
         operation_id,
         flow_id,
         control,
         engine,
         task,
         joined: false,
-    }))
+    })))
 }

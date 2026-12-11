@@ -28,6 +28,14 @@ fn registry() -> &'static Mutex<Registry> {
     VALUE.get_or_init(Mutex::default)
 }
 
+/// Read-only conservative custody check. Absence is never closure evidence.
+pub(in crate::integration) fn unreleased(path: &Path, operation: &str) -> Result<bool> {
+    let all = registry().lock().map_err(|_| Error::Storage)?;
+    Ok(all.iter().any(|((database, id, _), entries)| {
+        database == path && id == operation && entries.iter().any(|owner| !owner.released())
+    }))
+}
+
 struct Fence {
     entry: Arc<()>,
     authority: Arc<super::guard::Authority>,

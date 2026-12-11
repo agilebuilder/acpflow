@@ -1,5 +1,9 @@
 # acpflow
 
+The explicit Windows plain-Agent MCP host entry is awaiting independent runtime
+qualification. Its narrow profile, protected setup and custody semantics are
+documented in the [MCP guide](docs/integration-mcp.md#explicit-windows-plain-agent-host).
+
 A Rust workflow engine for session-level ACP agents. Deterministic control belongs in the graph; agent reasoning belongs in the nodes. Apache-2.0.
 
 [简体中文](README.zh-CN.md)

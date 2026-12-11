@@ -4,6 +4,10 @@
 
 [English — primary documentation](README.md)
 
+Windows 本地 MCP 新增显式受保护宿主配置入口，仍待独立运行验收后用于部署。
+该入口仅支持单个非密钥 Agent 及可选审批／条件节点，不启用跨平台或冷恢复。
+用法与责任保留语义见 [MCP 指南](docs/integration-mcp.md#explicit-windows-plain-agent-host)。
+
 ## 当前状态
 
 M2 已按独立验收确认的配置矩阵关闭，当前仍是开发者预览；原生资格与限制见[验证范围](docs/verification.md)。外层画布、执行面板、管理台、调度器和企业审计独立于本 crate。候选验收不代表所有 Actions 运行或外部 Runtime 均已获资格，包发布仍保持关闭。

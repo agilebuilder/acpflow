@@ -520,6 +520,17 @@ impl Integration {
         self.plain_host = Some(Arc::new(host));
         Ok(self)
     }
+    pub(crate) fn plain_mcp_supported(&self, bundle: &Bundle) -> Result<bool> {
+        if bundle.profile != "interactive_v1" || bundle.definition.plain_agent_custody.is_none() {
+            return Ok(false);
+        }
+        let Some(host) = &self.plain_host else {
+            return Ok(false);
+        };
+        host.matches_store(&self.store)?;
+        host.matches_definition(&bundle.definition)?;
+        Ok(true)
+    }
     #[cfg(all(test, windows))]
     pub(crate) fn with_plain_agent_host_checkpoint(
         self,

@@ -1,0 +1,132 @@
+//! Read completed marked operations without acquiring execution or cleanup rights.
+use super::facade::{Caller, Integration};
+use crate::{Error, Result};
+use serde_json::Value;
+
+pub(super) fn marked(api: &Integration, caller: &Caller, operation: &str) -> Result<bool> {
+    api.store.consistent_read(|store| {
+        caller.check(&store.connection, None)?;
+        let view = super::facade::read_view(&store.connection, caller, operation)?;
+        caller.check(&store.connection, Some((&view.workflow, &view.revision)))?;
+        Ok(store
+            .flow(&view.flow_id)?
+            .definition
+            .plain_agent_custody
+            .is_some())
+    })
+}
+
+#[cfg(not(windows))]
+pub(super) fn completed(_: &Integration, _: &Caller, _: &str) -> Result<Option<Value>> {
+    Err(Error::PermissionDenied)
+}
+
+#[cfg(windows)]
+pub(super) fn completed(
+    api: &Integration,
+    caller: &Caller,
+    operation: &str,
+) -> Result<Option<Value>> {
+    use super::facade::{Bundle, ControllerPhase};
+    use crate::{
+        agent_process::plain_protocol,
+        state::{FlowStatus, NodeStatus},
+        store::{self, Store, sql},
+    };
+
+    // Authenticate before disclosing registry/lock state. These preliminary
+    // reads are never used as completion evidence below.
+    api.inspect(caller, operation)?;
+    let path = api.store.database_path();
+    if super::marked_owner::unreleased(path, operation)? {
+        return Ok(None);
+    }
+    let _lock = match Store::maintenance_lock(path, operation) {
+        Ok(lock) => lock,
+        Err(Error::Busy) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if super::marked_owner::unreleased(path, operation)? {
+        return Ok(None);
+    }
+    api.store.consistent_read(|store| {
+        // snapshot authenticates recovery, admission, current scope and sealed
+        // output in this same transaction. Keep the real driver lock until the
+        // final result has been copied out of the transaction.
+        let snapshot = api.snapshot(caller, operation)?;
+        let view = &snapshot.operation;
+        let history = super::controller_history::read(&store.connection, operation)?;
+        if view.controller_phase != ControllerPhase::Detached
+            || history.phase != ControllerPhase::Detached
+            || history.epoch != view.controller_epoch
+            || !view.status.terminal()
+        { return Ok(None); }
+        let flow = store.flow(&view.flow_id)?;
+        let bundle = Bundle::read(&store.connection, &view.workflow, &view.revision)?;
+        if bundle.profile != "interactive_v1"
+            || bundle.workspace != flow.workspace
+            || crate::event::canonical_encode(&bundle.definition)? != crate::event::canonical_encode(&flow.definition)?
+            || super::guard::version(&store.connection)? != 2
+            || !store.descendant_flows(&flow.id)?.is_empty()
+        { return Err(Error::PermissionDenied); }
+        super::native::matches_plain_shape(&flow.definition)?;
+        crate::agent_process::plain_bindings::validate_scope(&flow.definition, &flow.workspace)?;
+        let obligations: bool = sql(store.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM code_runs c JOIN node_instances n ON n.id=c.node_instance_id WHERE n.flow_instance_id=?1) OR EXISTS(SELECT 1 FROM secret_pins WHERE flow_instance_id=?1)",
+            [&flow.id], |row| row.get(0)))?;
+        if obligations { return Err(Error::PermissionDenied); }
+        let closed = store::find_event(&store.connection, &format!("{}:controller-closed:{}", flow.id, history.epoch))?
+            .ok_or(Error::Corrupt)?;
+        if closed.kind != "IntegrationDriverDetached" || closed.node_instance_id.is_some()
+            || closed.payload["operation_id"].as_str() != Some(operation)
+            || closed.payload["controller_epoch"].as_u64() != Some(history.epoch)
+        { return Err(Error::Corrupt); }
+        // controller_history checks the historical session against the current
+        // projection. A newly authenticated observer may use another session.
+        let projected_session: String = sql(store.connection.query_row(
+            "SELECT session_id FROM integration_controllers WHERE operation_id=?1", [operation], |row| row.get(0)))?;
+        if projected_session != history.session { return Err(Error::Corrupt); }
+        let launches = store.agent_launches(&flow.id)?;
+        for launch in &launches {
+            let purpose = launch.purpose.as_ref().ok_or(Error::Corrupt)?;
+            let node = store.node(&launch.birth_node_id)?;
+            if purpose.operation_id != operation || purpose.root_flow_id != flow.id
+                || purpose.birth_flow_id != flow.id || purpose.physical_node_id != node.id
+                || node.flow_instance_id != flow.id || launch.birth_attempt != purpose.attempt
+                || purpose.attempt > node.attempt || purpose.controller_epoch > history.epoch
+            { return Err(Error::Corrupt); }
+            let request = super::plain_history::request(&store.connection, purpose, &launch.nonce)?;
+            if request.request_hash != launch.request_hash || request.protocol != plain_protocol::WINDOWS_PROTOCOL
+                || launch.revoked { return Err(Error::Corrupt); }
+            if !launch.closed { return Ok(None); }
+            // A failed pre-Ready launch can legitimately close. Its typed Close
+            // event/journal, not a fabricated Ready, authenticates retirement.
+            if let Some(ready) = &launch.ready {
+                let ready = ready.plain()?;
+                if ready.protocol != plain_protocol::WINDOWS_PROTOCOL || ready.nonce != launch.nonce
+                    || ready.purpose != *purpose { return Err(Error::Corrupt); }
+            }
+            let event = store::find_event(&store.connection, &format!("agent:{}:AgentLaunchClosed", launch.nonce))?
+                .ok_or(Error::Corrupt)?;
+            if event.kind != "AgentLaunchClosed" || event.seq >= closed.seq
+                || event.flow_instance_id != flow.id || event.node_instance_id.as_deref() != Some(node.id.as_str())
+            { return Err(Error::Corrupt); }
+        }
+        // Recovery validates real node transitions and frozen admission; journal
+        // replay covers every Started record. Under Starting-before-spawn, an
+        // Agent never dispatched (skipped/cancelled/prelaunch failed) has no
+        // native responsibility. Never accept an unexplained successful Agent.
+        for node in store.nodes(&flow.id)? {
+            if flow.definition.definition.nodes.iter().any(|definition|
+                matches!(definition, crate::definition::Node::Agent(agent) if agent.id == node.node_id))
+                && !launches.iter().any(|launch| launch.birth_node_id == node.id)
+                && !matches!(node.status, NodeStatus::Skipped | NodeStatus::Cancelled | NodeStatus::Failed | NodeStatus::Pending)
+            { return Err(Error::Corrupt); }
+        }
+        if view.status == FlowStatus::Succeeded {
+            super::mcp::success(operation, &flow.id, snapshot.output.ok_or(Error::Corrupt)?.structured).map(Some)
+        } else {
+            super::mcp::failure(operation, "operation_failed").map(Some)
+        }
+    })
+}

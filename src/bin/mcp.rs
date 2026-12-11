@@ -2,17 +2,38 @@
 #[tokio::main]
 async fn main() {
     let mut args = std::env::args_os().skip(1);
-    let path = match (args.next(), args.next(), args.next()) {
-        (Some(flag), Some(path), None) if flag == "--profile" => std::path::PathBuf::from(path),
-        _ => {
+    let mut profile = None;
+    let mut host = None;
+    while let Some(flag) = args.next() {
+        let slot = if flag == "--profile" && profile.is_none() {
+            &mut profile
+        } else if flag == "--plain-agent-host" && host.is_none() {
+            &mut host
+        } else {
             eprintln!("mcp_profile_required");
             std::process::exit(2);
-        }
-    };
-    if acpflow::integration::mcp_stdio::run(&path, tokio::io::stdin(), tokio::io::stdout())
+        };
+        *slot = Some(std::path::PathBuf::from(args.next().unwrap_or_else(|| {
+            eprintln!("mcp_profile_required");
+            std::process::exit(2);
+        })));
+    }
+    let path = profile.unwrap_or_else(|| {
+        eprintln!("mcp_profile_required");
+        std::process::exit(2);
+    });
+    let result = if let Some(host) = host {
+        acpflow::integration::mcp_stdio::run_with_plain_host(
+            &path,
+            &host,
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+        )
         .await
-        .is_err()
-    {
+    } else {
+        acpflow::integration::mcp_stdio::run(&path, tokio::io::stdin(), tokio::io::stdout()).await
+    };
+    if result.is_err() {
         eprintln!("mcp_transport_refused");
         std::process::exit(2);
     }

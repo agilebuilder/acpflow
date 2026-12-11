@@ -1,4 +1,4 @@
-# MCP stdio Code tools
+# MCP stdio tools
 
 For a standalone Node CLI consumer with discovery, explicit form decisions,
 schema/output/error examples and call interruption, see the
@@ -46,7 +46,8 @@ If even a fixed error plus the caller's original opaque request ID cannot fit
 the response cap, the carrier closes and runs its owner-stop path. It does not
 truncate the ID or emit an oversized error frame.
 
-This is a limited Code transport checkpoint. Other interactive profiles, Agent native recovery, complete detach/attach and
+The profile-only entry remains a limited Code/approval transport. The explicit
+Windows host entry below is separate and narrowly scoped. Other interactive profiles, Agent native recovery, complete detach/attach and
 their qualification matrix remain mandatory M3 work. No task execution, sampling, URL elicitation,
 remote MCP or broader profile capability is advertised. The timer and interruption
 paths exist; this document does not claim that their full M3 acceptance evidence
@@ -102,3 +103,40 @@ cleanup; it is not rewritten into a fabricated response to its server ID.
 
 See the [pinned elicitation specification](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)
 and [version negotiation](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle).
+
+## Explicit Windows plain-Agent host
+
+This local entry requires independent runtime qualification before deployment.
+It does not enable Linux/macOS or cold recovery. It accepts exactly one non-secret
+marked Agent, with optional Gate/Approval nodes; Code, secrets, AutoApprove,
+fan-out and loop regions are refused. Keep protected files in a dedicated
+owner-only directory outside the repository and Runtime workspace.
+
+The database must already have explicit integration-question schema11 and guard2
+setup. This entry never creates, migrates or upgrades it. With absolute paths and
+an explicitly selected trusted Windows launcher, provision a new frozen catalog:
+
+```text
+acpflow-acp plain-host --db ABS_DB --node AGENT_NODE --launcher ABS_LAUNCHER --out ABS_HOST
+acpflow-acp init --profile ABS_PROFILE --db ABS_DB --definition ABS_DEFINITION --workspace ABS_WORKSPACE --workflow WORKFLOW --interaction general_input --questions ABS_QUESTION_POLICY --plain-agent-host ABS_HOST
+acpflow-mcp --profile ABS_PROFILE --plain-agent-host ABS_HOST
+```
+
+The declaration binds the database installation, Agent role and exact launcher
+bytes. Both protected files are required. The unchanged v1 profile alone grants
+no native host capability. A replacement launcher needs a new declaration,
+frozen revision and profile; it cannot widen a running host. Actual dispatch
+still validates the native launcher and Ready handshake.
+
+The client must negotiate form elicitation. Declared questions additionally
+require the inner Runtime's question-replay support. Missing replay refuses the
+question channel while ordinary non-question Agent output remains legal. Late
+or unknown form replies never authorize another interaction.
+
+Marked output requires authenticated terminal history, all native launch closure,
+current Detached history and released original custody. Logical success remains
+pending when native or commit confirmation is unknown. Reading/replaying a key
+never performs cleanup or starts a Runtime. Cancellation fences the call without
+durably cancelling its business flow. Lifetime close requests stop for all retained
+owners within one shared 30-second observation window; uncertain responsibility
+stays retained. Process death alone grants no Detached or attach guarantee.

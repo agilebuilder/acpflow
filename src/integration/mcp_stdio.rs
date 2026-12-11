@@ -9,6 +9,10 @@ const MAX_BYTES: usize = 1024 * 1024;
 const VERSION: &str = "2025-11-25";
 const MAX_CUSTODY: usize = 8;
 
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "mcp_marked_uncertainty_independent.rs"]
+mod mcp_marked_uncertainty_independent;
+
 fn retain(retired: &mut Vec<mcp::Driver>, driver: mcp::Driver) {
     if driver.retains_lock() {
         // There is only one active driver. Admission below reserves the next
@@ -112,10 +116,33 @@ async fn send(output: &mut (impl AsyncWrite + Unpin), response: Value) -> Result
 pub async fn run(
     profile: &Path,
     input: impl AsyncRead + Unpin + Send + 'static,
-    mut output: impl AsyncWrite + Unpin,
+    output: impl AsyncWrite + Unpin,
 ) -> Result<()> {
     let profile = LaunchProfile::open(profile)?;
-    let (mut api, caller) = profile.connect()?;
+    let (api, caller) = profile.connect()?;
+    serve(profile, api, caller, input, output).await
+}
+
+/// Explicit local host declaration. No capable Integration or Controller leaves
+/// this whole-transport entry point; the v1 profile alone grants no native host.
+pub async fn run_with_plain_host(
+    profile: &Path,
+    host: &Path,
+    input: impl AsyncRead + Unpin + Send + 'static,
+    output: impl AsyncWrite + Unpin,
+) -> Result<()> {
+    let (profile, host) = LaunchProfile::open_with_plain_host(profile, host)?;
+    let (api, caller) = profile.connect_with_plain_host(&host)?;
+    serve(profile, api, caller, input, output).await
+}
+
+async fn serve(
+    profile: LaunchProfile,
+    mut api: super::facade::Integration,
+    caller: super::facade::Caller,
+    input: impl AsyncRead + Unpin + Send + 'static,
+    mut output: impl AsyncWrite + Unpin,
+) -> Result<()> {
     let caller = Arc::new(caller);
     let (prompts, mut prompt_receive) = tokio::sync::mpsc::channel::<super::mcp_form::Prompt>(1);
     let mut pending_form: Option<(String, tokio::sync::oneshot::Sender<Value>)> = None;
@@ -167,6 +194,7 @@ pub async fn run(
                     pending_form=None;
                     let (id, mut driver) = active.take().ok_or(Error::Corrupt)?;
                     let operation=driver.operation_id.clone();
+                    let observe=driver.needs_completed_observation();
                     if result.is_err() || driver.retains_lock() {
                         let _ = tokio::time::timeout(Duration::from_secs(30),driver.stop()).await;
                     }
@@ -175,6 +203,11 @@ pub async fn run(
                         return Err(Error::PermissionDenied);
                     }
                     let response = match result {
+                        _ if observe => {
+                            let result=mcp::terminal_result(&api,&caller,&operation)?
+                                .unwrap_or(mcp::pending(&operation)?);
+                            json!({"jsonrpc":"2.0","id":id,"result":result})
+                        }
                         Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                         Err(_) => {
                             let result=mcp::terminal_result(&api,&caller,&operation)?
@@ -260,7 +293,7 @@ pub async fn run(
                             }
                             let broker=forms.then(||super::mcp_form::Broker {caller:caller.clone(),prompts:prompts.clone()});
                             match mcp::start_for(&mut api,&caller,profile.catalog(),request["params"]["name"].as_str().unwrap_or(""),
-                                &request["params"]["arguments"],profile.worker(),broker) {
+                                &request["params"]["arguments"],profile.worker(),broker).await {
                                 Ok(mcp::Call::Ready(result)) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                                 Ok(mcp::Call::Running(driver)) => {
                                     active_params = call_identity(&request["params"]);
@@ -286,8 +319,19 @@ pub async fn run(
     }.await;
     reader.abort();
     let _ = reader.await;
-    if let Some((_, mut driver)) = active {
-        let _ = tokio::time::timeout(Duration::from_secs(30), driver.stop()).await;
+    if let Some((_, driver)) = active {
+        retired.push(driver);
     }
+    // Fence every incurred owner synchronously, then make exactly one explicit
+    // close attempt per owner within one shared deadline. Unknown native/commit
+    // responsibility stays in its original registry after this carrier drops.
+    for driver in &retired {
+        driver.request_stop();
+    }
+    let _ = tokio::time::timeout(
+        Duration::from_secs(30),
+        futures_util::future::join_all(retired.iter_mut().map(mcp::Driver::stop)),
+    )
+    .await;
     outcome
 }
