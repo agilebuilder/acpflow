@@ -191,3 +191,7 @@ pub(super) fn begin(
     map.insert(key, accepted.clone());
     Ok(NativeRecovery { accepted })
 }
+
+#[cfg(all(test, windows))]
+#[path = "../../tests/support/m3_public_native_cleanup_independent.rs"]
+mod independent;
