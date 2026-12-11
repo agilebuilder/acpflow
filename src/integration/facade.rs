@@ -90,9 +90,15 @@ impl Bundle {
         self.loaded_checked(false)
     }
     fn loaded_checked(&self, family_checkpoint: bool) -> Result<LoadedDefinition> {
-        // This flag only relaxes static family shape in the private test path.
-        // Public catalog reads and all public Start paths always pass false.
-        let family_checkpoint = family_checkpoint && self.definition.plain_agent_custody.is_some();
+        // A known family marker enables static catalog validation only. Actual
+        // execution still requires its separate positive owner capability.
+        let family_checkpoint = (family_checkpoint
+            && self.definition.plain_agent_custody.is_some())
+            || self
+                .definition
+                .integration_worker
+                .as_ref()
+                .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE);
         let loaded = LoadedDefinition::from_frozen(self.definition.clone())?;
         if self.definition.integration_worker.is_some() && self.profile != "interactive_v1" {
             return Err(Error::PermissionDenied);
@@ -502,6 +508,7 @@ pub struct Integration {
     plain_host: Option<Arc<super::native::PlainAgentHost>>,
     plain_selection: Option<Arc<super::native::PlainAgentSelection>>,
     integration_worker: Option<crate::code::integration_worker::IntegrationWorker>,
+    family_setup: Option<Arc<super::family_setup::FamilySetup>>,
 }
 impl Integration {
     pub fn setup(mut store: Store) -> Result<Self> {
@@ -512,6 +519,7 @@ impl Integration {
             plain_host: None,
             plain_selection: None,
             integration_worker: None,
+            family_setup: None,
         })
     }
     pub fn open(path: &Path) -> Result<Self> {
@@ -523,11 +531,15 @@ impl Integration {
             plain_host: None,
             plain_selection: None,
             integration_worker: None,
+            family_setup: None,
         })
     }
     /// Local owner capability only. Caller tokens and catalog references cannot
     /// construct it, unlock a Vault, or select a native helper over a transport.
     pub fn with_secret_agent_host(mut self, host: super::native::SecretAgentHost) -> Result<Self> {
+        if self.family_setup.is_some() {
+            return Err(Error::PermissionDenied);
+        }
         host.matches(self.store.database_path())?;
         if guard::version(&self.store.connection)? != 2 {
             return Err(Error::PermissionDenied);
@@ -540,10 +552,38 @@ impl Integration {
         mut self,
         selection: super::native::PlainAgentSelection,
     ) -> Result<Self> {
+        if self.family_setup.is_some() {
+            return Err(Error::PermissionDenied);
+        }
         if guard::version(&self.store.connection)? != 2 {
             return Err(Error::PermissionDenied);
         }
         self.plain_selection = Some(Arc::new(selection));
+        Ok(self)
+    }
+    /// Trusted local-owner catalog setup only. It never unlocks a Vault or
+    /// accepts configuration from RPC. Family Start remains unavailable until
+    /// the whole-family custody/cleanup gate is implemented and qualified.
+    pub fn with_same_process_family_setup(
+        mut self,
+        plain: super::native::PlainAgentSelection,
+        secrets: super::native::SecretAgentHost,
+        worker: crate::code::integration_worker::IntegrationWorker,
+    ) -> Result<Self> {
+        if self.family_setup.is_some()
+            || self.native_host.is_some()
+            || self.plain_host.is_some()
+            || self.plain_selection.is_some()
+            || self.integration_worker.is_some()
+        {
+            return Err(Error::PermissionDenied);
+        }
+        self.family_setup = Some(Arc::new(super::family_setup::FamilySetup::new(
+            &self.store,
+            plain,
+            secrets,
+            worker,
+        )?));
         Ok(self)
     }
     pub(crate) fn with_plain_code_selection(
@@ -564,6 +604,9 @@ impl Integration {
         mut self,
         host: super::native::PlainAgentHost,
     ) -> Result<Self> {
+        if self.family_setup.is_some() {
+            return Err(Error::PermissionDenied);
+        }
         host.matches_store(&self.store)?;
         self.plain_host = Some(Arc::new(host));
         Ok(self)
@@ -593,7 +636,19 @@ impl Integration {
         &self,
         frozen: &FrozenDefinition,
         profile: &str,
+        workspace: &Path,
     ) -> Result<Option<Arc<super::native::SecretAgentHost>>> {
+        if frozen
+            .integration_worker
+            .as_ref()
+            .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE)
+        {
+            let setup = self.family_setup.as_ref().ok_or(Error::PermissionDenied)?;
+            setup.matches_root(&self.store, frozen, workspace)?;
+            // Registration is not a grant to use the old root-only Owner/Q/D.
+            // B must supply the real full-family producer before lifting this.
+            return Err(Error::PermissionDenied);
+        }
         // Only the installation-bound local capability enables this private
         // shape. Recognition never permits fallback to the old host pool.
         if frozen.plain_agent_custody.is_some() {
@@ -740,7 +795,9 @@ impl Integration {
             ..ExecutionPolicy::default()
         });
         let workspace = workspace.canonicalize().map_err(|_| Error::Workspace)?;
-        if let Some(selection) = &self.plain_selection {
+        if let Some(setup) = &self.family_setup {
+            setup.freeze(&self.store, &mut frozen, &workspace)?;
+        } else if let Some(selection) = &self.plain_selection {
             selection.freeze(&mut frozen, &workspace)?;
             frozen.integration_worker = self.integration_worker.clone();
         }
@@ -761,14 +818,26 @@ impl Integration {
                 .matches(self.store.database_path())?;
         }
         if bundle.definition.plain_agent_custody.is_none() {
-            self.native_owner(&bundle.definition, &bundle.profile)?;
+            self.native_owner(&bundle.definition, &bundle.profile, &bundle.workspace)?;
         }
         if !bundle.workspace.is_dir() {
             return Err(Error::Workspace);
         }
         let revision = bundle.revision()?;
         if bundle.definition.integration_worker.is_some() {
-            super::native::matches_plain_shape(&bundle.definition)?;
+            if bundle
+                .definition
+                .integration_worker
+                .as_ref()
+                .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE)
+            {
+                self.family_setup
+                    .as_ref()
+                    .ok_or(Error::PermissionDenied)?
+                    .matches_root(&self.store, &bundle.definition, &bundle.workspace)?;
+            } else {
+                super::native::matches_plain_shape(&bundle.definition)?;
+            }
             let ids = {
                 let mut q = sql(self.store.connection.prepare(
                     "SELECT operation_id FROM integration_operations ORDER BY operation_id",
@@ -1028,7 +1097,8 @@ impl Integration {
                 controller: None,
             });
         }
-        let native_host = self.native_owner(&bundle.definition, &bundle.profile)?;
+        let native_host =
+            self.native_owner(&bundle.definition, &bundle.profile, &bundle.workspace)?;
         #[cfg(windows)]
         let worker_pin = bundle
             .definition
