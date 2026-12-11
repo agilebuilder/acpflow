@@ -2,7 +2,6 @@
 //!
 //! Request types alone do not enable dispatch, migration or controller recovery.
 pub mod acp;
-#[cfg(windows)]
 mod acp_native;
 pub(crate) mod admission;
 pub(crate) mod birth;

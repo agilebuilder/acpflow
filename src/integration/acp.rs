@@ -432,34 +432,23 @@ fn start_publisher(session: &Arc<Session>, sink: EventSink) -> Result<(), Error>
 }
 fn bundle(session: &Session) -> Result<ConversationLoad, Error> {
     let api = session.api.lock().map_err(unavailable)?;
-    #[cfg(windows)]
-    if session.native {
-        let ids = api
-            .conversation_operations(&session.caller, &session.conversation)
-            .map_err(start_error)?
-            .into_iter()
-            .map(|op| op.operation_id)
-            .collect::<Vec<_>>();
-        return super::acp_native::read(
-            &api,
-            &session.caller,
-            &ids,
-            Some(&session.conversation),
-            |released| {
-                Ok(
-                    api.conversation_load_released(
-                        &session.caller,
-                        &session.conversation,
-                        released,
-                    ),
-                )
-            },
-        )
+    let ids = api
+        .conversation_operations(&session.caller, &session.conversation)
         .map_err(start_error)?
-        .map_err(conversation_error);
-    }
-    api.conversation_load(&session.caller, &session.conversation)
-        .map_err(conversation_error)
+        .into_iter()
+        .map(|operation| operation.operation_id)
+        .collect::<Vec<_>>();
+    super::acp_native::read(
+        &api,
+        &session.caller,
+        &ids,
+        Some(&session.conversation),
+        |visible| {
+            Ok(api.conversation_load_released(&session.caller, &session.conversation, visible))
+        },
+    )
+    .map_err(start_error)?
+    .map_err(conversation_error)
 }
 
 fn preflight_view(sid: &SessionId, view: &Value) -> Result<(), Error> {
@@ -925,77 +914,60 @@ async fn read_events(adapter: &Adapter, request: ExtRequest) -> Result<Value, Er
         }
         let session = adapter.session(&query.session_id)?;
         let api = session.api.lock().map_err(unavailable)?;
-        #[cfg(windows)]
-        if session.native {
-            let context = api
-                .operation_conversation(&session.caller, &query.operation_id)
-                .and_then(|id| {
-                    id.map(|id| api.load_conversation(&session.caller, &id))
-                        .transpose()
-                })
-                .map_err(start_error)?;
-            let operations = if let Some(context) = &context {
-                api.conversation_operations(&session.caller, context)
-                    .map_err(start_error)?
-                    .into_iter()
-                    .map(|op| op.operation_id)
-                    .collect::<Vec<_>>()
-            } else {
-                vec![query.operation_id.clone()]
-            };
-            super::acp_native::read(
-                &api,
-                &session.caller,
-                &operations,
-                context.as_ref(),
-                |released| {
-                    let closed = released.contains(&query.operation_id);
-                    let barrier = if closed {
-                        None
-                    } else {
-                        super::acp_native::barrier(&api, &session.caller, &query.operation_id)?
-                    };
-                    let floor = if let Some(context) = &context {
-                        let load = api
-                            .conversation_load_released(&session.caller, context, released)
-                            .map_err(|cause| match cause {
-                                ConversationError::Source(error) => error,
-                                _ => crate::Error::Corrupt,
-                            })?;
-                        load.history
-                            .excluded_through
-                            .get(&query.operation_id)
-                            .map_or(Ok(0), |value| {
-                                value.parse::<i64>().map_err(|_| crate::Error::Corrupt)
-                            })?
-                    } else {
-                        0
-                    };
-                    Ok(api.events_released(
-                        &session.caller,
-                        &query.operation_id,
-                        query.after.as_deref(),
-                        query.limit,
-                        (barrier, floor, closed),
-                    ))
-                },
-            )
-            .map_err(start_error)?
+        let context = api
+            .operation_conversation(&session.caller, &query.operation_id)
+            .and_then(|id| {
+                id.map(|id| api.load_conversation(&session.caller, &id))
+                    .transpose()
+            })
+            .map_err(start_error)?;
+        let operations = if let Some(context) = &context {
+            api.conversation_operations(&session.caller, context)
+                .map_err(start_error)?
+                .into_iter()
+                .map(|op| op.operation_id)
+                .collect::<Vec<_>>()
         } else {
-            api.events(
-                &session.caller,
-                &query.operation_id,
-                query.after.as_deref(),
-                query.limit,
-            )
-        }
-        #[cfg(not(windows))]
-        api.events(
+            vec![query.operation_id.clone()]
+        };
+        super::acp_native::read(
+            &api,
             &session.caller,
-            &query.operation_id,
-            query.after.as_deref(),
-            query.limit,
+            &operations,
+            context.as_ref(),
+            |released| {
+                let closed = released.contains(&query.operation_id);
+                let barrier = if closed {
+                    None
+                } else {
+                    super::acp_native::barrier(&api, &session.caller, &query.operation_id)?
+                };
+                let floor = if let Some(context) = &context {
+                    let load = api
+                        .conversation_load_released(&session.caller, context, released)
+                        .map_err(|cause| match cause {
+                            ConversationError::Source(error) => error,
+                            _ => crate::Error::Corrupt,
+                        })?;
+                    load.history
+                        .excluded_through
+                        .get(&query.operation_id)
+                        .map_or(Ok(0), |value| {
+                            value.parse::<i64>().map_err(|_| crate::Error::Corrupt)
+                        })?
+                } else {
+                    0
+                };
+                Ok(api.events_released(
+                    &session.caller,
+                    &query.operation_id,
+                    query.after.as_deref(),
+                    query.limit,
+                    (barrier, floor, closed),
+                ))
+            },
         )
+        .map_err(start_error)?
     };
     match result {
         Ok(page) => serde_json::to_value(page).map_err(unavailable),
@@ -1358,27 +1330,21 @@ fn snapshot(session: &Session, operation: &str) -> Result<Value, Error> {
 }
 fn observed_snapshot(session: &Session, operation: &str) -> Result<(Value, bool), Error> {
     let api = session.api.lock().map_err(unavailable)?;
-    #[cfg(windows)]
-    if session.native {
-        return super::acp_native::read(
-            &api,
-            &session.caller,
-            &[operation.to_owned()],
-            None,
-            |released| {
-                let mut value = snapshot_value(&api, &session.caller, operation)?;
-                let pending = !released.contains(operation);
-                if pending {
-                    value["output"] = Value::Null;
-                }
-                Ok((value, pending))
-            },
-        )
-        .map_err(start_error);
-    }
-    snapshot_value(&api, &session.caller, operation)
-        .map(|value| (value, false))
-        .map_err(start_error)
+    super::acp_native::read(
+        &api,
+        &session.caller,
+        &[operation.to_owned()],
+        None,
+        |visible| {
+            let mut value = snapshot_value(&api, &session.caller, operation)?;
+            let pending = !visible.contains(operation);
+            if pending {
+                value["output"] = Value::Null;
+            }
+            Ok((value, pending))
+        },
+    )
+    .map_err(start_error)
 }
 
 fn snapshot_value(api: &Integration, caller: &Caller, operation: &str) -> crate::Result<Value> {

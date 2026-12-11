@@ -612,7 +612,6 @@ impl Integration {
     }
 }
 
-#[cfg(windows)]
 pub(super) fn history_released(
     api: &Integration,
     store: &Store,

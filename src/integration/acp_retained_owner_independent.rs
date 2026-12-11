@@ -807,3 +807,228 @@ impl Client {
         self.response(id).await
     }
 }
+
+// Whole old profile-only entry. This helper does not construct an Adapter,
+// Session, Caller, snapshot or release decision; all requests go over real Wire.
+struct LegacyWholeClient {
+    reader: BufReader<ReadHalf<DuplexStream>>,
+    writer: WriteHalf<DuplexStream>,
+    task: JoinHandle<Disconnect>,
+    frames: Vec<Value>,
+    sid: String,
+}
+impl LegacyWholeClient {
+    async fn open(f: &Fixture) -> Self {
+        let profile = LaunchProfile::open(&f.profile).unwrap();
+        let (client, server) = tokio::io::duplex(1024 * 1024);
+        let (input, output) = tokio::io::split(server);
+        let task = tokio::spawn(super::serve(profile, input, output));
+        let (reader, writer) = tokio::io::split(client);
+        let mut c = Self {
+            reader: BufReader::new(reader),
+            writer,
+            task,
+            frames: Vec::new(),
+            sid: String::new(),
+        };
+        let initialized = c.rpc(101, "initialize", json!({"protocolVersion":1,
+            "clientCapabilities":{"elicitation":{"form":{}}},
+            "_meta":{META:{"v":1,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"interactions":true}}})).await;
+        assert!(initialized.get("error").is_none());
+        assert_eq!(
+            initialized["result"]["agentCapabilities"]["loadSession"],
+            true
+        );
+        let session = c
+            .rpc(102, "session/new", json!({"cwd":f.root,"mcpServers":[]}))
+            .await;
+        assert!(session.get("error").is_none());
+        c.sid = session["result"]["sessionId"].as_str().unwrap().to_owned();
+        c
+    }
+    async fn send(&mut self, frame: Value) {
+        let mut bytes = serde_json::to_vec(&frame).unwrap();
+        bytes.push(b'\n');
+        self.writer.write_all(&bytes).await.unwrap();
+        self.writer.flush().await.unwrap();
+    }
+    async fn next(&mut self) -> Value {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(45), self.reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0 && line.len() <= 1024 * 1024);
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["jsonrpc"], "2.0");
+        self.frames.push(frame.clone());
+        frame
+    }
+    async fn rpc(&mut self, id: i64, method: &str, params: Value) -> Value {
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await;
+        loop {
+            let frame = self.next().await;
+            if frame.get("method").is_none() && frame["id"] == id {
+                return frame;
+            }
+        }
+    }
+    async fn prompt(&mut self, id: i64, request: Value) -> Value {
+        self.rpc(
+            id,
+            "session/prompt",
+            json!({"sessionId":self.sid,"prompt":[{"type":"text","text":request.to_string()}]}),
+        )
+        .await
+    }
+    async fn operation(&mut self, id: i64, op: &str) -> Value {
+        self.rpc(
+            id,
+            "_acpflow/operation",
+            json!({"v":1,"sessionId":self.sid,"operationId":op}),
+        )
+        .await
+    }
+    async fn close(mut self) {
+        self.writer.shutdown().await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(45), self.task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Disconnect::Eof
+        );
+    }
+}
+#[tokio::test(flavor = "current_thread")]
+async fn independent_acp_legacy_entry_withholds_other_session_marked_terminal_until_real_release() {
+    let f = Fixture::new();
+    let mut native = Client::open(&f).await;
+    let form = native.pending_question(&f).await;
+    let op = form["params"]["_meta"][META]["operationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    crate::integration::cleanup::detach_commit_fault_for(
+        &op,
+        crate::integration::cleanup::DetachCommitFault::BlockConfirmation,
+    );
+    native.answer_continue(&form).await;
+    let retained = owner(&native.session);
+    let terminal = terminal(&f, &op);
+    assert!(!retained.released());
+    let s = f.store();
+    assert_eq!(
+        crate::integration::controller_history::read(&s.connection, &op)
+            .unwrap()
+            .phase,
+        crate::integration::facade::ControllerPhase::Detached
+    );
+    assert!(matches!(
+        Store::maintenance_lock(s.database_path(), &op),
+        Err(crate::Error::Busy)
+    ));
+    drop(s);
+    let events = serde_json::to_value(f.store().events(None).unwrap()).unwrap();
+    let trace = f.trace();
+    // A real new whole-serving connection authenticates another Caller without
+    // host capability. Same-key replay must still inspect the target custody.
+    let mut legacy = LegacyWholeClient::open(&f).await;
+    let replay = legacy.prompt(110, f.invocation("original")).await;
+    assert!(replay.get("error").is_none());
+    assert_eq!(
+        replay["result"]["_meta"][META]["pending"], true,
+        "marked terminal leaked through profile-only same-key replay"
+    );
+    assert!(!exposes_output(&replay));
+    let view = legacy.operation(111, &op).await;
+    assert!(view.get("error").is_none());
+    assert!(!exposes_output(&view));
+    let page = legacy
+        .rpc(
+            112,
+            "_acpflow/events",
+            json!({"v":1,"sessionId":legacy.sid,
+        "operationId":op,"after":null,"limit":128}),
+        )
+        .await;
+    assert!(page.get("error").is_none());
+    assert!(!exposes_output(&page));
+    assert_eq!(page["result"]["caughtUp"], false);
+    assert!(
+        page["result"]["cursor"]
+            .as_str()
+            .unwrap()
+            .rsplit('_')
+            .next()
+            .unwrap()
+            .parse::<i64>()
+            .unwrap()
+            < terminal.seq
+    );
+    // Whole read-only load preserves its existing complete-history requirement:
+    // while terminal publication is withheld it must refuse before flushing it.
+    let old_sid = native.session.conversation.id().to_owned();
+    let loaded = legacy
+        .rpc(
+            113,
+            "session/load",
+            json!({"sessionId":old_sid,
+        "cwd":f.root,"mcpServers":[]}),
+        )
+        .await;
+    assert_eq!(loaded["error"]["code"], -32018);
+    let _barrier = legacy.operation(114, &op).await;
+    assert!(legacy.frames.iter().all(|frame| !exposes_output(frame)));
+    assert!(
+        legacy
+            .frames
+            .iter()
+            .filter_map(source_metadata)
+            .all(|meta| meta["seq"].as_str().unwrap().parse::<i64>().unwrap() < terminal.seq)
+    );
+    assert!(!retained.released());
+    assert_eq!(
+        serde_json::to_value(f.store().events(None).unwrap()).unwrap(),
+        events
+    );
+    assert_eq!(f.trace(), trace);
+    // Only the actual original Owner may resolve its original receipt.
+    retained.confirm_cleanup().await.unwrap();
+    retained.wait().await.unwrap();
+    assert!(retained.released());
+    let after = serde_json::to_value(f.store().events(None).unwrap()).unwrap();
+    let view = legacy.operation(115, &op).await;
+    assert!(exposes_output(&view));
+    assert_eq!(
+        view["result"]["output"]["structured"],
+        json!({"choice":"alpha"})
+    );
+    let loaded = legacy
+        .rpc(
+            116,
+            "session/load",
+            json!({"sessionId":old_sid,
+        "cwd":f.root,"mcpServers":[]}),
+        )
+        .await;
+    assert!(loaded.get("error").is_none());
+    let _barrier = legacy.operation(117, &op).await;
+    let terminal_frames = legacy
+        .frames
+        .iter()
+        .filter_map(source_metadata)
+        .filter(|meta| meta["eventId"] == terminal.event_id)
+        .collect::<Vec<_>>();
+    assert_eq!(terminal_frames.len(), 1);
+    assert_eq!(terminal_frames[0]["seq"], terminal.seq.to_string());
+    assert_eq!(terminal_frames[0]["ordinal"], 0);
+    assert_eq!(
+        serde_json::to_value(f.store().events(None).unwrap()).unwrap(),
+        after
+    );
+    assert_eq!(f.trace(), trace);
+    legacy.close().await;
+    native.close().await;
+}

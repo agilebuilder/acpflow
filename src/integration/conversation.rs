@@ -205,7 +205,6 @@ impl Integration {
     }
     /// Internal carrier projection, after batch read exclusions and membership
     /// revalidation. Withheld terminal sources are barriers, not retention loss.
-    #[cfg(windows)]
     pub(crate) fn conversation_load_released(
         &self,
         caller: &Caller,

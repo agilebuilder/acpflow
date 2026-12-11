@@ -132,7 +132,6 @@ impl Integration {
     ) -> Result<ReplayPage, ReplayError> {
         self.events_inner(caller, operation, after, limit, None)
     }
-    #[cfg(windows)]
     pub(crate) fn events_released(
         &self,
         caller: &Caller,

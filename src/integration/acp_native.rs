@@ -1,4 +1,4 @@
-//! Read exclusions for the private Windows ACP projection. No cleanup authority.
+//! Per-operation ACP publication policy on every entry. No cleanup authority.
 use super::{
     conversation::Conversation,
     facade::{Caller, Integration},
@@ -14,12 +14,22 @@ pub(super) fn read<T>(
     read: impl FnOnce(&BTreeSet<String>) -> Result<T>,
 ) -> Result<T> {
     let ids: BTreeSet<_> = operations.iter().cloned().collect();
-    // Authenticate all members before disclosing retained custody or locks.
+    // Native execution configuration is not a read permission. Authenticate
+    // and classify the actual frozen operations on every carrier entry.
+    let mut marked = BTreeSet::new();
     for id in &ids {
         api.inspect(caller, id)?;
+        if super::mcp_observation::marked(api, caller, id)? {
+            marked.insert(id.clone());
+        }
+    }
+    #[cfg(not(windows))]
+    if !marked.is_empty() {
+        return Err(Error::PermissionDenied);
     }
     let mut locks = BTreeMap::new();
-    for id in &ids {
+    for id in &marked {
+        #[cfg(windows)]
         if super::marked_owner::unreleased(api.store.database_path(), id)? {
             continue;
         }
@@ -31,8 +41,8 @@ pub(super) fn read<T>(
             Err(cause) => return Err(cause),
         }
     }
-    // No prior read transaction encloses lock acquisition. All closures below
-    // see one fresh Store snapshot while every acquired exclusion stays alive.
+    // All exclusions precede the fresh transaction. Revalidate membership and
+    // type there; metadata can only restrict publication, never confer cleanup.
     api.store.consistent_read(|store| {
         if let Some(context) = context {
             let current: BTreeSet<_> = api
@@ -44,18 +54,31 @@ pub(super) fn read<T>(
                 return Err(Error::Busy);
             }
         }
-        let mut released = BTreeSet::new();
+        let mut visible = BTreeSet::new();
         for id in &ids {
-            // Reauthenticate even members whose original exclusion was busy.
-            api.inspect(caller, id)?;
+            let view = api.inspect(caller, id)?;
+            if store
+                .flow(&view.flow_id)?
+                .definition
+                .plain_agent_custody
+                .is_none()
+            {
+                // Preserve ordinary unmarked legacy business-read semantics.
+                // This set is publication policy, never a native release token.
+                visible.insert(id.clone());
+                continue;
+            }
+            #[cfg(not(windows))]
+            return Err(Error::PermissionDenied);
+            #[cfg(windows)]
             if locks.contains_key(id)
                 && !super::marked_owner::unreleased(api.store.database_path(), id)?
                 && super::mcp_observation::completed_in_snapshot(api, caller, id, store)?.is_some()
             {
-                released.insert(id.clone());
+                visible.insert(id.clone());
             }
         }
-        read(&released)
+        read(&visible)
     })
 }
 
