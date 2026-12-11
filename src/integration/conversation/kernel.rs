@@ -299,7 +299,27 @@ pub(super) fn accept_continue(store: &mut Store, a: &Authority) -> Result<()> {
     store.apply_events(|tx| {
         let status=crate::store::get_flow(tx,&a.flow)?.status;
         if status.terminal() {return Ok(Vec::new());}
-        if status!=crate::state::FlowStatus::Running {return Err(Error::AwaitingHuman);}
+        #[cfg(windows)]
+        let family_wait=super::super::family_question::read(tx,&a.flow)?;
+        if status!=crate::state::FlowStatus::Running {
+            #[cfg(windows)]
+            let family_answered = status==crate::state::FlowStatus::WaitingHuman
+                && family_wait.as_ref().is_some_and(|wait| wait.answered);
+            #[cfg(not(windows))]
+            let family_answered = false;
+            if !family_answered {return Err(Error::AwaitingHuman);}
+        }
+        #[cfg(windows)]
+        if let Some(wait)=family_wait {
+            if !wait.answered {return Err(Error::AwaitingHuman);}
+            // Reconcile a known durable resume and an uncertain marker write
+            // without appending a second acceptance for this physical wait.
+            let epoch=i64::try_from(a.epoch).map_err(|_|Error::Corrupt)?;
+            let resumed:Option<i64>=sql(tx.query_row("SELECT MAX(seq) FROM event_log WHERE kind='QuestionResumed' AND node_instance_id=?1 AND json_extract(payload,'$.request_id')=?2 AND json_extract(payload,'$.controller_epoch')=?3",rusqlite::params![wait.node.id,wait.request,epoch],|r|r.get(0)))?;
+            let resumed=resumed.ok_or(Error::Transition)?;
+            let accepted:bool=sql(tx.query_row("SELECT EXISTS(SELECT 1 FROM event_log WHERE flow_instance_id=?1 AND kind='IntegrationContinueAccepted' AND seq>?2 AND json_extract(payload,'$.controller_epoch')=?3)",rusqlite::params![a.flow,resumed,epoch],|r|r.get(0)))?;
+            if accepted {return Ok(Vec::new());}
+        }
         let m=marker_for(tx,&a.flow)?.ok_or(Error::Corrupt)?;
         let n:i64=sql(tx.query_row("SELECT COUNT(*) FROM event_log WHERE flow_instance_id=?1 AND kind='IntegrationContinueAccepted'",[&a.flow],|r|r.get(0)))?;
         let n=n.checked_add(1).ok_or(Error::Corrupt)?;

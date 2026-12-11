@@ -272,7 +272,12 @@ fn context(
     }
     let node = get_node(db, node)?;
     let flow = get_flow(db, &node.flow_instance_id)?;
-    let (installation,operation,workflow,revision,epoch):(String,String,String,String,i64)=sql(db.query_row("SELECT i.installation_id,o.operation_id,o.workflow_id,o.revision,c.epoch FROM integration_operations o JOIN integration_controllers c ON c.operation_id=o.operation_id CROSS JOIN integration_installation i WHERE i.singleton=1 AND o.flow_id=?1",[&flow.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))))?;
+    #[cfg(windows)]
+    let catalog_flow =
+        super::family_snapshot::catalog_root(db, &flow.id)?.unwrap_or_else(|| flow.id.clone());
+    #[cfg(not(windows))]
+    let catalog_flow = flow.id.clone();
+    let (installation,operation,workflow,revision,epoch):(String,String,String,String,i64)=sql(db.query_row("SELECT i.installation_id,o.operation_id,o.workflow_id,o.revision,c.epoch FROM integration_operations o JOIN integration_controllers c ON c.operation_id=o.operation_id CROSS JOIN integration_installation i WHERE i.singleton=1 AND o.flow_id=?1",[&catalog_flow],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))))?;
     let bundle = Bundle::read(db, &workflow, &revision)?;
     let policy =
         QuestionPolicy::parse(event::encode(&bundle.questions.ok_or(Error::Corrupt)?)?.as_bytes())
@@ -408,6 +413,34 @@ impl ResumedQuestionBinding {
     }
 }
 impl Store {
+    /// Resolve only an authenticated operation's physical source. This returns
+    /// data, not a live known-values set, controller or dispatch permission.
+    pub(crate) fn question_physical_flow(
+        &self,
+        id: &str,
+        operation: &str,
+        root: &str,
+    ) -> Result<String> {
+        self.consistent_read(|store| {
+            store.verify_chain()?;
+            verify(&store.connection)?;
+            let question = get(&store.connection, id)?;
+            if question.operation != operation {
+                return Err(Error::PermissionDenied);
+            }
+            let flow = store.node(&question.node)?.flow_instance_id;
+            if flow != root {
+                #[cfg(windows)]
+                if super::family_snapshot::catalog_root(&store.connection, &flow)?.as_deref()
+                    == Some(root)
+                {
+                    return Ok(flow);
+                }
+                return Err(Error::PermissionDenied);
+            }
+            Ok(flow)
+        })
+    }
     #[cfg(windows)]
     pub(crate) fn resumed_question_binding(
         &self,
@@ -432,7 +465,10 @@ impl Store {
             if row.status != "answered"
                 || epoch != authority.epoch
                 || binding.operation != authority.operation
-                || binding.flow != authority.flow
+                || (binding.flow != authority.flow
+                    && super::family_snapshot::catalog_root(&store.connection, &binding.flow)?
+                        .as_deref()
+                        != Some(authority.flow.as_str()))
                 || node.attempt != binding.attempt
                 || node.status != crate::state::NodeStatus::Running
                 || store.flow(&binding.flow)?.status != crate::state::FlowStatus::Running
@@ -751,7 +787,8 @@ impl super::facade::Integration {
             let rows={let mut q=sql(store.connection.prepare("SELECT * FROM integration_questions WHERE operation_id=?1 AND status IN ('pending','answered') ORDER BY requested_seq"))?;
                 sql(q.query_map([operation],row))?.collect::<std::result::Result<Vec<_>,_>>().map_err(|_|Error::Corrupt)?};
             rows.into_iter().map(|row|{
-                let known=event::secret_values(&store.flow(&view.flow_id)?.input);
+                let physical=store.node(&row.node)?.flow_instance_id;
+                let known=event::secret_values(&store.flow(&physical)?.input);
                 let source=authenticate(&store.connection,&row,&known)?;
                 Ok(QuestionView{v:1,operation_id:operation.into(),controller_epoch:view.controller_epoch,request_id:row.id,node_id:row.node,attempt:row.attempt,generation:row.generation,status:row.status,kind:"question",content_notice:"untrusted_business_content",authorization_scope:json!({"kind":"non_secret_question","grants":false}),message:source.message().into(),schema:source.schema().clone()})
             }).collect()
@@ -791,7 +828,13 @@ fn receipt(
         let expected=match outcome{QuestionOutcome::Accept=>AnswerOutcome::Accept,QuestionOutcome::Decline=>AnswerOutcome::Decline,QuestionOutcome::Cancel=>AnswerOutcome::Cancel};
         if answer.outcome()!=expected || answer.data()!=data.as_ref(){return Err(Error::Conflict);}
         let time:String=sql(store.connection.query_row("SELECT ts FROM event_log WHERE seq=?1",[seq],|r|r.get(0)))?;
-        Ok(Some(QuestionReceipt{v:1,operation_id:operation_id.clone(),request_id:row.id,node_id:row.node,attempt:row.attempt,generation:row.generation,kind:"question",outcome:answer.outcome(),has_data:answer.data().is_some(),answered_at:time,continuation_required:row.status=="answered" && view.status==crate::state::FlowStatus::Running}))
+        let continuation_required=row.status=="answered" && view.status==crate::state::FlowStatus::Running;
+        #[cfg(windows)]
+        let continuation_required=match super::family_question::read(&store.connection,&view.flow_id)? {
+            Some(wait)=>wait.answered && wait.request==row.id,
+            None=>continuation_required,
+        };
+        Ok(Some(QuestionReceipt{v:1,operation_id:operation_id.clone(),request_id:row.id,node_id:row.node,attempt:row.attempt,generation:row.generation,kind:"question",outcome:answer.outcome(),has_data:answer.data().is_some(),answered_at:time,continuation_required}))
     })
 }
 impl super::control::Control {
@@ -829,16 +872,39 @@ impl super::control::Control {
         let mut store = self.store()?;
         let binding = self.engine.lock().map_err(|_| Error::Storage)?;
         let engine = binding.engine.as_ref().and_then(std::sync::Weak::upgrade);
+        let physical = store.question_physical_flow(request_id, operation_id, &a.flow)?;
         let known = if let Some(engine) = &engine {
-            engine.question_known_for_flow(&a.flow)?
+            if physical == a.flow {
+                engine.question_known_for_flow(&physical)?
+            } else {
+                #[cfg(windows)]
+                {
+                    engine.family_question_known(a, &physical)?
+                }
+                #[cfg(not(windows))]
+                {
+                    return Err(Error::PermissionDenied);
+                }
+            }
         } else {
-            event::secret_values(&store.flow(&a.flow)?.input)
+            event::secret_values(&store.flow(&physical)?.input)
         };
         if let Some(receipt) = receipt(&store, caller, request, &known)? {
             return Ok(receipt);
         }
         if binding.phase != super::control::DrivePhase::Paused || engine.is_none() {
             return Err(Error::Busy);
+        }
+        #[cfg(windows)]
+        if physical != a.flow {
+            store.consistent_read(|store| {
+                let wait = super::family_question::read(&store.connection, &a.flow)?
+                    .ok_or(Error::Conflict)?;
+                if wait.request != *request_id || wait.answered || wait.member.flow != physical {
+                    return Err(Error::Conflict);
+                }
+                Ok(())
+            })?;
         }
         let outcome = match outcome {
             QuestionOutcome::Accept => AnswerOutcome::Accept,

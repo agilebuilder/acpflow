@@ -104,9 +104,17 @@ impl Engine {
                         continue;
                     }
                     launched.insert(id.clone());
+                    #[cfg(all(windows, feature = "integration"))]
+                    let retained = self.retained_family_driver()?;
                     let engine = self.clone();
                     let id = id.clone();
-                    let work = async move { engine.drive_child(&id).await };
+                    let work = async move {
+                        #[cfg(all(windows, feature = "integration"))]
+                        if let Some(original) = retained {
+                            return original.drive_child(&id).await;
+                        }
+                        engine.drive_child(&id).await
+                    };
                     #[cfg(feature = "integration")]
                     self.owned_family.spawn(&mut running, work)?;
                     #[cfg(not(feature = "integration"))]
@@ -190,8 +198,16 @@ impl Engine {
                         Err(error) => return Err(error),
                     };
                     launched.insert(id.clone());
+                    #[cfg(all(windows, feature = "integration"))]
+                    let retained = self.retained_family_driver()?;
                     let engine = self.clone();
-                    let work = async move { engine.drive_child(&id).await };
+                    let work = async move {
+                        #[cfg(all(windows, feature = "integration"))]
+                        if let Some(original) = retained {
+                            return original.drive_child(&id).await;
+                        }
+                        engine.drive_child(&id).await
+                    };
                     #[cfg(feature = "integration")]
                     self.owned_family.spawn(&mut running, work)?;
                     #[cfg(not(feature = "integration"))]

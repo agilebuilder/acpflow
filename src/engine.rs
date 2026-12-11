@@ -581,6 +581,17 @@ impl Clone for RetainedQuestionSlot {
         Self::default()
     }
 }
+#[cfg(all(windows, feature = "integration"))]
+#[derive(Default)]
+struct RetainedFamilyQuestionSlot(
+    Mutex<Option<crate::integration::live::RetainedFamilyQuestionContinue>>,
+);
+#[cfg(all(windows, feature = "integration"))]
+impl Clone for RetainedFamilyQuestionSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
 #[derive(Clone)]
 pub struct Engine {
     state: Arc<State>,
@@ -611,6 +622,8 @@ pub struct Engine {
     family_agent_host: Option<Arc<crate::integration::family_setup::FamilySetup>>,
     #[cfg(all(windows, feature = "integration"))]
     plain_question_continue: RetainedQuestionSlot,
+    #[cfg(all(windows, feature = "integration"))]
+    family_question_continue: RetainedFamilyQuestionSlot,
     #[cfg(feature = "integration")]
     native_authority: Option<Arc<crate::integration::guard::Authority>>,
 }
@@ -685,6 +698,8 @@ impl Engine {
             family_agent_host: None,
             #[cfg(all(windows, feature = "integration"))]
             plain_question_continue: RetainedQuestionSlot::default(),
+            #[cfg(all(windows, feature = "integration"))]
+            family_question_continue: RetainedFamilyQuestionSlot::default(),
             #[cfg(feature = "integration")]
             native_authority,
         }
@@ -742,6 +757,104 @@ impl Engine {
     #[cfg(all(windows, feature = "integration"))]
     pub(crate) fn has_marked_question_host(&self) -> bool {
         self.plain_question_host.is_some()
+    }
+    /// Read the physical source using this actual retained family's known set.
+    /// This does not unlock values, restore live authority or admit dispatch.
+    #[cfg(all(windows, feature = "integration"))]
+    pub(crate) fn family_question_known(
+        &self,
+        authority: &Arc<crate::integration::guard::Authority>,
+        flow: &str,
+    ) -> Result<Vec<String>> {
+        let host = self
+            .family_agent_host
+            .as_ref()
+            .ok_or(Error::PermissionDenied)?;
+        if !self
+            .native_authority
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(a, authority))
+        {
+            return Err(Error::PermissionDenied);
+        }
+        {
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            let context = store
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .clone();
+            if !context.as_ref().is_some_and(|a| Arc::ptr_eq(a, authority)) {
+                return Err(Error::PermissionDenied);
+            }
+            host.matches_member_data(&store, authority, flow)?;
+        }
+        self.question_known_for_flow(flow)
+    }
+    #[cfg(all(windows, feature = "integration"))]
+    pub(crate) fn install_family_question_continue(
+        &self,
+        proof: crate::integration::live::RetainedFamilyQuestionContinue,
+    ) -> Result<()> {
+        let host = self
+            .family_agent_host
+            .as_ref()
+            .ok_or(Error::PermissionDenied)?;
+        let authority = self
+            .native_authority
+            .as_ref()
+            .ok_or(Error::PermissionDenied)?;
+        let known = self.family_question_known(authority, proof.flow())?;
+        {
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            proof.verify(self, host, authority, &store, None, &known)?;
+        }
+        let mut slot = self
+            .family_question_continue
+            .0
+            .lock()
+            .map_err(|_| Error::Storage)?;
+        if slot.is_some() {
+            return Err(Error::Busy);
+        }
+        *slot = Some(proof);
+        Ok(())
+    }
+    #[cfg(all(windows, feature = "integration"))]
+    fn consume_family_question_continue(&self, node: &NodeInstance) -> Result<()> {
+        let proof = self
+            .family_question_continue
+            .0
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .take()
+            .ok_or(Error::PermissionDenied)?;
+        let host = self
+            .family_agent_host
+            .as_ref()
+            .ok_or(Error::PermissionDenied)?;
+        let authority = self
+            .native_authority
+            .as_ref()
+            .ok_or(Error::PermissionDenied)?;
+        let known = self.family_question_known(authority, proof.flow())?;
+        let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+        proof.verify(self, host, authority, &store, Some(node), &known)
+    }
+    /// Value clones never receive the one-use slot. A resumed child is instead
+    /// driven by the actual retained Arc, whose identity the witness verifies.
+    #[cfg(all(windows, feature = "integration"))]
+    fn retained_family_driver(&self) -> Result<Option<Arc<Self>>> {
+        if self.family_agent_host.is_none() {
+            return Ok(None);
+        }
+        self.family_question_continue
+            .0
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .as_ref()
+            .map(|proof| proof.original(self))
+            .transpose()
     }
     #[cfg(all(windows, feature = "integration"))]
     pub(crate) fn install_marked_question_continue(
@@ -2832,10 +2945,8 @@ impl Engine {
                     .ok_or(Error::PermissionDenied)?;
                 let store = self.state.store.lock().map_err(|_| Error::Storage)?;
                 family.matches_dispatch(&store, authority, node, agent, workspace)?;
-                // Retained child forms and cold continuation have separate gates.
-                if recovering && node.flow_instance_id != authority.flow {
-                    return Err(Error::PermissionDenied);
-                }
+                // Recovering Plain dispatch below additionally burns the exact
+                // original-owner child witness before any Runtime call.
             }
             let family_marked = if let Some(authority) = &self.native_authority {
                 self.state
@@ -2858,7 +2969,11 @@ impl Engine {
                         return Err(Error::PermissionDenied);
                     }
                     if recovering {
-                        self.consume_marked_question_continue(node)?;
+                        if self.family_agent_host.is_some() {
+                            self.consume_family_question_continue(node)?;
+                        } else {
+                            self.consume_marked_question_continue(node)?;
+                        }
                     }
                     true
                 }
@@ -3318,10 +3433,38 @@ impl Engine {
             let context = store
                 .integration_context
                 .lock()
-                .map_err(|_| Error::Storage)?;
-            context
-                .as_ref()
-                .is_some_and(|a| a.questions && a.flow == node.flow_instance_id)
+                .map_err(|_| Error::Storage)?
+                .clone();
+            if let Some(authority) = context.filter(|a| a.questions) {
+                if authority.flow == node.flow_instance_id {
+                    true
+                } else {
+                    #[cfg(windows)]
+                    if let Some(host) = &self.family_agent_host {
+                        let flow = store.flow(&node.flow_instance_id)?;
+                        let agent = flow
+                            .definition
+                            .definition
+                            .nodes
+                            .iter()
+                            .find_map(|spec| match spec {
+                                Node::Agent(agent) if agent.id == node.node_id => Some(agent),
+                                _ => None,
+                            })
+                            .ok_or(Error::PermissionDenied)?;
+                        host.matches_dispatch(&store, &authority, node, agent, &flow.workspace)?;
+                        true
+                    } else {
+                        false
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        false
+                    }
+                }
+            } else {
+                false
+            }
         };
         if !enabled {
             return Ok(None);

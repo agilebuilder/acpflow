@@ -79,6 +79,22 @@ impl FamilySetup {
         })
     }
 
+    /// Immutable member/source check for the retained Engine's read policy.
+    /// Live mutation and dispatch still require matches_engine and its guard.
+    #[cfg(windows)]
+    pub(crate) fn matches_member_data(
+        &self,
+        store: &Store,
+        authority: &super::guard::Authority,
+        flow: &str,
+    ) -> Result<super::family_snapshot::Member> {
+        store.consistent_read(|store| {
+            let ids = super::cleanup::family(&store.connection, &authority.flow)?;
+            self.matches_family(store, authority, &ids)?;
+            super::family_snapshot::member(&store.connection, &authority.flow, flow)
+        })
+    }
+
     #[cfg(windows)]
     pub(crate) fn matches_dispatch(
         &self,
@@ -220,3 +236,7 @@ mod independent;
 #[cfg(all(test, windows, feature = "integration"))]
 #[path = "../../tests/support/m3_family_execution_independent.rs"]
 mod independent_execution;
+
+#[cfg(all(test, windows, feature = "integration"))]
+#[path = "../../tests/support/m3_family_child_question_independent.rs"]
+mod independent_child_question;

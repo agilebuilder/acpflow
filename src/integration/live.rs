@@ -21,6 +21,12 @@ pub struct LiveController {
     permission_queue: Option<tokio::sync::mpsc::Receiver<crate::permission::HostRequest>>,
     retained_owner: bool,
 }
+struct ContinueQuestion {
+    request: String,
+    flow: String,
+    #[cfg(windows)]
+    family: Option<super::family_question::Wait>,
+}
 /// One original live question dispatch, never a serialized/cold recovery grant.
 #[cfg(windows)]
 pub(crate) struct RetainedQuestionContinue {
@@ -63,6 +69,71 @@ impl RetainedQuestionContinue {
         }
         host.matches_store(store)?;
         host.matches_definition(&store.flow(&authority.flow)?.definition)
+    }
+}
+
+/// One actual retained family's resumed physical child, never a wire token.
+#[cfg(windows)]
+pub(crate) struct RetainedFamilyQuestionContinue {
+    engine: std::sync::Weak<Engine>,
+    host: Arc<super::family_setup::FamilySetup>,
+    authority: Arc<super::guard::Authority>,
+    database: std::path::PathBuf,
+    member: super::family_snapshot::Member,
+    request: String,
+    binding: super::question_storage::ResumedQuestionBinding,
+}
+#[cfg(windows)]
+impl RetainedFamilyQuestionContinue {
+    pub(crate) fn original(&self, engine: &Engine) -> Result<Arc<Engine>> {
+        let original = self.engine.upgrade().ok_or(Error::Busy)?;
+        if !std::ptr::eq(self.engine.as_ptr(), engine) {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(original)
+    }
+    pub(crate) fn flow(&self) -> &str {
+        &self.member.flow
+    }
+    pub(crate) fn verify(
+        &self,
+        engine: &Engine,
+        host: &Arc<super::family_setup::FamilySetup>,
+        authority: &Arc<super::guard::Authority>,
+        store: &Store,
+        node: Option<&crate::store::NodeInstance>,
+        known: &[String],
+    ) -> Result<()> {
+        let _original = self.original(engine)?;
+        let context = store
+            .integration_context
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone();
+        if !Arc::ptr_eq(&self.host, host)
+            || !Arc::ptr_eq(&self.authority, authority)
+            || !context.as_ref().is_some_and(|a| Arc::ptr_eq(a, authority))
+            || !authority.live.load(std::sync::atomic::Ordering::Acquire)
+            || self.database != store.database_path()
+            || self.member.root != authority.flow
+            || node.is_some_and(|node| !self.binding.matches_node(node))
+        {
+            return Err(Error::PermissionDenied);
+        }
+        store.consistent_read(|store| {
+            host.matches_engine(store, authority)?;
+            let wait = super::family_question::read(&store.connection, &authority.flow)?
+                .ok_or(Error::PermissionDenied)?;
+            if !wait.answered
+                || wait.request != self.request
+                || wait.member != self.member
+                || !self.binding.matches_node(&wait.node)
+                || store.resumed_question_binding(&self.request, known)? != self.binding
+            {
+                return Err(Error::PermissionDenied);
+            }
+            Ok(())
+        })
     }
 }
 impl Controller {
@@ -254,6 +325,20 @@ impl LiveController {
                 if flow.status.terminal() {
                     return Ok(None);
                 }
+                #[cfg(windows)]
+                if self.controller.authority.questions
+                    && let Some(wait) =
+                        super::family_question::read(&store.connection, self.flow_id())?
+                {
+                    if !wait.answered {
+                        return Err(Error::AwaitingHuman);
+                    }
+                    return Ok(Some(ContinueQuestion {
+                        request: wait.request.clone(),
+                        flow: wait.member.flow.clone(),
+                        family: Some(wait),
+                    }));
+                }
                 if flow.status != FlowStatus::Running {
                     return Err(Error::AwaitingHuman);
                 }
@@ -261,7 +346,12 @@ impl LiveController {
                 if self.controller.authority.questions
                     && let Some(id) = store.answered_question(node)?
                 {
-                    return Ok(Some(id));
+                    return Ok(Some(ContinueQuestion {
+                        request: id,
+                        flow: self.flow_id().into(),
+                        #[cfg(windows)]
+                        family: None,
+                    }));
                 }
                 let pending = match store.node_request(node)? {
                     Some(pending) => pending,
@@ -280,17 +370,69 @@ impl LiveController {
                 }
                 Ok(None)
             })?;
-            let known = if question.is_some() {
-                self.engine.question_known_for_flow(self.flow_id())?
+            #[cfg(windows)]
+            let family_host = if question.as_ref().is_some_and(|q| q.family.is_some()) {
+                if !self.retained_owner
+                    || self.resumed
+                    || !binding
+                        .engine
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .is_some_and(|engine| Arc::ptr_eq(&engine, &self.engine))
+                {
+                    return Err(Error::PermissionDenied);
+                }
+                Some(
+                    self.controller
+                        .family_owner_capability()
+                        .ok_or(Error::PermissionDenied)?,
+                )
+            } else {
+                None
+            };
+            let known = if let Some(question) = &question {
+                #[cfg(windows)]
+                if question.family.is_some() {
+                    self.engine
+                        .family_question_known(&self.controller.authority, &question.flow)?
+                } else {
+                    self.engine.question_known_for_flow(&question.flow)?
+                }
+                #[cfg(not(windows))]
+                self.engine.question_known_for_flow(&question.flow)?
             } else {
                 Vec::new()
             };
-            if let Some(id) = &question {
-                store.resume_question(id, &known)?;
+            if let Some(question) = &question {
+                store.resume_question(&question.request, &known)?;
             }
             super::conversation::accept_continue(&mut store, &self.controller.authority)?;
             #[cfg(windows)]
-            if let Some(id) = question
+            if let Some(question) = &question
+                && let Some(wait) = &question.family
+            {
+                let proof = RetainedFamilyQuestionContinue {
+                    engine: Arc::downgrade(&self.engine),
+                    host: family_host.ok_or(Error::PermissionDenied)?,
+                    authority: self.controller.authority.clone(),
+                    database: self.controller.path.clone(),
+                    member: wait.member.clone(),
+                    binding: store.resumed_question_binding(&question.request, &known)?,
+                    request: question.request.clone(),
+                };
+                proof.verify(
+                    &self.engine,
+                    &proof.host,
+                    &self.controller.authority,
+                    &store,
+                    Some(&wait.node),
+                    &known,
+                )?;
+                self.engine.install_family_question_continue(proof)?;
+            }
+            #[cfg(windows)]
+            if let Some(question) = question
+                && question.family.is_none()
                 && self.retained_owner
                 && self.engine.has_marked_question_host()
             {
@@ -308,8 +450,8 @@ impl LiveController {
                     host: self.controller.marked_owner_capability()?,
                     authority: self.controller.authority.clone(),
                     database: self.controller.path.clone(),
-                    binding: store.resumed_question_binding(&id, &known)?,
-                    request: id,
+                    binding: store.resumed_question_binding(&question.request, &known)?,
+                    request: question.request,
                 };
                 // Both existing durable operations returned known success.
                 // This does not relock the binding mutex held by Continue.

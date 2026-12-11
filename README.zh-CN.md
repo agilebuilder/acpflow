@@ -12,7 +12,9 @@ Windows 本地 MCP 新增显式受保护宿主配置入口，仍待独立运行�
 
 M2 已按独立验收确认的配置矩阵关闭，当前仍是开发者预览；原生资格与限制见[验证范围](docs/verification.md)。外层画布、执行面板、管理台、调度器和企业审计独立于本 crate。候选验收不代表所有 Actions 运行或外部 Runtime 均已获资格，包发布仍保持关闭。
 
-M3 正在开发。可选的 `integration` feature 已提供实验性 Rust 接口及 `acpflow-acp` Runtime，支持操作人初始化、不可变流程目录、受保护启动配置、受控 schema10 存储（另有显式启用的 schema11 声明式问题选项）和真实非交互 Engine 执行及显式协商的业务审批／单次工具权限。准确边界见[集成指南](docs/integration.md)和 [Runtime／配置指南](docs/integration-profile.md)。声明式问题已支持内部 Runtime 挂起与重呈现，以及显式协商的外层原生表单和共享回答接口；自有浏览器宿主的表单与权限边界已有本机限定验收。初始宿主纵向链路已有本机限定验收；完整保留历史的原生重放／加载已有本机限定验收；恢复页面的控制校验、完整集成配置、sidecar／TS SDK、MCP 和主动 detach／恢复仍未完成。[受信任 Rust 嵌入示例](docs/integration.md#trusted-rust-embedding-example)演示真实审批、显式续接、Code 输出和幂等回执查询。
+M3 正在开发。可选的 `integration` feature 提供调用人隔离的 Rust 接口及 ACP Runtime、不可变目录、受保护启动和受控存储。声明式问题须显式启用 schema11，普通受控配置仍使用 schema10；审批、权限和问题回答本身不执行流程，执行须另行显式续接。准确边界见[集成指南](docs/integration.md)、[配置指南](docs/integration-profile.md)和[Runtime 问题指南](docs/integration-runtime-questions.md)。
+
+Rust/TypeScript SDK、sidecar、MCP 和浏览器宿主组件已有各自限定验收。受信任 Windows 同进程 family 宿主支持已验收的 Plain fan_out → Secret Agent → Code 形状，以及原保留 Engine 上唯一合格的物理子实例问题续接；多个竞争问题会拒绝处理，不新增传输配置或冷恢复授权。跨平台原生恢复、loop 宿主接入及最终 M3 集成验收仍未关闭。默认传输配置不会解锁 Vault 或自动启用这些 Agent 宿主。
 
 已支持 DAG、Agent/gate/approval/code、冻结输入、SQLite 事件与恢复、权限、独立 outbox、JS 沙箱、有界 fan_out/loop_region、on_failure、outputs 与本地密钥库核心。未知 YAML 字段会拒绝。
 

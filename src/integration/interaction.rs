@@ -94,8 +94,14 @@ impl Integration {
                     value["questions"] =
                         serde_json::to_value(questions).map_err(|_| Error::Corrupt)?;
                 }
-                value["continuationRequired"] =
-                    Value::Bool(view.status == FlowStatus::Running && answered);
+                let continuation = view.status == FlowStatus::Running && answered;
+                #[cfg(windows)]
+                let continuation =
+                    match super::family_question::read(&self.store.connection, &view.flow_id)? {
+                        Some(wait) => wait.answered,
+                        None => continuation,
+                    };
+                value["continuationRequired"] = Value::Bool(continuation);
             }
             Ok(value)
         })

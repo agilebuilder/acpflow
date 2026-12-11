@@ -76,6 +76,31 @@ observer transcript. Use authenticated Store history/scoped projections for
 durable facts, and publish the resulting current view after a control command.
 See [storage](integration-question-storage.md) and [private commitments](integration-question-records.md).
 
+## Retained Windows family child
+
+The trusted Rust `with_same_process_family_setup`/`with_same_process_family_host`
+selection supports the qualified Plain fan-out -> Secret Agent -> Code shape.
+With schema11/guard2 and frozen declarations, one physical Plain child can ask
+while its sibling completes. Keep the actual Controller, LiveController and
+original Engine; neither a fresh Engine nor a copied host is continuation authority.
+
+The root operation lists the physical child's request. Answer records data only;
+the root collector remains waiting until explicit Continue. `continuationRequired`
+uses the same authenticated wait as Answer and Continue. All sibling work must
+have yielded before the actual controller is Paused. Exactly one eligible question
+and no competing family human slot are permitted; multiple or mixed waits refuse
+rather than selecting an arbitrary child. Cancel remains available.
+
+Known values and source identity belong to the actual physical child. The source
+must be re-presented through a fresh real RPC. An internal one-use witness binds
+the original Engine, host, authority, database, child derivation and question;
+it is not a wire token or a cold-recovery record. A pre-D retained terminal
+Continue may return Busy without adding facts. Full original native/Code/Q/D
+and owner release still precede terminal publication.
+
+This adds no public transport flag, Secret-role question, loop, new-epoch or
+other-platform capability. Final milestone/platform acceptance remains separate.
+
 ## Opt-in outer form carrier prerequisite
 
 `Wire::with_questions()` admits session-scoped native `elicitation/create` forms
