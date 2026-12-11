@@ -68,6 +68,10 @@ impl fmt::Debug for LaunchProfile {
         f.write_str("LaunchProfile([protected data omitted])")
     }
 }
+enum HostPath<'a> {
+    Plain(&'a Path),
+    PlainCode(&'a Path),
+}
 impl LaunchProfile {
     /// Create exactly one new owner-only directory; never repair existing ACLs.
     pub fn create_directory(path: &Path) -> Result<()> {
@@ -161,7 +165,25 @@ impl LaunchProfile {
             None,
             "interactive_v1",
             Some(questions),
-            Some(plain_host),
+            Some(HostPath::Plain(plain_host)),
+        )
+    }
+    /// Explicit sibling mixed deployment; does not widen the Plain v1 profile.
+    pub fn provision_plain_code_interactive(
+        path: &Path,
+        database: &Path,
+        registrations: &[Registration<'_>],
+        questions: &super::question::QuestionPolicy,
+        host: &Path,
+    ) -> Result<Vec<CatalogEntry>> {
+        Self::provision_mode(
+            path,
+            database,
+            registrations,
+            None,
+            "interactive_v1",
+            Some(questions),
+            Some(HostPath::PlainCode(host)),
         )
     }
     fn provision_mode(
@@ -171,7 +193,7 @@ impl LaunchProfile {
         worker: Option<&Path>,
         profile: &str,
         questions: Option<&super::question::QuestionPolicy>,
-        plain_host: Option<&Path>,
+        host: Option<HostPath<'_>>,
     ) -> Result<Vec<CatalogEntry>> {
         if registrations.is_empty() || registrations.len() > 64 {
             return Err(Error::Configuration);
@@ -202,6 +224,19 @@ impl LaunchProfile {
         {
             return Err(Error::Conflict);
         }
+        let (plain_host, plain_code_host) = match host {
+            Some(HostPath::Plain(path)) => (Some(path), None),
+            Some(HostPath::PlainCode(path)) => (None, Some(path)),
+            None => (None, None),
+        };
+        let mixed = plain_code_host
+            .map(super::plain_code_host_file::PlainCodeHostFile::read)
+            .transpose()?;
+        if mixed.is_some()
+            && (plain_host.is_some() || worker.is_some() || profile != "interactive_v1")
+        {
+            return Err(Error::Configuration);
+        }
         let plain = plain_host
             .map(super::plain_host_file::PlainHostFile::read)
             .transpose()?;
@@ -214,7 +249,7 @@ impl LaunchProfile {
         if worker.as_ref().is_some_and(|p| !p.is_file()) {
             return Err(Error::Configuration);
         }
-        let mut integration = if plain.is_some() {
+        let mut integration = if plain.is_some() || mixed.is_some() {
             Integration::open(database)?
         } else {
             Integration::setup(Store::open(database)?)?
@@ -225,6 +260,13 @@ impl LaunchProfile {
                 plain.validate_registration(entry.definition, entry.workspace)?;
             }
             integration = integration.with_plain_agent_selection(plain.selection()?)?;
+        } else if let Some(mixed) = &mixed {
+            mixed.matches_store(&integration.store)?;
+            for entry in registrations {
+                mixed.validate_registration(entry.definition, entry.workspace)?;
+            }
+            integration =
+                integration.with_plain_code_selection(mixed.selection()?, mixed.worker())?;
         } else if questions.is_some() {
             integration.store.enable_integration_questions()?;
         }
@@ -320,6 +362,15 @@ impl LaunchProfile {
         profile.validate_inner(Some(&host))?;
         Ok((profile, host))
     }
+    pub(crate) fn open_with_plain_code_host(
+        path: &Path,
+        host: &Path,
+    ) -> Result<(Self, super::plain_code_host_file::PlainCodeHostFile)> {
+        let profile = Self::read_profile(path)?;
+        let host = super::plain_code_host_file::PlainCodeHostFile::read(host)?;
+        profile.validate_hosts(None, Some(&host))?;
+        Ok((profile, host))
+    }
     fn read_profile(path: &Path) -> Result<Self> {
         let bytes = Zeroizing::new(
             PrivateFile::new(path)
@@ -359,6 +410,16 @@ impl LaunchProfile {
         self.validate_inner(None)
     }
     fn validate_inner(&self, plain: Option<&super::plain_host_file::PlainHostFile>) -> Result<()> {
+        self.validate_hosts(plain, None)
+    }
+    fn validate_hosts(
+        &self,
+        plain: Option<&super::plain_host_file::PlainHostFile>,
+        mixed: Option<&super::plain_code_host_file::PlainCodeHostFile>,
+    ) -> Result<()> {
+        if mixed.is_some() && self.worker().is_some() {
+            return Err(Error::PermissionDenied);
+        }
         Store::with_read_only_snapshot(&self.material.database, |store| {
             if !matches!(store.schema_version, 10 | 11) {
                 return Err(Error::Configuration);
@@ -386,6 +447,9 @@ impl LaunchProfile {
             }
             if let Some(plain) = plain {
                 plain.validate_catalog(store, &self.material.catalog)?;
+            }
+            if let Some(mixed) = mixed {
+                mixed.validate_catalog(store, &self.material.catalog)?;
             }
             Ok(())
         })
@@ -417,6 +481,26 @@ impl LaunchProfile {
                 plain.capability(store)
             })?;
             Ok((integration.with_plain_agent_host(host)?, caller))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (integration, caller);
+            Err(Error::Configuration)
+        }
+    }
+    pub(crate) fn connect_with_plain_code_host(
+        &self,
+        host: &super::plain_code_host_file::PlainCodeHostFile,
+    ) -> Result<(Integration, Caller)> {
+        self.validate_hosts(None, Some(host))?;
+        let (integration, caller) = self.connect()?;
+        #[cfg(windows)]
+        {
+            let capability = integration.store.consistent_read(|store| {
+                host.validate_catalog(store, &self.material.catalog)?;
+                host.capability(store)
+            })?;
+            Ok((integration.with_plain_agent_host(capability)?, caller))
         }
         #[cfg(not(windows))]
         {

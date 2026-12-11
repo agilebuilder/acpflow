@@ -63,6 +63,8 @@ pub mod plain_protocol;
 #[cfg(all(feature = "integration", windows))]
 mod plain_windows_asset;
 #[cfg(all(feature = "integration", windows))]
+pub(crate) use plain_windows_asset::PinnedLauncher as PinnedExecutable;
+#[cfg(all(feature = "integration", windows))]
 mod plain_windows_io;
 pub mod privacy;
 

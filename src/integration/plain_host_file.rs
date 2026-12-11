@@ -30,7 +30,7 @@ pub(crate) struct PlainHostFile {
     declaration: Declaration,
 }
 
-fn verify_asset(asset: &Asset) -> Result<()> {
+pub(super) fn verify_asset(asset: &Asset) -> Result<()> {
     #[cfg(windows)]
     {
         crate::agent_process::plain_custody::check_launcher(asset)
@@ -126,6 +126,9 @@ impl PlainHostFile {
         self.matches_store(store)?;
         for entry in catalog {
             let bundle = Bundle::read(&store.connection, &entry.workflow, &entry.revision)?;
+            if bundle.definition.integration_worker.is_some() {
+                return Err(Error::PermissionDenied);
+            }
             if bundle.definition.plain_agent_custody.is_some() {
                 if bundle.profile != "interactive_v1" {
                     return Err(Error::PermissionDenied);
@@ -173,34 +176,7 @@ impl PlainHostFile {
                 |row| row.get::<_, String>(0),
             ))
         })?;
-        let launcher = dunce::canonicalize(launcher).map_err(|_| Error::Configuration)?;
-        let mut input = std::fs::File::open(&launcher).map_err(|_| Error::Configuration)?;
-        let mut digest = Sha256::new();
-        let mut bytes = 0u64;
-        let mut buffer = [0u8; 65536];
-        loop {
-            let count = match input.read(&mut buffer) {
-                Ok(count) => count,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err(Error::Configuration),
-            };
-            if count == 0 {
-                break;
-            }
-            bytes = bytes
-                .checked_add(count as u64)
-                .ok_or(Error::Configuration)?;
-            if bytes > MAX_ASSET_BYTES {
-                return Err(Error::Configuration);
-            }
-            digest.update(&buffer[..count]);
-        }
-        let asset = Asset {
-            path: launcher.to_str().ok_or(Error::Configuration)?.into(),
-            bytes,
-            sha256: format!("{:x}", digest.finalize()),
-        };
-        verify_asset(&asset)?;
+        let asset = capture_asset(launcher)?;
         let declaration = Declaration {
             version: 1,
             database,
@@ -211,4 +187,37 @@ impl PlainHostFile {
         file.write(&data, false, &lock)
             .map_err(|_| Error::Configuration)
     }
+}
+
+/// Setup capture only; admission retains its own actual executable pin.
+pub(super) fn capture_asset(launcher: &Path) -> Result<Asset> {
+    let launcher = dunce::canonicalize(launcher).map_err(|_| Error::Configuration)?;
+    let mut input = std::fs::File::open(&launcher).map_err(|_| Error::Configuration)?;
+    let mut digest = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = match input.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(Error::Configuration),
+        };
+        if count == 0 {
+            break;
+        }
+        bytes = bytes
+            .checked_add(count as u64)
+            .ok_or(Error::Configuration)?;
+        if bytes > MAX_ASSET_BYTES {
+            return Err(Error::Configuration);
+        }
+        digest.update(&buffer[..count]);
+    }
+    let asset = Asset {
+        path: launcher.to_str().ok_or(Error::Configuration)?.into(),
+        bytes,
+        sha256: format!("{:x}", digest.finalize()),
+    };
+    verify_asset(&asset)?;
+    Ok(asset)
 }

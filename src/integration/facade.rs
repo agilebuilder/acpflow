@@ -94,6 +94,9 @@ impl Bundle {
         // Public catalog reads and all public Start paths always pass false.
         let family_checkpoint = family_checkpoint && self.definition.plain_agent_custody.is_some();
         let loaded = LoadedDefinition::from_frozen(self.definition.clone())?;
+        if self.definition.integration_worker.is_some() && self.profile != "interactive_v1" {
+            return Err(Error::PermissionDenied);
+        }
         crate::agent_process::plain_bindings::validate_scope(&self.definition, &self.workspace)?;
         if self.definition.secret_bindings.is_some()
             || (super::native::has_secrets(&self.definition)
@@ -230,6 +233,8 @@ pub struct Controller {
     pub(crate) path: PathBuf,
     pub(crate) engine: super::control::EngineBinding,
     started: bool,
+    #[cfg(windows)]
+    pub(in crate::integration) worker_pin: Option<Arc<super::mixed_worker::PinnedWorker>>,
     native_host: Option<Arc<super::native::SecretAgentHost>>,
     plain_host: Option<Arc<super::native::PlainAgentHost>>,
 }
@@ -320,7 +325,32 @@ impl Controller {
         if self.started {
             return Err(Error::Busy);
         }
-        let engine = crate::engine::Engine::new(self.open_store()?, observer);
+        let store = self.open_store()?;
+        #[cfg(windows)]
+        let worker = if let Some(pin) = &self.worker_pin {
+            pin.check(&store.flow(&self.authority.flow)?.definition, worker)?;
+            Some(pin.path())
+        } else {
+            if store
+                .flow(&self.authority.flow)?
+                .definition
+                .integration_worker
+                .is_some()
+            {
+                return Err(Error::PermissionDenied);
+            }
+            worker
+        };
+        #[cfg(not(windows))]
+        if store
+            .flow(&self.authority.flow)?
+            .definition
+            .integration_worker
+            .is_some()
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let engine = crate::engine::Engine::new(store, observer);
         let engine = if let Some(host) = &self.native_host {
             host.configure(engine)?
         } else {
@@ -452,6 +482,8 @@ impl DetachedAcquisition {
             path,
             engine: Arc::default(),
             started: false,
+            #[cfg(windows)]
+            worker_pin: None,
             native_host: None,
             plain_host: None,
         })
@@ -469,6 +501,7 @@ pub struct Integration {
     native_host: Option<Arc<super::native::SecretAgentHost>>,
     plain_host: Option<Arc<super::native::PlainAgentHost>>,
     plain_selection: Option<Arc<super::native::PlainAgentSelection>>,
+    integration_worker: Option<crate::code::integration_worker::IntegrationWorker>,
 }
 impl Integration {
     pub fn setup(mut store: Store) -> Result<Self> {
@@ -478,6 +511,7 @@ impl Integration {
             native_host: None,
             plain_host: None,
             plain_selection: None,
+            integration_worker: None,
         })
     }
     pub fn open(path: &Path) -> Result<Self> {
@@ -488,6 +522,7 @@ impl Integration {
             native_host: None,
             plain_host: None,
             plain_selection: None,
+            integration_worker: None,
         })
     }
     /// Local owner capability only. Caller tokens and catalog references cannot
@@ -511,6 +546,16 @@ impl Integration {
         self.plain_selection = Some(Arc::new(selection));
         Ok(self)
     }
+    pub(crate) fn with_plain_code_selection(
+        mut self,
+        selection: super::native::PlainAgentSelection,
+        worker: crate::code::integration_worker::IntegrationWorker,
+    ) -> Result<Self> {
+        worker.validate()?;
+        self = self.with_plain_agent_selection(selection)?;
+        self.integration_worker = Some(worker);
+        Ok(self)
+    }
     #[cfg(windows)]
     pub(crate) fn with_plain_agent_host(
         mut self,
@@ -521,7 +566,10 @@ impl Integration {
         Ok(self)
     }
     pub(crate) fn plain_mcp_supported(&self, bundle: &Bundle) -> Result<bool> {
-        if bundle.profile != "interactive_v1" || bundle.definition.plain_agent_custody.is_none() {
+        if bundle.profile != "interactive_v1"
+            || bundle.definition.plain_agent_custody.is_none()
+            || bundle.definition.integration_worker.is_some()
+        {
             return Ok(false);
         }
         let Some(host) = &self.plain_host else {
@@ -691,6 +739,7 @@ impl Integration {
         let workspace = workspace.canonicalize().map_err(|_| Error::Workspace)?;
         if let Some(selection) = &self.plain_selection {
             selection.freeze(&mut frozen, &workspace)?;
+            frozen.integration_worker = self.integration_worker.clone();
         }
         let bundle = Bundle {
             definition: frozen,
@@ -715,11 +764,45 @@ impl Integration {
             return Err(Error::Workspace);
         }
         let revision = bundle.revision()?;
-        sql(self.store.connection.execute(
-            "INSERT OR IGNORE INTO integration_catalog VALUES(?1,?2,?3)",
-            params![id, revision, event::canonical_encode(&bundle)?],
-        ))?;
-        Bundle::read_checked(&self.store.connection, id, &revision, family_checkpoint)?;
+        if bundle.definition.integration_worker.is_some() {
+            super::native::matches_plain_shape(&bundle.definition)?;
+            let ids = {
+                let mut q = sql(self.store.connection.prepare(
+                    "SELECT operation_id FROM integration_operations ORDER BY operation_id",
+                ))?;
+                sql(q.query_map([], |r| r.get::<_, String>(0)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|_| Error::Storage)?
+            };
+            let _locks = ids
+                .iter()
+                .map(|id| Store::maintenance_lock(self.store.database_path(), id))
+                .collect::<Result<Vec<_>>>()?;
+            let tx = sql(self
+                .store
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate))?;
+            let active: bool = sql(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM integration_controllers WHERE phase!='detached')",
+                [],
+                |r| r.get(0),
+            ))?;
+            if active {
+                return Err(Error::Busy);
+            }
+            sql(tx.execute(
+                "INSERT OR IGNORE INTO integration_catalog VALUES(?1,?2,?3)",
+                params![id, revision, event::canonical_encode(&bundle)?],
+            ))?;
+            Bundle::read_checked(&tx, id, &revision, false)?;
+            sql(tx.commit())?;
+        } else {
+            sql(self.store.connection.execute(
+                "INSERT OR IGNORE INTO integration_catalog VALUES(?1,?2,?3)",
+                params![id, revision, event::canonical_encode(&bundle)?],
+            ))?;
+            Bundle::read_checked(&self.store.connection, id, &revision, family_checkpoint)?;
+        }
         Ok(revision)
     }
     pub(crate) fn catalog_profile(
@@ -943,6 +1026,14 @@ impl Integration {
             });
         }
         let native_host = self.native_owner(&bundle.definition, &bundle.profile)?;
+        #[cfg(windows)]
+        let worker_pin = bundle
+            .definition
+            .integration_worker
+            .as_ref()
+            .map(super::mixed_worker::PinnedWorker::open)
+            .transpose()?
+            .map(Arc::new);
         let operation = format!("op_{}", uuid::Uuid::new_v4().simple());
         let flow = format!("f_{}", uuid::Uuid::new_v4().simple());
         let authority = Arc::new(guard::Authority {
@@ -998,6 +1089,8 @@ impl Integration {
                     path: self.store.database_path().to_owned(),
                     engine: Arc::default(),
                     started: false,
+                    #[cfg(windows)]
+                    worker_pin,
                     native_host,
                     plain_host: if bundle.definition.plain_agent_custody.is_some() {
                         self.plain_host.clone()

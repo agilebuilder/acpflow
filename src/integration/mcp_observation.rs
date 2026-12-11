@@ -113,7 +113,7 @@ pub(super) fn completed_in_snapshot(
     let obligations: bool = sql(store.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM code_runs c JOIN node_instances n ON n.id=c.node_instance_id WHERE n.flow_instance_id=?1) OR EXISTS(SELECT 1 FROM secret_pins WHERE flow_instance_id=?1)",
             [&flow.id], |row| row.get(0)))?;
-    if obligations {
+    if obligations && flow.definition.integration_worker.is_none() {
         return Err(Error::PermissionDenied);
     }
     let closed = store::find_event(
@@ -127,6 +127,11 @@ pub(super) fn completed_in_snapshot(
         || closed.payload["controller_epoch"].as_u64() != Some(history.epoch)
     {
         return Err(Error::Corrupt);
+    }
+    if flow.definition.integration_worker.is_some()
+        && !mixed_code_complete(store, &flow, operation, closed.seq)?
+    {
+        return Ok(None);
     }
     // controller_history checks the historical session against the current
     // projection. A newly authenticated observer may use another session.
@@ -202,4 +207,78 @@ pub(super) fn completed_in_snapshot(
         return Err(Error::Corrupt);
     }
     Ok(Some(snapshot))
+}
+
+/// Pure mixed ledger check. No worker open, settlement, retry or cleanup grant.
+#[cfg(windows)]
+fn mixed_code_complete(
+    store: &crate::store::Store,
+    flow: &crate::store::FlowInstance,
+    operation: &str,
+    cutoff: i64,
+) -> Result<bool> {
+    use crate::{definition::Node, state::NodeStatus, store::sql};
+    if super::cleanup::unconfirmed_code(store.database_path(), operation)? {
+        return Ok(false);
+    }
+    let pins: bool = sql(store.connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM secret_pins WHERE flow_instance_id=?1)",
+        [&flow.id],
+        |r| r.get(0),
+    ))?;
+    if pins {
+        return Err(Error::PermissionDenied);
+    }
+    let logical = flow
+        .definition
+        .definition
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            Node::Code(c) => Some(c),
+            _ => None,
+        })
+        .ok_or(Error::Corrupt)?;
+    let nodes = store.nodes(&flow.id)?;
+    let code = nodes
+        .iter()
+        .find(|n| n.node_id == logical.id)
+        .ok_or(Error::Corrupt)?;
+    let mut q = sql(store.connection.prepare("SELECT c.node_instance_id,c.attempt,c.last_event_seq FROM code_runs c JOIN node_instances n ON n.id=c.node_instance_id WHERE n.flow_instance_id=?1"))?;
+    let rows = sql(q.query_map([&flow.id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, u32>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }))?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .map_err(|_| Error::Corrupt)?;
+    if rows.iter().any(|(id, attempt, seq)| {
+        id != &code.id || *attempt == 0 || *attempt > code.attempt || *seq >= cutoff
+    }) {
+        return Err(Error::Corrupt);
+    }
+    if rows.is_empty()
+        && !matches!(
+            code.status,
+            NodeStatus::Skipped | NodeStatus::Cancelled | NodeStatus::Failed | NodeStatus::Pending
+        )
+    {
+        return Err(Error::Corrupt);
+    }
+    let events = store.events(Some(&flow.id))?;
+    for event in &events {
+        if event.kind.starts_with("AgentLaunch") && event.seq >= cutoff {
+            return Err(Error::Corrupt);
+        }
+        if event.kind.starts_with("Code")
+            && (event.seq >= cutoff || event.node_instance_id.as_deref() != Some(code.id.as_str()))
+        {
+            return Err(Error::Corrupt);
+        }
+    }
+    crate::code::journal::verify(store, &flow.id, &events)?;
+    Ok(crate::code::journal::settled_receipt(store, &code.id)?
+        && crate::code::journal::cleanup_complete(&events, cutoff - 1)?)
 }

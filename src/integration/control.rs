@@ -331,14 +331,21 @@ impl Control {
         if !Arc::ptr_eq(&owned, &engine) {
             return Err(Error::PermissionDenied);
         }
+        let mixed = proof.mixed();
+        super::cleanup::retain_detach_owner(self.authority.clone(), engine.clone(), &self.path)?;
+        if mixed && let Some(result) = super::cleanup::resume_code(&self.path, &self.authority)? {
+            result?;
+        }
         if let Some(result) = super::cleanup::resume_stopped_driver(&self.authority, &self.path)? {
             return result;
         }
-        super::cleanup::retain_detach_owner(self.authority.clone(), engine.clone(), &self.path)?;
         // Q is confirmed on the native producer's original retained connection.
         // The following joins and native Closed checks remain separate proofs.
         engine.stop_quarantined_driver().await?;
         engine.cleanup_quarantined_secret(&self.authority).await?;
+        if mixed {
+            super::cleanup::recover_code(&mut self.store()?, &self.authority)?;
+        }
         super::cleanup::finish_stopped_driver(StoppedDriver {
             authority: self.authority.clone(),
             engine,

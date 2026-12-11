@@ -421,3 +421,27 @@ pub(super) fn release_completed(store: &Store, authority: &Arc<Authority>) -> Re
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../../tests/support/m3_code_retention_independent.rs"]
 mod independent;
+
+/// Read-only publication exclusion; never constructs Authority or a receipt.
+#[cfg(windows)]
+pub(in crate::integration) fn unconfirmed(path: &Path, operation: &str) -> Result<bool> {
+    let path = path.canonicalize().map_err(|_| Error::Storage)?;
+    let pending = registry()
+        .lock()
+        .map_err(|_| Error::Storage)?
+        .get(&(path, operation.to_owned()))
+        .cloned();
+    let Some(pending) = pending else {
+        return Ok(false);
+    };
+    Ok(!pending
+        .body
+        .lock()
+        .map_err(|_| Error::Storage)?
+        .batch
+        .done())
+}
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+#[path = "../../../tests/support/m3_plain_code_union_independent.rs"]
+mod plain_code_independent;

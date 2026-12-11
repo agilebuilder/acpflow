@@ -5,6 +5,7 @@ pub(crate) mod compat;
 #[cfg(feature = "test-hooks")]
 pub mod diagnostics;
 pub mod frozen;
+pub mod integration_worker;
 pub mod journal;
 pub mod ledger;
 pub mod lifetime;

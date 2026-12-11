@@ -146,6 +146,7 @@ impl PlainAgentSelection {
 pub(crate) struct PlainAgentHost {
     database: PathBuf,
     installation: String,
+    worker: Option<crate::code::integration_worker::IntegrationWorker>,
     expected:
         Option<std::collections::BTreeMap<String, crate::agent_process::plain_model::Deployment>>,
 }
@@ -155,6 +156,7 @@ impl PlainAgentHost {
         let api = super::facade::Integration::open(database)?;
         let host = Self {
             expected: None,
+            worker: None,
             database: dunce::canonicalize(api.store.database_path())
                 .map_err(|_| Error::Configuration)?,
             installation: crate::store::sql(api.store.connection.query_row(
@@ -185,6 +187,9 @@ impl PlainAgentHost {
         Ok(())
     }
     pub(crate) fn matches_definition(&self, frozen: &FrozenDefinition) -> Result<()> {
+        if frozen.integration_worker != self.worker {
+            return Err(Error::PermissionDenied);
+        }
         if let Some(expected) = &self.expected {
             matches_plain_selection(frozen, expected)
         } else {
@@ -217,8 +222,20 @@ impl PlainAgentHost {
                 |row| row.get(0),
             ))?,
             expected: Some(expected),
+            worker: None,
         };
         host.matches_store(store)?;
+        Ok(host)
+    }
+    #[cfg(windows)]
+    pub(in crate::integration) fn windows_code_selected(
+        store: &crate::store::Store,
+        expected: std::collections::BTreeMap<String, crate::agent_process::plain_model::Deployment>,
+        worker: crate::code::integration_worker::IntegrationWorker,
+    ) -> Result<Self> {
+        worker.validate()?;
+        let mut host = Self::windows_selected(store, expected)?;
+        host.worker = Some(worker);
         Ok(host)
     }
     pub(crate) fn configure(self: &Arc<Self>, engine: Engine) -> Result<Engine> {
@@ -236,6 +253,9 @@ impl PlainAgentHost {
 
 /// Pure frozen validation; creates no host, launch or cleanup authority.
 pub(crate) fn matches_plain_shape(frozen: &FrozenDefinition) -> Result<()> {
+    if frozen.integration_worker.is_some() {
+        return crate::code::integration_worker::IntegrationWorker::validate_frozen(frozen);
+    }
     let descriptor = frozen
         .plain_agent_custody
         .as_ref()

@@ -107,6 +107,7 @@ impl Session {
 struct Adapter {
     profile: Arc<LaunchProfile>,
     plain_host: Option<Arc<super::plain_host_file::PlainHostFile>>,
+    plain_code_host: Option<Arc<super::plain_code_host_file::PlainCodeHostFile>>,
     ready: AtomicBool,
     approval: AtomicBool,
     permission: AtomicBool,
@@ -237,7 +238,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_inner(profile, None, input, output).await
+    serve_inner(profile, None, None, input, output).await
 }
 
 /// Whole protected native carrier. Configuration cannot come from wire input.
@@ -256,11 +257,26 @@ where
     if profile.worker().is_some() {
         return Err(crate::Error::PermissionDenied);
     }
-    Ok(serve_inner(profile, Some(Arc::new(host)), input, output).await)
+    Ok(serve_inner(profile, Some(Arc::new(host)), None, input, output).await)
+}
+/// Whole explicitly configured Agent-to-Code carrier; never selected over RPC.
+pub async fn serve_with_plain_code_host<R, W>(
+    profile: &std::path::Path,
+    host: &std::path::Path,
+    input: R,
+    output: W,
+) -> crate::Result<Disconnect>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (profile, host) = LaunchProfile::open_with_plain_code_host(profile, host)?;
+    Ok(serve_inner(profile, None, Some(Arc::new(host)), input, output).await)
 }
 async fn serve_inner<R, W>(
     profile: LaunchProfile,
     plain_host: Option<Arc<super::plain_host_file::PlainHostFile>>,
+    plain_code_host: Option<Arc<super::plain_code_host_file::PlainCodeHostFile>>,
     input: R,
     output: W,
 ) -> Disconnect
@@ -272,6 +288,7 @@ where
     let adapter = Arc::new(Adapter {
         profile: Arc::new(profile),
         plain_host,
+        plain_code_host,
         ready: AtomicBool::new(false),
         approval: AtomicBool::new(false),
         permission: AtomicBool::new(false),
@@ -303,8 +320,8 @@ where
                 && request.meta.as_ref().and_then(|m|m.get(META)).is_some_and(|m|m["interactions"]==true);
             initialize.question.store(questions,Ordering::Release);
             let mut response = InitializeResponse::new(ProtocolVersion::V1);
-            response.agent_capabilities.load_session=initialize.plain_host.is_none();
-            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":initialize.plain_host.is_none(),"conversationVersion":1,"interactions":questions,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"eventReplay":true,"projectionVersion":1}})).map_err(unavailable)?);
+            response.agent_capabilities.load_session=initialize.plain_host.is_none() && initialize.plain_code_host.is_none();
+            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":(initialize.plain_host.is_none() && initialize.plain_code_host.is_none()),"conversationVersion":1,"interactions":questions,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"eventReplay":true,"projectionVersion":1}})).map_err(unavailable)?);
             responder.respond(response)
         },agent_client_protocol::on_receive_request!())
         .on_receive_request(async move |request:NewSessionRequest,responder,_cx| {
@@ -316,10 +333,10 @@ where
             if sessions.len() >= MAX_SESSIONS {return Err(error(-32010));}
             let (api,caller) = if let Some(host) = &new_session.plain_host {
                 new_session.profile.connect_with_plain_host(host)
-            } else { new_session.profile.connect() }.map_err(|_|error(-32014))?;
+            } else if let Some(host) = &new_session.plain_code_host { new_session.profile.connect_with_plain_code_host(host) } else { new_session.profile.connect() }.map_err(|_|error(-32014))?;
             let conversation=api.new_conversation(&caller).map_err(start_error)?;
             let id=conversation.id().to_owned();
-            let session=Session::new(api,caller,conversation,new_session.plain_host.is_some());
+            let session=Session::new(api,caller,conversation,new_session.plain_host.is_some() || new_session.plain_code_host.is_some());
             start_publisher(&session,new_session.sink.clone())?;
             sessions.insert(id.clone(),session);
             // request.cwd deliberately grants no filesystem authority.
@@ -510,7 +527,10 @@ async fn load(
     adapter: Arc<Adapter>,
     request: LoadSessionRequest,
 ) -> Result<LoadSessionResponse, Error> {
-    if adapter.plain_host.is_some() || !request.mcp_servers.is_empty() {
+    if adapter.plain_host.is_some()
+        || adapter.plain_code_host.is_some()
+        || !request.mcp_servers.is_empty()
+    {
         return Err(error(-32012));
     }
     let id = request.session_id.to_string();

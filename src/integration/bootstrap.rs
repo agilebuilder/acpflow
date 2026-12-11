@@ -45,7 +45,7 @@ pub fn command(name: &str, args: &[OsString]) -> Result<serde_json::Value> {
             LaunchProfile::create_directory(&directory)?;
             Ok(serde_json::json!({"created":true}))
         }
-        "plain-host" => {
+        "plain-host" | "plain-code-host" => {
             let database = path("--db")?;
             let node = flags
                 .remove("--node")
@@ -59,10 +59,28 @@ pub fn command(name: &str, args: &[OsString]) -> Result<serde_json::Value> {
                 .remove("--out")
                 .map(PathBuf::from)
                 .ok_or(Error::Configuration)?;
+            let worker = if name == "plain-code-host" {
+                Some(
+                    flags
+                        .remove("--code-worker")
+                        .map(PathBuf::from)
+                        .ok_or(Error::Configuration)?,
+                )
+            } else {
+                None
+            };
             if !flags.is_empty() {
                 return Err(Error::Configuration);
             }
-            super::plain_host_file::PlainHostFile::create(&output, &database, &node, &launcher)?;
+            if let Some(worker) = worker {
+                super::plain_code_host_file::PlainCodeHostFile::create(
+                    &output, &database, &node, &launcher, &worker,
+                )?;
+            } else {
+                super::plain_host_file::PlainHostFile::create(
+                    &output, &database, &node, &launcher,
+                )?;
+            }
             Ok(serde_json::json!({"created":true}))
         }
         "init" => {
@@ -88,6 +106,10 @@ pub fn command(name: &str, args: &[OsString]) -> Result<serde_json::Value> {
             };
             let questions = flags.remove("--questions").map(PathBuf::from);
             let plain_host = flags.remove("--plain-agent-host").map(PathBuf::from);
+            let mixed = flags.remove("--plain-code-host").map(PathBuf::from);
+            if mixed.is_some() && (plain_host.is_some() || worker.is_some() || interaction != 3) {
+                return Err(Error::Configuration);
+            }
             if plain_host.is_some() && (interaction != 3 || worker.is_some()) {
                 return Err(Error::Configuration);
             }
@@ -107,6 +129,20 @@ pub fn command(name: &str, args: &[OsString]) -> Result<serde_json::Value> {
                     .map_err(|_| Error::Configuration)?;
                 let questions = super::question::QuestionPolicy::parse(&bytes)
                     .map_err(|_| Error::Configuration)?;
+                if let Some(host) = mixed {
+                    let catalog = LaunchProfile::provision_plain_code_interactive(
+                        &profile,
+                        &db,
+                        &[Registration {
+                            id: &workflow,
+                            definition: &definition,
+                            workspace: &workspace,
+                        }],
+                        &questions,
+                        &host,
+                    )?;
+                    return serde_json::to_value(catalog).map_err(|_| Error::Storage);
+                }
                 if let Some(host) = plain_host {
                     let catalog = LaunchProfile::provision_plain_interactive(
                         &profile,

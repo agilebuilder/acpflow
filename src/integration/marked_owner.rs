@@ -76,6 +76,12 @@ impl Fence {
             .engine
             .check_integration_owner(&self.authority, &joined.path)?;
         Ok(Quiesced {
+            mixed: self
+                .store
+                .flow(&self.authority.flow)?
+                .definition
+                .integration_worker
+                .is_some(),
             authority: self.authority.clone(),
             engine: joined.engine.clone(),
             path: joined.path.clone(),
@@ -94,11 +100,15 @@ struct Joined {
 /// Actual joined producer plus confirmed original-connection Q, not native D.
 /// Contains no SQLite reference across an await.
 pub(in crate::integration) struct Quiesced {
+    mixed: bool,
     authority: Arc<super::guard::Authority>,
     engine: Arc<Engine>,
     path: PathBuf,
 }
 impl Quiesced {
+    pub(in crate::integration) fn mixed(&self) -> bool {
+        self.mixed
+    }
     pub(in crate::integration) fn check(
         &self,
         authority: &Arc<super::guard::Authority>,
@@ -115,6 +125,7 @@ impl Quiesced {
     }
 }
 struct Body {
+    worker_pin: Option<Arc<super::mixed_worker::PinnedWorker>>,
     held: Option<Controller>,
     engine: Option<Arc<Engine>>,
     fence: Option<Fence>,
@@ -138,6 +149,7 @@ pub(crate) struct Owner {
 impl Owner {
     /// Preserve the actual Controller before any fallible preparation or await.
     pub(crate) fn register(controller: Controller, caller: Arc<Caller>) -> Result<Arc<Self>> {
+        let worker_pin = controller.worker_pin.clone();
         let control = controller.control();
         let key = (
             control.path.clone(),
@@ -150,6 +162,7 @@ impl Owner {
             caller,
             control,
             body: AsyncMutex::new(Body {
+                worker_pin,
                 held: Some(controller),
                 engine: None,
                 fence: None,
@@ -247,11 +260,6 @@ impl Owner {
         F: FnOnce(super::live::LiveController, PathBuf) -> Fut,
         Fut: Future<Output = Result<Value>> + Send + 'static,
     {
-        // The current frozen Plain shape excludes Code. Do not accidentally
-        // extend its capability by accepting a worker for a future transport.
-        if worker_path.is_some() {
-            return Err(Error::PermissionDenied);
-        }
         let mut worker = self.worker.lock().await;
         if worker.is_some() || self.released() {
             return Err(Error::Busy);
@@ -264,6 +272,18 @@ impl Owner {
             || self.caller.principal != self.control.authority.principal
             || self.caller.session != self.control.authority.session
         {
+            return Err(Error::PermissionDenied);
+        }
+        if let Some(pin) = &body.worker_pin {
+            let controller = body.held.as_ref().ok_or(Error::Busy)?;
+            pin.check(
+                &controller
+                    .open_store()?
+                    .flow(&self.control.authority.flow)?
+                    .definition,
+                worker_path,
+            )?;
+        } else if worker_path.is_some() {
             return Err(Error::PermissionDenied);
         }
         if body.fence.is_none() {
@@ -355,6 +375,7 @@ impl Owner {
         // Only actual result-bearing native D permits release of these resources.
         self.released.store(true, Ordering::Release);
         body.fence.take();
+        body.worker_pin.take();
         body.engine.take();
         body.joined.take();
         let mut all = registry().lock().unwrap_or_else(|error| error.into_inner());

@@ -734,6 +734,12 @@ pub struct FrozenDefinition {
         deserialize_with = "crate::agent_process::plain_bindings::deserialize"
     )]
     pub plain_agent_custody: Option<crate::agent_process::plain_model::Descriptor>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::code::integration_worker::deserialize"
+    )]
+    pub integration_worker: Option<crate::code::integration_worker::IntegrationWorker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_privacy: Option<String>,
     #[serde(
@@ -776,6 +782,7 @@ impl LoadedDefinition {
             execution_policy: None,
             agent_vm_profiles: None,
             plain_agent_custody: None,
+            integration_worker: None,
             secret_bindings: None,
             agent_executor: self
                 .definition
@@ -806,6 +813,7 @@ impl LoadedDefinition {
     }
     fn from_frozen_mode(frozen: FrozenDefinition, audit: bool) -> Result<Self> {
         crate::agent_process::plain_bindings::validate_shape(&frozen)?;
+        crate::code::integration_worker::IntegrationWorker::validate_frozen(&frozen)?;
         crate::agent_process::journal::validate_frozen(&frozen)?;
         crate::agent_process::macos_bindings::validate_shape(&frozen)?;
         crate::agent_process::privacy::validate_frozen(&frozen)?;

@@ -11,7 +11,7 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::*;
 
-pub(super) struct PinnedLauncher {
+pub(crate) struct PinnedLauncher {
     path: PathBuf,
     _file: File,
     _ancestors: Vec<File>,
@@ -51,7 +51,7 @@ fn exact(file: &File, expected: &Path) -> Result<()> {
     Ok(())
 }
 impl PinnedLauncher {
-    pub(super) fn open(asset: &Asset) -> Result<Self> {
+    pub(crate) fn open(asset: &Asset) -> Result<Self> {
         Deployment::WindowsJob {
             launcher: asset.clone(),
         }
@@ -148,7 +148,7 @@ impl PinnedLauncher {
             _ancestors: ancestors,
         })
     }
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }

@@ -135,6 +135,7 @@ impl Client {
         let (channel, sink, wire) = Wire::with_questions();
         let adapter = Arc::new(Adapter {
             profile: Arc::new(profile),
+            plain_code_host: None,
             plain_host: Some(Arc::new(host)),
             ready: AtomicBool::new(true),
             approval: AtomicBool::new(true),

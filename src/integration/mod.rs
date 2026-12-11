@@ -23,7 +23,10 @@ mod mcp_observation;
 mod mcp_question;
 mod mcp_schema;
 pub mod mcp_stdio;
+#[cfg(windows)]
+pub(crate) mod mixed_worker;
 pub mod native;
+pub(crate) mod plain_code_host_file;
 pub(crate) mod plain_history;
 pub(crate) mod plain_host_file;
 pub mod plain_metadata;
