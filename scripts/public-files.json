@@ -317,6 +317,7 @@
     "tests/m3_approval.rs",
     "tests/m3_approval_independent.rs",
     "tests/m3_bootstrap.rs",
+    "tests/m3_code_b_acp_independent.rs",
     "tests/m3_control_independent.rs",
     "tests/m3_conversation_history.rs",
     "tests/m3_conversation_history_independent.rs",
