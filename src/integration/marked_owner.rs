@@ -10,6 +10,7 @@ use crate::{Error, Result, engine::Engine, store::Store};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    future::Future,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -206,8 +207,36 @@ impl Owner {
         *worker = Some(tokio::spawn(async move { owned.complete().await }));
         Ok(())
     }
-    /// Preparing the real Engine neither drives it nor consumes the Controller on error.
+    /// Keep the existing MCP producer as a wrapper over the same retained owner.
     pub(crate) async fn start_broker(self: &Arc<Self>, broker: Broker) -> Result<()> {
+        if broker.caller.installation != self.caller.installation
+            || broker.caller.principal != self.caller.principal
+            || broker.caller.session != self.caller.session
+        {
+            return Err(Error::PermissionDenied);
+        }
+        self.start_producer(Arc::new(|_| Ok(())), None, move |live, path| {
+            super::mcp_form::drive(live, path, broker)
+        })
+        .await
+    }
+    /// Prepare once, then admit only the actual transport producer. The private
+    /// closure is not wire-selected; custody and cleanup remain in this Owner.
+    pub(crate) async fn start_producer<F, Fut>(
+        self: &Arc<Self>,
+        observer: crate::engine::Observer,
+        worker_path: Option<&Path>,
+        producer: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(super::live::LiveController, PathBuf) -> Fut,
+        Fut: Future<Output = Result<Value>> + Send + 'static,
+    {
+        // The current frozen Plain shape excludes Code. Do not accidentally
+        // extend its capability by accepting a worker for a future transport.
+        if worker_path.is_some() {
+            return Err(Error::PermissionDenied);
+        }
         let mut worker = self.worker.lock().await;
         if worker.is_some() || self.released() {
             return Err(Error::Busy);
@@ -216,10 +245,7 @@ impl Owner {
         if body.task.is_some() || body.joined.is_some() {
             return Err(Error::Busy);
         }
-        if broker.caller.installation != self.caller.installation
-            || broker.caller.principal != self.caller.principal
-            || broker.caller.session != self.caller.session
-            || self.caller.installation != self.control.authority.installation
+        if self.caller.installation != self.control.authority.installation
             || self.caller.principal != self.control.authority.principal
             || self.caller.session != self.control.authority.session
         {
@@ -239,16 +265,11 @@ impl Owner {
             });
         }
         let Body { held, engine, .. } = &mut *body;
-        let live = Controller::into_live_retained_held(
-            held,
-            &self.caller,
-            Arc::new(|_| Ok(())),
-            None,
-            engine,
-        )?;
+        let live =
+            Controller::into_live_retained_held(held, &self.caller, observer, worker_path, engine)?;
         // The strong Engine slot is installed before this actual task is admitted.
         let path = self.control.path.clone();
-        body.task = Some(tokio::spawn(super::mcp_form::drive(live, path, broker)));
+        body.task = Some(tokio::spawn(producer(live, path)));
         let owned = self.clone();
         *worker = Some(tokio::spawn(async move { owned.complete().await }));
         Ok(())
