@@ -12,6 +12,7 @@ use std::{
     },
 };
 use url::Url;
+pub(crate) mod validator_cache;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,7 +133,24 @@ impl CompiledSchema {
         )
     }
     pub fn from_snapshot(snapshot: SchemaSnapshot) -> Result<Self> {
-        Self::compile(snapshot, true)
+        use validator_cache::Domain;
+        let key = validator_cache::key(&snapshot);
+        if let Some(key) = &key
+            && let Some(validator) = validator_cache::get(Domain::FrozenDraft7, key)
+        {
+            return Ok(Self {
+                snapshot,
+                validator,
+            });
+        }
+        // Only frozen, fully supplied resources are reusable. Filesystem-backed
+        // load/inline calls still perform their original fresh resource discovery.
+        let mut compiled = Self::compile(snapshot, true)?;
+        if let Some(key) = key {
+            compiled.validator =
+                validator_cache::remember(Domain::FrozenDraft7, key, compiled.validator);
+        }
+        Ok(compiled)
     }
     fn compile(snapshot: SchemaSnapshot, frozen: bool) -> Result<Self> {
         draft7(&snapshot.root)?;

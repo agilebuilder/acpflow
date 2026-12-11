@@ -131,7 +131,7 @@ impl QuestionPolicy {
 
 pub struct QuestionSchema {
     raw: Value,
-    validator: jsonschema::Validator,
+    validator: std::sync::Arc<jsonschema::Validator>,
 }
 impl QuestionSchema {
     pub fn new(schema: &Value, known: &[String]) -> Result<Self> {
@@ -213,13 +213,27 @@ impl QuestionSchema {
         Ok(())
     }
 }
-fn compile(schema: &Value) -> Result<jsonschema::Validator> {
+fn compile(schema: &Value) -> Result<std::sync::Arc<jsonschema::Validator>> {
+    use crate::schema::validator_cache::{self, Domain};
+    let key = validator_cache::key(schema);
+    if let Some(key) = &key
+        && let Some(validator) = validator_cache::get(Domain::QuestionDraft7Formats, key)
+    {
+        return Ok(validator);
+    }
     // Every schema keyword is allowlisted first: no references or IO retrieval.
-    jsonschema::options()
-        .with_draft(jsonschema::Draft::Draft7)
-        .should_validate_formats(true)
-        .build(schema)
-        .map_err(|_| QuestionError::Unsupported)
+    let validator = std::sync::Arc::new(
+        jsonschema::options()
+            .with_draft(jsonschema::Draft::Draft7)
+            .should_validate_formats(true)
+            .build(schema)
+            .map_err(|_| QuestionError::Unsupported)?,
+    );
+    Ok(if let Some(key) = key {
+        validator_cache::remember(Domain::QuestionDraft7Formats, key, validator)
+    } else {
+        validator
+    })
 }
 fn only(object: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
