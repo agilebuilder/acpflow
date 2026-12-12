@@ -726,3 +726,6 @@ async fn independent_linux_l6_creator_loss_paused_epoch_explicit_continue() {
     locks_free(&seed.root, operation, flow);
     outbox_pending(&seed.root);
 }
+
+#[path = "m3_linux_normal_entry_independent.rs"]
+mod normal_entry;

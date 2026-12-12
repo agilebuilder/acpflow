@@ -430,6 +430,8 @@
     "tests/support/m3_linux_native_epoch_independent.rs",
     "tests/support/m3_linux_native_independent.rs",
     "tests/support/m3_linux_native_peer.py",
+    "tests/support/m3_linux_normal_consumer.rs",
+    "tests/support/m3_linux_normal_entry_independent.rs",
     "tests/support/m3_linux_plain_asset_independent.rs",
     "tests/support/m3_linux_plain_parent_native_independent.rs",
     "tests/support/m3_linux_plain_record_completion_independent.rs",
