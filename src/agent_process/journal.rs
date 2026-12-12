@@ -997,11 +997,11 @@ fn replay_verified(connection: &Connection, flow: &str, events: &[Event]) -> Res
                     .as_ref()
                     .map(super::plain_protocol::StoredReady::close_hash)
                     .transpose()?;
-                if (record.purpose.is_some()
-                    && (record.origin.linux.is_some() || record.origin.macos.is_some()))
+                if (record.purpose.is_some() && record.origin.macos.is_some())
                     || record.birth_node_id != node_id
                     || record.closed
-                    || ((record.origin.linux.is_some() || record.origin.macos.is_some())
+                    || (record.purpose.is_none()
+                        && (record.origin.linux.is_some() || record.origin.macos.is_some())
                         && !record.revoked)
                     || ready_hash != expected
                     || !matches!(callbacks.as_str(), "scope" | "parent_exited")
