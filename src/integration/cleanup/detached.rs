@@ -8,26 +8,26 @@ use std::{
     path::{Path, PathBuf},
     sync::OnceLock,
 };
-#[cfg(all(test, windows, feature = "test-hooks"))]
+#[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
 #[derive(Clone, Copy)]
 pub(crate) enum CommitFault {
     AbortBeforeCommit,
     LoseObservation,
     BlockConfirmation,
 }
-#[cfg(all(test, windows, feature = "test-hooks"))]
+#[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
 std::thread_local! {
     static COMMIT_FAULT: std::cell::RefCell<Option<(Option<String>, CommitFault)>> = const { std::cell::RefCell::new(None) };
     static BLOCK_CONFIRM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-#[cfg(all(test, windows, feature = "test-hooks"))]
+#[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
 pub(crate) fn commit_fault(fault: CommitFault) {
     COMMIT_FAULT.with(|slot| {
         assert!(slot.borrow().is_none());
         *slot.borrow_mut() = Some((None, fault));
     });
 }
-#[cfg(all(test, windows, feature = "test-hooks"))]
+#[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
 pub(crate) fn commit_fault_for(operation: &str, fault: CommitFault) {
     COMMIT_FAULT.with(|slot| {
         assert!(slot.borrow().is_none());
@@ -303,7 +303,7 @@ pub(super) fn prepare(
         events: entries,
         known_commit: false,
     });
-    #[cfg(all(test, windows, feature = "test-hooks"))]
+    #[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
     let fault = COMMIT_FAULT.with(|slot| {
         let mut pending = slot.borrow_mut();
         if pending
@@ -315,7 +315,7 @@ pub(super) fn prepare(
             None
         }
     });
-    #[cfg(all(test, windows, feature = "test-hooks"))]
+    #[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
     if matches!(fault, Some(CommitFault::AbortBeforeCommit)) {
         return Err(Error::Storage);
     }
@@ -325,7 +325,7 @@ pub(super) fn prepare(
     if committed.is_ok() {
         retained.as_mut().ok_or(Error::Corrupt)?.known_commit = true;
     }
-    #[cfg(all(test, windows, feature = "test-hooks"))]
+    #[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
     if committed.is_ok()
         && matches!(
             fault,
@@ -366,7 +366,7 @@ pub(super) fn confirm(
     ids: &[String],
     receipt: &FinalReceipt,
 ) -> Result<Confirmation> {
-    #[cfg(all(test, windows, feature = "test-hooks"))]
+    #[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
     if BLOCK_CONFIRM.with(|slot| slot.replace(false)) {
         return Err(Error::Busy);
     }

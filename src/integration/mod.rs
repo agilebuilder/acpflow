@@ -21,6 +21,8 @@ pub(crate) mod guard2;
 pub(crate) mod inner_question;
 pub mod interaction;
 pub mod live;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_cold_qualification;
 pub mod mcp;
 mod mcp_form;
 mod mcp_json;
