@@ -926,3 +926,7 @@ impl tokio::io::AsyncWrite for PlainTransportWrite {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
+
+#[cfg(all(test, target_os = "linux", feature = "integration"))]
+#[path = "../../tests/support/m3_linux_plain_parent_native_independent.rs"]
+mod independent;
