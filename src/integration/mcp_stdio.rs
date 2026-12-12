@@ -9,6 +9,12 @@ const MAX_BYTES: usize = 1024 * 1024;
 const VERSION: &str = "2025-11-25";
 const MAX_CUSTODY: usize = 8;
 
+#[derive(Default)]
+struct Connection {
+    #[cfg(target_os = "linux")]
+    linux: Option<Arc<super::plain_local::LinuxPlainSession>>,
+}
+
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "mcp_marked_uncertainty_independent.rs"]
 mod mcp_marked_uncertainty_independent;
@@ -120,7 +126,15 @@ pub async fn run(
 ) -> Result<()> {
     let profile = LaunchProfile::open(profile)?;
     let (api, caller) = profile.connect()?;
-    serve(profile, api, caller, input, output).await
+    serve(
+        profile,
+        api,
+        Arc::new(caller),
+        Connection::default(),
+        input,
+        output,
+    )
+    .await
 }
 
 /// Explicit local host declaration. No capable Integration or Controller leaves
@@ -131,19 +145,47 @@ pub async fn run_with_plain_host(
     input: impl AsyncRead + Unpin + Send + 'static,
     output: impl AsyncWrite + Unpin,
 ) -> Result<()> {
-    let (profile, host) = LaunchProfile::open_with_plain_host(profile, host)?;
-    let (api, caller) = profile.connect_with_plain_host(&host)?;
-    serve(profile, api, caller, input, output).await
+    #[cfg(target_os = "linux")]
+    {
+        let (profile, session) =
+            super::profile::LinuxPlainLaunchProfile::open(profile, host)?.into_mcp()?;
+        let (api, caller) = session.mcp_context()?;
+        return serve(
+            profile,
+            api,
+            caller,
+            Connection {
+                linux: Some(Arc::new(session)),
+            },
+            input,
+            output,
+        )
+        .await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (profile, host) = LaunchProfile::open_with_plain_host(profile, host)?;
+        let (api, caller) = profile.connect_with_plain_host(&host)?;
+        serve(
+            profile,
+            api,
+            Arc::new(caller),
+            Connection::default(),
+            input,
+            output,
+        )
+        .await
+    }
 }
 
 async fn serve(
     profile: LaunchProfile,
     mut api: super::facade::Integration,
-    caller: super::facade::Caller,
+    caller: Arc<super::facade::Caller>,
+    connection: Connection,
     input: impl AsyncRead + Unpin + Send + 'static,
     mut output: impl AsyncWrite + Unpin,
 ) -> Result<()> {
-    let caller = Arc::new(caller);
     let (prompts, mut prompt_receive) = tokio::sync::mpsc::channel::<super::mcp_form::Prompt>(1);
     let mut pending_form: Option<(String, tokio::sync::oneshot::Sender<Value>)> = None;
     let mut form_sequence = 0_u64;
@@ -199,7 +241,7 @@ async fn serve(
                         let _ = tokio::time::timeout(Duration::from_secs(30),driver.stop()).await;
                     }
                     retain(&mut retired,driver);
-                    if api.store.consistent_read(|store|caller.check(&store.connection,None)).is_err() {
+                    if api.inspect(&caller,&operation).is_err() {
                         return Err(Error::PermissionDenied);
                     }
                     let response = match result {
@@ -225,7 +267,7 @@ async fn serve(
                         continue;
                     }
                     if pending_form.is_some() { return Err(Error::Busy); }
-                    api.store.consistent_read(|store|caller.check(&store.connection,None))?;
+                    api.inspect(&caller,&prompt.operation)?;
                     let id=format!("server_form_{form_sequence}");
                     form_sequence=form_sequence.checked_add(1).ok_or(Error::Busy)?;
                     send(&mut output,json!({"jsonrpc":"2.0","id":id,"method":"elicitation/create","params":prompt.params})).await?;
@@ -277,14 +319,25 @@ async fn serve(
                         }
                         "initialize" if !negotiated => error(id,-32602,"invalid_initialize_params"),
                         "ping" if negotiated => json!({"jsonrpc":"2.0","id":id,"result":{}}),
-                        "tools/list" if initialized && list_params(request.get("params")) => match mcp::tools_for(&api,&caller,profile.catalog(),forms) {
+                        "tools/list" if initialized && list_params(request.get("params")) => match {
+                            #[cfg(target_os = "linux")]
+                            { if let Some(session) = &connection.linux { session.mcp_tools(forms) } else { mcp::tools_for(&api,&caller,profile.catalog(),forms) } }
+                            #[cfg(not(target_os = "linux"))]
+                            { mcp::tools_for(&api,&caller,profile.catalog(),forms) }
+                        } {
                             Ok(tools) => json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}}),
                             Err(_) => error(id,-32000,"catalog_unavailable"),
                         },
                         "tools/call" if initialized && active.is_none() && call_params(&request["params"]) => {
                             if retired.len()>=MAX_CUSTODY {
-                                let response=match mcp::replay_for(&api,&caller,profile.catalog(),
-                                    request["params"]["name"].as_str().unwrap_or(""),&request["params"]["arguments"],forms) {
+                                let response=match {
+                                    #[cfg(target_os = "linux")]
+                                    { if let Some(session) = &connection.linux {
+                                        mcp::replay_linux(session,&api,&caller,request["params"]["name"].as_str().unwrap_or(""),&request["params"]["arguments"],forms)
+                                    } else { mcp::replay_for(&api,&caller,profile.catalog(),request["params"]["name"].as_str().unwrap_or(""),&request["params"]["arguments"],forms) } }
+                                    #[cfg(not(target_os = "linux"))]
+                                    { mcp::replay_for(&api,&caller,profile.catalog(),request["params"]["name"].as_str().unwrap_or(""),&request["params"]["arguments"],forms) }
+                                } {
                                     Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                                     Err(_) => error(id,-32000,"busy"),
                                 };
@@ -292,8 +345,16 @@ async fn serve(
                                 continue;
                             }
                             let broker=forms.then(||super::mcp_form::Broker {caller:caller.clone(),prompts:prompts.clone()});
-                            match mcp::start_for(&mut api,&caller,profile.catalog(),request["params"]["name"].as_str().unwrap_or(""),
-                                &request["params"]["arguments"],profile.worker(),broker).await {
+                            match {
+                                #[cfg(target_os = "linux")]
+                                { if let Some(session) = &connection.linux {
+                                    mcp::start_linux(session,&api,&caller,request["params"]["name"].as_str().unwrap_or(""),&request["params"]["arguments"],broker)
+                                } else {
+                                    mcp::start_for(&mut api,&caller,profile.catalog(),request["params"]["name"].as_str().unwrap_or(""),&request["params"]["arguments"],profile.worker(),broker).await
+                                } }
+                                #[cfg(not(target_os = "linux"))]
+                                { mcp::start_for(&mut api,&caller,profile.catalog(),request["params"]["name"].as_str().unwrap_or(""),&request["params"]["arguments"],profile.worker(),broker).await }
+                            } {
                                 Ok(mcp::Call::Ready(result)) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                                 Ok(mcp::Call::Running(driver)) => {
                                     active_params = call_identity(&request["params"]);
@@ -306,6 +367,7 @@ async fn serve(
                         }
                         "tools/call" if initialized && active.is_some() && call_params(&request["params"]) && call_identity(&request["params"]) == active_params => {
                             let operation=&active.as_ref().ok_or(Error::Corrupt)?.1.operation_id;
+                            api.inspect(&caller,operation)?;
                             json!({"jsonrpc":"2.0","id":id,"result":mcp::pending(operation)?})
                         }
                         "tools/call" if initialized && active.is_some() => error(id,-32000,"busy"),
@@ -323,15 +385,31 @@ async fn serve(
         retired.push(driver);
     }
     // Fence every incurred owner synchronously, then make exactly one explicit
-    // close attempt per owner within one shared deadline. Unknown native/commit
-    // responsibility stays in its original registry after this carrier drops.
-    for driver in &retired {
-        driver.request_stop();
+    // close attempt per owner within one shared deadline. A Linux session also
+    // owns prefixes from failed Start calls that returned no Driver.
+    for driver in &mut retired {
+        driver.prepare_connection_close();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(session) = &connection.linux {
+        session.fence();
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(30), session.close_mcp()).await,
+            Ok(Ok(()))
+        ) {
+            // No success/exit can abandon the original failed-create prefix or
+            // native keeper. Remain cleanup-only without retrying business or
+            // repeatedly issuing close after an uncertain attempt.
+            std::future::pending::<()>().await;
+        }
+        return outcome;
     }
     let _ = tokio::time::timeout(
         Duration::from_secs(30),
         futures_util::future::join_all(retired.iter_mut().map(mcp::Driver::stop)),
     )
     .await;
+    #[cfg(not(target_os = "linux"))]
+    let _ = connection;
     outcome
 }

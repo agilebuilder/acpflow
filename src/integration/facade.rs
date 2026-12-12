@@ -764,6 +764,29 @@ impl Integration {
         self.plain_host = Some(Arc::new(host));
         Ok(self)
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn linux_mcp_supported(&self, bundle: &Bundle) -> Result<bool> {
+        if bundle.profile != "interactive_v1"
+            || bundle.definition.integration_worker.is_some()
+            || !bundle
+                .questions
+                .as_ref()
+                .and_then(|q| q.get("nodes"))
+                .and_then(Value::as_object)
+                .is_some_and(|nodes| nodes.is_empty())
+        {
+            return Ok(false);
+        }
+        if super::native::matches_plain_shape(&bundle.definition).is_err() {
+            return Ok(false);
+        }
+        let Some(host) = &self.plain_host else {
+            return Ok(false);
+        };
+        host.matches_store(&self.store)?;
+        host.matches_definition(&bundle.definition)?;
+        Ok(true)
+    }
     pub(crate) fn plain_mcp_supported(&self, bundle: &Bundle) -> Result<bool> {
         // Local Linux Start is a distinct retained consumer. Its host does not
         // qualify MCP's Windows-only producer/publication path after Start.

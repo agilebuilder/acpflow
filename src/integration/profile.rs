@@ -582,6 +582,10 @@ impl LinuxPlainLaunchProfile {
     pub fn catalog(&self) -> &[CatalogEntry] {
         self.profile.catalog()
     }
+    pub(super) fn into_mcp(self) -> Result<(LaunchProfile, super::plain_local::LinuxPlainSession)> {
+        let session = self.connect()?;
+        Ok((self.profile, session))
+    }
     pub fn connect(&self) -> Result<super::plain_local::LinuxPlainSession> {
         // Fresh asset access completes before the consistent-read transaction.
         let current =

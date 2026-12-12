@@ -12,7 +12,13 @@ fn name(entry: &CatalogEntry) -> Result<String> {
     Ok(format!("flow_{}", event::digest(identity.as_bytes())))
 }
 
-fn supported(api: &Integration, bundle: &Bundle, forms: bool) -> Result<bool> {
+fn supported_mode(api: &Integration, bundle: &Bundle, forms: bool, linux: bool) -> Result<bool> {
+    if linux {
+        #[cfg(target_os = "linux")]
+        return Ok(forms && api.linux_mcp_supported(bundle)?);
+        #[cfg(not(target_os = "linux"))]
+        return Ok(false);
+    }
     if bundle.definition.plain_agent_custody.is_some() {
         return Ok(forms && api.plain_mcp_supported(bundle)?);
     }
@@ -85,13 +91,22 @@ pub(crate) fn tools_for(
     catalog: &[CatalogEntry],
     forms: bool,
 ) -> Result<Vec<Value>> {
+    tools_for_mode(api, caller, catalog, forms, false)
+}
+pub(super) fn tools_for_mode(
+    api: &Integration,
+    caller: &Caller,
+    catalog: &[CatalogEntry],
+    forms: bool,
+    linux: bool,
+) -> Result<Vec<Value>> {
     api.store.consistent_read(|store| {
         caller.check(&store.connection, None)?;
         catalog.iter().filter_map(|entry| {
             let read = || -> Result<Option<Value>> {
             caller.check(&store.connection, Some((&entry.workflow, &entry.revision)))?;
             let bundle = Bundle::read(&store.connection, &entry.workflow, &entry.revision)?;
-            if !supported(api,&bundle,forms)? { return Ok(None); }
+            if !supported_mode(api,&bundle,forms,linux)? { return Ok(None); }
             Ok(Some(json!({"name":name(entry)?,
                 "title":entry.workflow,
                 "inputSchema":super::mcp_schema::input(bundle.definition.input_schema.as_ref())?,
@@ -111,6 +126,14 @@ pub struct Driver {
 }
 enum DriverKind {
     Legacy(LegacyDriver),
+    #[cfg(target_os = "linux")]
+    Linux {
+        _session: Arc<super::plain_local::LinuxPlainSession>,
+        controller: Arc<super::plain_local::LinuxPlainController>,
+        preparation:
+            Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>>,
+        preparation_failed: bool,
+    },
     #[cfg(windows)]
     Marked {
         owner: Arc<super::marked_owner::Owner>,
@@ -129,6 +152,8 @@ impl Driver {
     pub(crate) fn retains_lock(&self) -> bool {
         match &self.kind {
             DriverKind::Legacy(driver) => driver.retains_lock(),
+            #[cfg(target_os = "linux")]
+            DriverKind::Linux { controller, .. } => !controller.released(),
             #[cfg(windows)]
             DriverKind::Marked { owner, .. } => !owner.released(),
         }
@@ -136,6 +161,8 @@ impl Driver {
     pub(crate) fn needs_completed_observation(&self) -> bool {
         match &self.kind {
             DriverKind::Legacy(_) => false,
+            #[cfg(target_os = "linux")]
+            DriverKind::Linux { .. } => true,
             #[cfg(windows)]
             DriverKind::Marked { .. } => true,
         }
@@ -143,6 +170,8 @@ impl Driver {
     pub(crate) fn epoch(&self) -> u64 {
         match &self.kind {
             DriverKind::Legacy(driver) => driver.epoch(),
+            #[cfg(target_os = "linux")]
+            DriverKind::Linux { controller, .. } => controller.epoch(),
             #[cfg(windows)]
             DriverKind::Marked { owner, .. } => owner.control().authority.epoch,
         }
@@ -153,6 +182,8 @@ impl Driver {
             DriverKind::Legacy(driver) => {
                 let _ = driver.control.quarantine();
             }
+            #[cfg(target_os = "linux")]
+            DriverKind::Linux { controller, .. } => controller.fence(),
             #[cfg(windows)]
             DriverKind::Marked { owner, .. } => owner.request_stop(),
         }
@@ -160,6 +191,26 @@ impl Driver {
     pub async fn result(&mut self) -> Result<Value> {
         match &mut self.kind {
             DriverKind::Legacy(driver) => driver.result().await,
+            #[cfg(target_os = "linux")]
+            DriverKind::Linux {
+                controller,
+                preparation,
+                preparation_failed,
+                ..
+            } => {
+                if let Some(future) = preparation.as_mut() {
+                    // Preserve the SAME future when select polls another arm;
+                    // neither lose the broker nor repeat producer admission.
+                    let result = future.as_mut().await;
+                    preparation.take();
+                    *preparation_failed = result.is_err();
+                    result?;
+                }
+                if *preparation_failed {
+                    return Err(Error::Busy);
+                }
+                controller.mcp_result().await
+            }
             #[cfg(windows)]
             DriverKind::Marked {
                 owner,
@@ -176,6 +227,18 @@ impl Driver {
     pub async fn stop(&mut self) -> Result<()> {
         match &mut self.kind {
             DriverKind::Legacy(driver) => driver.stop().await,
+            #[cfg(target_os = "linux")]
+            DriverKind::Linux {
+                controller,
+                preparation,
+                ..
+            } => {
+                // Fence first, then drop only the uncompleted preparation
+                // future so its original mutex guards cannot block cleanup.
+                controller.fence();
+                preparation.take();
+                controller.close().await
+            }
             #[cfg(windows)]
             DriverKind::Marked { owner, stopped, .. } => {
                 if owner.released() {
@@ -198,9 +261,20 @@ impl Driver {
             }
         }
     }
+    pub(super) fn prepare_connection_close(&mut self) {
+        self.request_stop();
+        #[cfg(target_os = "linux")]
+        if let DriverKind::Linux { preparation, .. } = &mut self.kind {
+            preparation.take();
+        }
+    }
 }
 impl Drop for Driver {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let DriverKind::Linux { controller, .. } = &self.kind {
+            controller.fence();
+        }
         #[cfg(windows)]
         if let DriverKind::Marked { owner, .. } = &self.kind {
             owner.request_stop();
@@ -371,6 +445,17 @@ fn prepare(
     arguments: &Value,
     forms: bool,
 ) -> Result<(String, super::request::Request)> {
+    prepare_mode(api, caller, catalog, tool, arguments, forms, false)
+}
+pub(super) fn prepare_mode(
+    api: &Integration,
+    caller: &Caller,
+    catalog: &[CatalogEntry],
+    tool: &str,
+    arguments: &Value,
+    forms: bool,
+    linux: bool,
+) -> Result<(String, super::request::Request)> {
     let entry = catalog
         .iter()
         .find(|entry| name(entry).is_ok_and(|name| name == tool))
@@ -378,7 +463,7 @@ fn prepare(
     let profile = api.store.consistent_read(|store| {
         caller.check(&store.connection, Some((&entry.workflow, &entry.revision)))?;
         let bundle = Bundle::read(&store.connection, &entry.workflow, &entry.revision)?;
-        if !supported(api, &bundle, forms)? {
+        if !supported_mode(api, &bundle, forms, linux)? {
             return Err(Error::PermissionDenied);
         }
         Ok(bundle.profile)
@@ -409,6 +494,63 @@ pub(crate) fn replay_for(
     let (_, request) = prepare(api, caller, catalog, tool, arguments, forms)?;
     let view = api.replay_start(caller, &request)?.ok_or(Error::Busy)?;
     Ok(terminal_result(api, caller, &view.operation_id)?.unwrap_or(pending(&view.operation_id)?))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn replay_linux(
+    session: &super::plain_local::LinuxPlainSession,
+    api: &Integration,
+    caller: &Caller,
+    tool: &str,
+    arguments: &Value,
+    forms: bool,
+) -> Result<Value> {
+    let request = session.mcp_prepare(tool, arguments, forms)?;
+    let view = api.replay_start(caller, &request)?.ok_or(Error::Busy)?;
+    Ok(terminal_result(api, caller, &view.operation_id)?.unwrap_or(pending(&view.operation_id)?))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn start_linux(
+    session: &Arc<super::plain_local::LinuxPlainSession>,
+    api: &Integration,
+    caller: &Caller,
+    tool: &str,
+    arguments: &Value,
+    broker: Option<super::mcp_form::Broker>,
+) -> Result<Call> {
+    let request = session.mcp_prepare(tool, arguments, broker.is_some())?;
+    let broker = broker.ok_or(Error::PermissionDenied)?;
+    if !session.mcp_caller_matches(caller, &broker) {
+        return Err(Error::PermissionDenied);
+    }
+    if let Some(view) = api.replay_start(caller, &request)? {
+        return Ok(Call::Ready(
+            terminal_result(api, caller, &view.operation_id)?
+                .unwrap_or(pending(&view.operation_id)?),
+        ));
+    }
+    match session.start_owned(&request)? {
+        super::plain_local::LinuxPlainStart::Replay(view) => Ok(Call::Ready(
+            terminal_result(api, caller, &view.operation_id)?
+                .unwrap_or(pending(&view.operation_id)?),
+        )),
+        super::plain_local::LinuxPlainStart::Accepted { view, controller } => {
+            let controller = Arc::new(controller);
+            let original = controller.clone();
+            let preparation = Box::pin(async move { original.start_mcp_broker(broker).await });
+            Ok(Call::Running(Driver {
+                operation_id: view.operation_id,
+                flow_id: view.flow_id,
+                kind: DriverKind::Linux {
+                    _session: session.clone(),
+                    controller,
+                    preparation: Some(preparation),
+                    preparation_failed: false,
+                },
+            }))
+        }
+    }
 }
 
 fn launch(

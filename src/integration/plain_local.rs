@@ -52,6 +52,52 @@ impl LinuxPlainSession {
             catalog,
         })
     }
+    /// Read-only transport context with the SAME authenticated Caller Arc.
+    /// Never returns the capable Integration held by this session.
+    pub(super) fn mcp_context(&self) -> Result<(Integration, Arc<Caller>)> {
+        let api = self.api.lock().map_err(|_| Error::Storage)?;
+        Ok((
+            Integration::open(api.store.database_path())?,
+            self.caller.clone(),
+        ))
+    }
+    pub(super) fn mcp_tools(&self, forms: bool) -> Result<Vec<serde_json::Value>> {
+        let api = self.api.lock().map_err(|_| Error::Storage)?;
+        super::mcp::tools_for_mode(&api, &self.caller, &self.catalog, forms, true)
+    }
+    pub(super) fn mcp_prepare(
+        &self,
+        tool: &str,
+        arguments: &serde_json::Value,
+        forms: bool,
+    ) -> Result<Request> {
+        let api = self.api.lock().map_err(|_| Error::Storage)?;
+        super::mcp::prepare_mode(
+            &api,
+            &self.caller,
+            &self.catalog,
+            tool,
+            arguments,
+            forms,
+            true,
+        )
+        .map(|(_, request)| request)
+    }
+    pub(super) fn mcp_caller_matches(
+        &self,
+        caller: &Caller,
+        broker: &super::mcp_form::Broker,
+    ) -> bool {
+        std::ptr::eq(caller, self.caller.as_ref()) && Arc::ptr_eq(&broker.caller, &self.caller)
+    }
+    pub(super) fn fence(&self) {
+        for prefix in super::unconfirmed_start::incurred(&self.caller) {
+            prefix.fence();
+        }
+        for owner in super::marked_owner::incurred(&self.caller) {
+            owner.request_stop();
+        }
+    }
     pub fn snapshot(&self, operation: &str) -> Result<OperationSnapshot> {
         self.api
             .lock()
@@ -61,6 +107,9 @@ impl LinuxPlainSession {
     /// The whole durable Start→original Owner prefix is synchronous. No await,
     /// response publication or external producer closure can split custody.
     pub fn start(&mut self, request: &Request) -> Result<LinuxPlainStart> {
+        self.start_owned(request)
+    }
+    pub(super) fn start_owned(&self, request: &Request) -> Result<LinuxPlainStart> {
         let Command::Start {
             workflow, revision, ..
         } = request.command()
@@ -116,6 +165,14 @@ impl LinuxPlainSession {
     /// Continue only incurred original cleanup for this exact session Arc.
     /// This remains available after a dropped response/controller; no new start.
     pub async fn close(&self) -> Result<()> {
+        self.close_inner(false).await
+    }
+    /// Every incurred original Owner gets polled under the transport's shared
+    /// deadline; one blocked close must not starve the remaining lifetimes.
+    pub(super) async fn close_mcp(&self) -> Result<()> {
+        self.close_inner(true).await
+    }
+    async fn close_inner(&self, concurrent: bool) -> Result<()> {
         let mut failed = false;
         let prefixes = super::unconfirmed_start::incurred(&self.caller);
         for prefix in &prefixes {
@@ -125,9 +182,20 @@ impl LinuxPlainSession {
         }
         // Do not retry a newly failed cleanup in the same call: each actual
         // Owner is enumerated once, after prefix preparation has finished.
-        for owner in super::marked_owner::incurred(&self.caller) {
-            if owner.close_once().await.is_err() {
-                failed = true;
+        let owners = super::marked_owner::incurred(&self.caller);
+        if concurrent {
+            for result in
+                futures_util::future::join_all(owners.iter().map(|owner| owner.close_once())).await
+            {
+                if result.is_err() {
+                    failed = true;
+                }
+            }
+        } else {
+            for owner in owners {
+                if owner.close_once().await.is_err() {
+                    failed = true;
+                }
             }
         }
         for prefix in prefixes {
@@ -149,6 +217,21 @@ impl Drop for LinuxPlainSession {
     }
 }
 impl LinuxPlainController {
+    /// Only the retained transport can substitute its broker for the unused
+    /// initial command queue. The SAME Owner admits exactly one producer.
+    pub(super) async fn start_mcp_broker(&self, broker: super::mcp_form::Broker) -> Result<()> {
+        if !Arc::ptr_eq(&self.caller, &broker.caller) {
+            return Err(Error::PermissionDenied);
+        }
+        self.owner.start_broker(broker).await
+    }
+    pub(super) async fn mcp_result(&self) -> Result<serde_json::Value> {
+        self.owner.wait().await
+    }
+    pub(super) fn fence(&self) {
+        self.owner.request_stop();
+    }
+
     pub fn operation(&self) -> &str {
         &self.operation
     }
