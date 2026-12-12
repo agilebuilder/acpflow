@@ -28,7 +28,7 @@ struct ContinueQuestion {
     family: Option<super::family_question::Wait>,
 }
 /// One original live question dispatch, never a serialized/cold recovery grant.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) struct RetainedQuestionContinue {
     engine: std::sync::Weak<Engine>,
     host: Arc<super::native::PlainAgentHost>,
@@ -37,7 +37,7 @@ pub(crate) struct RetainedQuestionContinue {
     request: String,
     binding: super::question_storage::ResumedQuestionBinding,
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl RetainedQuestionContinue {
     pub(crate) fn verify(
         &self,
@@ -73,7 +73,7 @@ impl RetainedQuestionContinue {
 }
 
 /// One actual retained family's resumed physical child, never a wire token.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) struct RetainedFamilyQuestionContinue {
     engine: std::sync::Weak<Engine>,
     host: Arc<super::family_setup::FamilySetup>,
@@ -83,7 +83,7 @@ pub(crate) struct RetainedFamilyQuestionContinue {
     request: String,
     binding: super::question_storage::ResumedQuestionBinding,
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl RetainedFamilyQuestionContinue {
     pub(crate) fn original(&self, engine: &Engine) -> Result<Arc<Engine>> {
         let original = self.engine.upgrade().ok_or(Error::Busy)?;

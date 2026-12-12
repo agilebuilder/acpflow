@@ -2,6 +2,11 @@
 //! private IPC authenticates PID/UID before exchanging bootstrap metadata.
 use super::linux_fs::{Cell, Domain};
 use super::*;
+#[cfg(feature = "integration")]
+#[path = "plain_linux_control.rs"]
+mod plain;
+#[cfg(feature = "integration")]
+pub(super) use plain::{CheckedPlainReady, confirm_plain_exit, plain_parent_exited, plain_recorded_cell};
 use std::{
     fs::File,
     os::{
@@ -103,11 +108,13 @@ pub(super) fn confirm_origin(origin: &Origin) -> Result<Cell> {
 }
 pub struct Control {
     listener: UnixListener,
-    cell: Cell,
+    cell: Arc<Cell>,
     nonce: String,
     origin: Option<Origin>,
     stream: Option<UnixStream>,
     ready: Option<Ready>,
+    #[cfg(feature = "integration")]
+    plain_ready: Option<super::plain_protocol::PlainReady>,
     authorized: bool,
     #[cfg(feature = "integration")]
     retired_closed: bool,
@@ -117,7 +124,7 @@ pub struct Control {
 impl Control {
     pub(crate) fn new(nonce: &str, domain: Arc<Domain>) -> Result<Self> {
         let listener = UnixListener::bind_addr(&address(nonce)?).map_err(|_| Error::Storage)?;
-        let cell = domain.create(nonce)?;
+        let cell = Arc::new(domain.create(nonce)?);
         Ok(Self {
             listener,
             cell,
@@ -125,6 +132,8 @@ impl Control {
             origin: None,
             stream: None,
             ready: None,
+            #[cfg(feature = "integration")]
+            plain_ready: None,
             authorized: false,
             #[cfg(feature = "integration")]
             retired_closed: false,
@@ -186,6 +195,15 @@ impl Control {
         Ok(())
     }
     pub fn accept_verified(&mut self, expected_pid: u32, credential: &File) -> Result<Accepted> {
+        #[cfg(feature = "integration")]
+        if self.plain_ready.is_some()
+            || self
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.purpose.is_some())
+        {
+            return Err(Error::Transition);
+        }
         if self.ready.is_some() || self.authorized {
             return Err(Error::Transition);
         }
@@ -261,7 +279,13 @@ impl Control {
     /// Memory-only linearization under the existing final Store/Scope gates.
     #[cfg(feature = "integration")]
     pub(crate) fn mark_sending(&mut self) -> Result<()> {
-        if self.authorized || self.sending {
+        if self.authorized
+            || self.sending
+            || self
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.purpose.is_some())
+        {
             return Err(Error::Conflict);
         }
         self.sending = true;
@@ -269,7 +293,13 @@ impl Control {
     }
     #[cfg(feature = "integration")]
     pub(crate) fn send_marked(&mut self, payload: &Authorization) -> Result<()> {
-        if !self.sending || self.authorized {
+        if !self.sending
+            || self.authorized
+            || self
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.purpose.is_some())
+        {
             return Err(Error::Transition);
         }
         write_frame(self.stream.as_mut().ok_or(Error::Transition)?, payload)?;
@@ -280,7 +310,13 @@ impl Control {
     pub(crate) fn retire_unstarted(&mut self) -> Result<()> {
         // Only the actual pre-authorization Control may clean its own pinned
         // empty Cell when the authenticated journal proves Started absent.
-        if self.authorized || self.sending {
+        if self.authorized
+            || self.sending
+            || self
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.purpose.is_some())
+        {
             return Err(Error::Transition);
         }
         if self.retired_closed {

@@ -11,10 +11,10 @@ pub mod control;
 pub(crate) mod controller_history;
 pub mod conversation;
 pub mod facade;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod family_question;
 pub(crate) mod family_setup;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod family_snapshot;
 pub(crate) mod guard;
 pub(crate) mod guard2;

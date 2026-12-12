@@ -7,19 +7,52 @@ use std::{
     sync::Arc,
 };
 
-#[path = "plain_windows_owner.rs"]
+#[cfg_attr(windows, path = "plain_windows_owner.rs")]
+#[cfg_attr(target_os = "linux", path = "plain_linux_owner.rs")]
 mod owner;
+#[cfg(target_os = "linux")]
+pub use super::plain_linux_io::{PlainIo, PlainIoRevoker, PlainParentRead, PlainParentWrite};
+#[cfg(windows)]
 pub use super::plain_windows_io::{PlainIo, PlainIoRevoker, PlainParentRead, PlainParentWrite};
+#[cfg(windows)]
+pub(crate) use owner::retire_cold_record_with_lease;
 pub use owner::{PlainAccepted, PlainOwner, PlainTransportRead, PlainTransportWrite};
 pub(crate) use owner::{
     PlainCleanupReceipt, dead_plain_callback_origin, ensure_cold_records_confirmed,
-    resume_cold_records, retire_cold_record, retire_cold_record_with_lease,
+    resume_cold_records, retire_cold_record,
 };
 
 /// Configuration integrity only. Actual spawn retains its own fresh exact pin.
 pub(crate) fn check_launcher(asset: &super::plain_model::Asset) -> Result<()> {
+    #[cfg(windows)]
     let _pinned = super::plain_windows_asset::PinnedLauncher::open(asset)?;
+    #[cfg(target_os = "linux")]
+    let _pinned = super::plain_linux_asset::PinnedLauncher::open(asset)?;
     Ok(())
+}
+
+/// Resource-only retry after authenticated durable Closed. Never kills or
+/// creates a process, emits a fact, releases a pin, or opens a launcher asset.
+#[cfg(target_os = "linux")]
+pub(crate) fn cleanup_closed_resource(record: &super::journal::LaunchRecord) -> Result<()> {
+    if !record.closed
+        || record.purpose.is_none()
+        || record.purpose != record.origin().purpose
+        || record.nonce != record.origin().nonce
+    {
+        return Err(Error::Corrupt);
+    }
+    let origin = LaunchOrigin(record.origin().clone());
+    let ready = record
+        .ready
+        .as_ref()
+        .map(super::plain_protocol::StoredReady::plain)
+        .transpose()?;
+    let cell = super::linux_control::plain_recorded_cell(&origin)?;
+    if !super::linux_control::confirm_plain_exit(&origin, ready)? {
+        return Err(Error::Busy);
+    }
+    cell.remove_empty()
 }
 
 /// One fresh committed authorization bound to actual live native custody.
@@ -48,6 +81,7 @@ pub struct PlainPrepared {
 impl PlainPrepared {
     /// Windows pre-spawn resources only. Asset pinning, helper spawn, actual
     /// native acceptance and send authority remain separate qualified stages.
+    #[cfg(windows)]
     pub fn prepare(database: &Path, metadata: &PlainRequestMetadata) -> Result<Self> {
         let request = metadata.wire_metadata().clone();
         request.validate()?;
@@ -59,6 +93,34 @@ impl PlainPrepared {
         let credential = credential::create(&database, &request.nonce)?;
         let mut origin = control.prepare(&credential.file)?;
         origin.0.purpose = Some(request.origin.clone());
+        Ok(Self {
+            origin,
+            request,
+            database,
+            attempted: false,
+            token: Arc::new(()),
+            _control: Some(control),
+            _credential: Some(credential),
+        })
+    }
+    /// Linux pre-spawn resources only; public Host/Engine admission stays closed.
+    #[cfg(target_os = "linux")]
+    pub fn prepare(database: &Path, metadata: &PlainRequestMetadata) -> Result<Self> {
+        let request = metadata.wire_metadata().clone();
+        request.validate()?;
+        if request.protocol != super::plain_protocol::LINUX_PROTOCOL {
+            return Err(Error::Configuration);
+        }
+        let super::plain_model::Deployment::LinuxCgroup { cgroup_root, .. } = &request.deployment
+        else {
+            return Err(Error::Configuration);
+        };
+        request.deployment.validate_local()?;
+        let database = dunce::canonicalize(database).map_err(|_| Error::Storage)?;
+        let domain = Arc::new(super::linux_fs::Domain::open(Path::new(cgroup_root))?);
+        let credential = credential::create(&database, &request.nonce)?;
+        let mut control = Control::new(&request.nonce, domain)?;
+        let origin = control.prepare_plain(&credential, request.origin.clone())?;
         Ok(Self {
             origin,
             request,

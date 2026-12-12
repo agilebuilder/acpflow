@@ -9,7 +9,7 @@ pub(crate) mod macos_injected;
 pub mod macos_send;
 #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
 pub(crate) mod native_retained;
-#[cfg(all(windows, feature = "integration"))]
+#[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
 pub(crate) mod plain_custody;
 pub mod pool;
 pub mod session;

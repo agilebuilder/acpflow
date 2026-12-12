@@ -36,7 +36,7 @@ impl FamilySetup {
         engine.with_family_agent_host(self.clone())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn matches_family(
         &self,
         store: &Store,
@@ -55,7 +55,7 @@ impl FamilySetup {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn matches_engine(
         &self,
         store: &Store,
@@ -81,7 +81,7 @@ impl FamilySetup {
 
     /// Immutable member/source check for the retained Engine's read policy.
     /// Live mutation and dispatch still require matches_engine and its guard.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn matches_member_data(
         &self,
         store: &Store,
@@ -95,7 +95,7 @@ impl FamilySetup {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn matches_dispatch(
         &self,
         store: &Store,

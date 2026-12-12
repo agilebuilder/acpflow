@@ -39,8 +39,7 @@ pub(super) fn verify_asset(asset: &Asset) -> Result<()> {
     {
         // Asset preflight only. read/matches_store/selection still refuse
         // Linux until its complete parent and native gates are qualified.
-        let _pin = crate::agent_process::plain_linux_asset::PinnedLauncher::open(asset)?;
-        Ok(())
+        crate::agent_process::plain_custody::check_launcher(asset)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {

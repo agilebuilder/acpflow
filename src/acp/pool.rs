@@ -26,10 +26,10 @@ struct Inner {
     entries: Mutex<BTreeMap<(String, String), Entry>>,
     capacity: usize,
     slots: Arc<tokio::sync::Semaphore>,
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     plain_pending: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
 }
-#[cfg(all(windows, feature = "integration"))]
+#[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
 #[path = "plain_pool.rs"]
 mod plain;
 #[derive(Clone)]
@@ -49,7 +49,7 @@ impl Pool {
             entries: Mutex::new(BTreeMap::new()),
             capacity,
             slots: Arc::new(tokio::sync::Semaphore::new(capacity)),
-            #[cfg(all(windows, feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             plain_pending: std::sync::Mutex::default(),
         });
         let weak = Arc::downgrade(&inner);
@@ -142,7 +142,7 @@ impl Pool {
         };
         let key = (key.0.to_string(), key.1.to_string());
         let mut entries = self.inner.entries.lock().await;
-        #[cfg(all(windows, feature = "integration"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
         if self
             .inner
             .plain_pending
@@ -153,7 +153,7 @@ impl Pool {
             return Err(Error::Busy);
         }
         if let Some(entry) = entries.get(&key) {
-            #[cfg(all(windows, feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             if entry.session.plain_custody.is_some() {
                 return Err(Error::Conflict);
             }
@@ -187,18 +187,18 @@ impl Pool {
                 old.session.close().await;
             }
         }
-        #[cfg(all(windows, feature = "integration"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
         let reserved = self
             .inner
             .plain_pending
             .lock()
             .map_err(|_| Error::Storage)?
             .len();
-        #[cfg(not(all(windows, feature = "integration")))]
+        #[cfg(not(all(any(windows, target_os = "linux"), feature = "integration")))]
         let reserved = 0;
         if entries.len() + reserved >= self.inner.capacity {
             let idle = entries.iter().find_map(|(k, e)| {
-                #[cfg(all(windows, feature = "integration"))]
+                #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
                 if e.session.plain_custody.is_some() {
                     return None;
                 }

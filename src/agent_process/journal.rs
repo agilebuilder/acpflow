@@ -13,27 +13,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 
-#[cfg(all(feature = "integration", windows))]
+#[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
 #[path = "plain_authorized.rs"]
 mod plain_authorized;
-#[cfg(all(feature = "integration", windows))]
+#[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
 #[path = "plain_lifecycle.rs"]
 mod plain_lifecycle;
 #[cfg(feature = "integration")]
 #[path = "plain_session.rs"]
 mod plain_session;
-#[cfg(all(feature = "integration", windows))]
+#[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
 #[path = "plain_started.rs"]
 mod plain_started;
-#[cfg(all(feature = "integration", windows, test))]
+#[cfg(all(feature = "integration", any(windows, target_os = "linux"), test))]
 pub(crate) use plain_authorized::{
     lose_plain_authorize_observation, lose_plain_sending_observation,
 };
-#[cfg(all(feature = "integration", windows))]
+#[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
 pub(crate) use plain_lifecycle::PlainFact;
-#[cfg(all(feature = "integration", windows, test))]
+#[cfg(all(feature = "integration", any(windows, target_os = "linux"), test))]
 pub(crate) use plain_lifecycle::lose_plain_close_observation;
-#[cfg(all(feature = "integration", windows, test))]
+#[cfg(all(feature = "integration", any(windows, target_os = "linux"), test))]
 pub(crate) use plain_started::lose_next_commit_observation;
 
 #[cfg(feature = "integration")]
@@ -55,26 +55,59 @@ fn validate_plain_origin(
     if origin.protocol() != request.protocol {
         return Err(Error::Corrupt);
     }
+    if let super::plain_model::Deployment::LinuxCgroup { cgroup_root, .. } = &request.deployment
+        && origin
+            .linux
+            .as_ref()
+            .is_none_or(|linux| linux.root.path != *cgroup_root)
+    {
+        return Err(Error::Corrupt);
+    }
     Ok(())
+}
+
+fn plain_ready_origin(
+    origin: &Origin,
+    nonce: &str,
+    ready: &super::plain_protocol::PlainReady,
+) -> Result<()> {
+    ready.validate()?;
+    if origin.macos.is_some()
+        || origin.purpose.as_ref() != Some(&ready.purpose)
+        || ready.protocol != origin.protocol()
+        || ready.nonce != nonce
+        || nonce != origin.nonce
+        || ready.native.credential != origin.credential
+        || ready.native.pid == origin.parent_pid
+    {
+        return Err(Error::Corrupt);
+    }
+    match (&origin.linux, &ready.native.container) {
+        (Some(linux), super::Container::LinuxCgroup { root, group, name })
+            if ready.protocol == super::plain_protocol::LINUX_PROTOCOL
+                && root == &linux.root
+                && group == &linux.group
+                && *name == super::linux_group_name(nonce)? =>
+        {
+            Ok(())
+        }
+        (None, super::Container::WindowsJob { .. })
+            if ready.protocol == super::plain_protocol::WINDOWS_PROTOCOL =>
+        {
+            Ok(())
+        }
+        _ => Err(Error::Corrupt),
+    }
 }
 
 fn validate_plain_ready(
     record: &LaunchRecord,
     ready: &super::plain_protocol::PlainReady,
 ) -> Result<()> {
-    ready.validate()?;
-    if record.purpose.as_ref() != Some(&ready.purpose)
-        || record.origin.purpose != record.purpose
-        || ready.protocol != super::plain_protocol::WINDOWS_PROTOCOL
-        || record.origin.linux.is_some()
-        || record.origin.macos.is_some()
-        || ready.nonce != record.nonce
-        || ready.native.credential != record.origin.credential
-        || ready.native.pid == record.origin.parent_pid
-    {
+    if record.purpose.as_ref() != Some(&ready.purpose) || record.origin.purpose != record.purpose {
         return Err(Error::Corrupt);
     }
-    Ok(())
+    plain_ready_origin(&record.origin, &record.nonce, ready)
 }
 
 pub(crate) fn validate_frozen(frozen: &FrozenDefinition) -> Result<()> {
@@ -297,17 +330,14 @@ impl TryFrom<LaunchRecordFields> for LaunchRecord {
                     || purpose.attempt != value.birth_attempt
                     || value.nonce != value.origin.nonce
                     || value.origin.macos.is_some()
-                    // Windows custody may carry its exact tagged identity and
+                    // Windows/Linux custody carry their exact tagged identity and
                     // closure. Metadata decoding never creates native proof.
                     || value.ready.as_ref().is_some_and(|ready| match ready.plain() {
-                        Ok(ready) => ready.purpose != *purpose || ready.nonce != value.nonce
-                            || ready.native.credential != value.origin.credential || value.origin.linux.is_some()
-                            || ready.protocol != super::plain_protocol::WINDOWS_PROTOCOL || ready.native.pid == value.origin.parent_pid,
+                        Ok(ready) => plain_ready_origin(&value.origin,&value.nonce,ready).is_err(),
                         Err(_) => true,
                     })
                     || (value.authorized && value.ready.is_none())
                     || value.revoked
-                    || (value.closed && (value.origin.linux.is_some() || value.origin.macos.is_some()))
             })
         {
             return Err("inconsistent launch purpose");
@@ -333,6 +363,10 @@ fn is_false(value: &bool) -> bool {
 #[cfg(test)]
 #[path = "../../tests/support/m3_plain_record_independent.rs"]
 mod plain_record_independent;
+
+#[cfg(test)]
+#[path = "../../tests/support/m3_linux_plain_record_completion_independent.rs"]
+mod linux_plain_record_completion_independent;
 
 #[cfg(test)]
 #[path = "../../tests/support/m3_agent_change_independent.rs"]

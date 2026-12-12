@@ -397,14 +397,14 @@ pub struct StoredQuestion {
     pub source: QuestionSource,
 }
 /// Authenticated private source identity, not a dispatch permission.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[derive(PartialEq, Eq)]
 pub(crate) struct ResumedQuestionBinding {
     request: String,
     epoch: u64,
     source: super::question_record::RecordBinding,
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl ResumedQuestionBinding {
     pub(crate) fn matches_node(&self, node: &crate::store::NodeInstance) -> bool {
         self.source.node_instance == node.id
@@ -441,7 +441,7 @@ impl Store {
             Ok(flow)
         })
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn resumed_question_binding(
         &self,
         id: &str,

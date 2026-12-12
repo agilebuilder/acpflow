@@ -9,10 +9,39 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::MetadataExt,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Component, Path},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::Arc,
 };
+
+struct ExecArguments {
+    _strings: Vec<CString>,
+    pointers: Vec<*const libc::c_char>,
+}
+// SAFETY: pointers address the immutable, heap-stable CString buffers owned by
+// this same object, plus a null terminator. No mutation or borrowed buffer is
+// exposed. The command closure owns its Arc through the spawn handshake.
+unsafe impl Send for ExecArguments {}
+unsafe impl Sync for ExecArguments {}
+impl ExecArguments {
+    fn pointers(&self) -> *const *const libc::c_char {
+        self.pointers.as_ptr()
+    }
+}
+pub(super) struct PinnedChild {
+    child: Child,
+    _pin: Arc<PinnedLauncher>,
+}
+impl PinnedChild {
+    pub(super) fn id(&self) -> u32 {
+        self.child.id()
+    }
+    pub(super) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+}
 
 pub(crate) struct PinnedLauncher {
     _source: File,
@@ -55,6 +84,78 @@ fn native_elf(header: &[u8]) -> bool {
         && u16::from_le_bytes([header[18], header[19]]) == machine
 }
 impl PinnedLauncher {
+    /// Internal native step only. The actual parent must retain this pin and
+    /// its known-Started/unknown-spawn obligation before calling this method.
+    /// No Command/path/fd escapes, including on a failed spawn.
+    pub(super) fn spawn(
+        self: &Arc<Self>,
+        control: &super::Control,
+        origin: &super::LaunchOrigin,
+        workspace: &Path,
+        input: File,
+        output: File,
+        credential: &File,
+    ) -> Result<PinnedChild> {
+        use std::os::unix::process::CommandExt;
+        if origin.0.parent_pid != std::process::id()
+            || super::credential::identity(credential)? != origin.0.credential
+            || !super::valid_nonce(&origin.0.nonce)
+        {
+            return Err(Error::Corrupt);
+        }
+        let strings = vec![
+            c"acpflow-agent-launcher".to_owned(),
+            c"--plain".to_owned(),
+            c"--nonce".to_owned(),
+            CString::new(origin.0.nonce.as_str()).map_err(|_| Error::Corrupt)?,
+            c"--parent".to_owned(),
+            CString::new(std::process::id().to_string()).map_err(|_| Error::Corrupt)?,
+        ];
+        let mut pointers = strings
+            .iter()
+            .map(|value| value.as_ptr())
+            .collect::<Vec<_>>();
+        pointers.push(std::ptr::null());
+        let arguments = Arc::new(ExecArguments {
+            _strings: strings,
+            pointers,
+        });
+        let path = CString::new(format!("/proc/self/fd/{}", self._image.as_raw_fd()))
+            .map_err(|_| Error::Corrupt)?;
+        let mut command = Command::new(std::ffi::OsStr::from_bytes(path.as_bytes()));
+        command
+            .current_dir(workspace)
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::from(output))
+            .stderr(Stdio::from(
+                credential.try_clone().map_err(|_| Error::Storage)?,
+            ));
+        // Registered first: original held cgroup join precedes image execution.
+        control.configure_plain(&mut command, origin)?;
+        // SAFETY: fork-side code only borrows prebuilt immutable C buffers and
+        // the child's inherited native environ, then calls execve. It never
+        // enumerates/copies/logs credentials, allocates, or returns success to
+        // the Command's execvp path. execve failure propagates as spawn failure
+        // without an ENOEXEC shell fallback. All source/image fds are CLOEXEC.
+        unsafe {
+            command.pre_exec(move || {
+                unsafe extern "C" {
+                    static mut environ: *mut *mut libc::c_char;
+                }
+                libc::execve(
+                    path.as_ptr(),
+                    arguments.pointers(),
+                    environ as *const *const libc::c_char,
+                );
+                Err(std::io::Error::last_os_error())
+            });
+        }
+        let child = command.spawn().map_err(|_| Error::Storage)?;
+        Ok(PinnedChild {
+            child,
+            _pin: self.clone(),
+        })
+    }
     pub(crate) fn open(asset: &Asset) -> Result<Self> {
         // The delegated cgroup is independently selected/validated by the real
         // parent later; a syntactic local root here creates no native domain.

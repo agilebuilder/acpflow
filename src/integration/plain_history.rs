@@ -151,7 +151,7 @@ pub(crate) fn request(
 
 /// Fresh metadata for the separately authenticated real pre-Started barrier.
 /// It does not reconstruct any prior commit or native execution capability.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn fresh_request(
     connection: &Connection,
     caller: &super::facade::Caller,
@@ -162,7 +162,7 @@ pub(crate) fn fresh_request(
     frozen_request(connection, purpose, nonce)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn current(
     connection: &Connection,
     caller: &super::facade::Caller,

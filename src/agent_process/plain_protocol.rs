@@ -25,7 +25,6 @@ pub(crate) struct PlainPrepare {
 }
 #[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
 impl PlainPrepare {
-    #[cfg(windows)]
     pub(super) fn new(origin: &super::LaunchOrigin) -> Result<Self> {
         let value = Self {
             v: 1,
@@ -56,7 +55,6 @@ impl PlainPrepare {
         value.validate()?;
         Ok(value)
     }
-    #[cfg(windows)]
     pub(super) fn write_frame(&self, writer: &mut impl Write) -> Result<()> {
         self.validate()?;
         super::write_frame(writer, self)

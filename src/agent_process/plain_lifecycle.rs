@@ -80,7 +80,6 @@ impl PlainFact<'_> {
                 if record.origin() != proof.origin()
                     || ready != proof.ready()
                     || record.purpose.is_none()
-                    || record.origin.linux.is_some()
                     || record.origin.macos.is_some()
                 {
                     return Err(Error::Corrupt);

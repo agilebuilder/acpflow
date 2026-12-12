@@ -25,6 +25,8 @@ pub(crate) mod linux_fs;
 mod plain_linux;
 #[cfg(all(target_os = "linux", feature = "integration"))]
 pub(crate) mod plain_linux_asset;
+#[cfg(all(target_os = "linux", feature = "integration"))]
+pub(crate) mod plain_linux_io;
 #[cfg(target_os = "linux")]
 pub use linux_control::Control;
 pub mod journal;
@@ -60,7 +62,7 @@ pub mod macos_recovery;
 mod macos_startup;
 pub mod macos_wire;
 pub(crate) mod plain_bindings;
-#[cfg(all(feature = "integration", windows))]
+#[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
 pub mod plain_custody;
 pub mod plain_model;
 pub mod plain_protocol;

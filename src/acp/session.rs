@@ -68,7 +68,7 @@ pub(crate) struct Capture {
 }
 
 pub struct Session {
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) plain_custody: Option<Arc<super::plain_custody::Context>>,
     pub(crate) connection_id: uuid::Uuid,
     pub(crate) callbacks: Option<Arc<super::callback_scope::Scope>>,
@@ -435,7 +435,7 @@ impl Session {
     }
     pub async fn close(&self) {
         self.request_stop();
-        #[cfg(all(windows, feature = "integration"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
         if let Some(context) = &self.plain_custody {
             if let Err(error) = context.stop_and_join().await {
                 self.capture.lock().unwrap().failure = Some(error);

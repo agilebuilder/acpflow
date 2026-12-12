@@ -570,10 +570,10 @@ impl State {
         Ok(result)
     }
 }
-#[cfg(all(windows, feature = "integration"))]
+#[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
 #[derive(Default)]
 struct RetainedQuestionSlot(Mutex<Option<crate::integration::live::RetainedQuestionContinue>>);
-#[cfg(all(windows, feature = "integration"))]
+#[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
 impl Clone for RetainedQuestionSlot {
     fn clone(&self) -> Self {
         // Engine already supports Clone. A value clone is a new Engine identity,
@@ -581,12 +581,12 @@ impl Clone for RetainedQuestionSlot {
         Self::default()
     }
 }
-#[cfg(all(windows, feature = "integration"))]
+#[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
 #[derive(Default)]
 struct RetainedFamilyQuestionSlot(
     Mutex<Option<crate::integration::live::RetainedFamilyQuestionContinue>>,
 );
-#[cfg(all(windows, feature = "integration"))]
+#[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
 impl Clone for RetainedFamilyQuestionSlot {
     fn clone(&self) -> Self {
         Self::default()
@@ -614,15 +614,15 @@ pub struct Engine {
     owned_code: Arc<owned_code::OwnedCode>,
     #[cfg(feature = "integration")]
     owned_family: Arc<owned_family::OwnedFamily>,
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     plain_custody_checkpoint: bool,
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     plain_question_host: Option<Arc<crate::integration::native::PlainAgentHost>>,
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     family_agent_host: Option<Arc<crate::integration::family_setup::FamilySetup>>,
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     plain_question_continue: RetainedQuestionSlot,
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     family_question_continue: RetainedFamilyQuestionSlot,
     #[cfg(feature = "integration")]
     native_authority: Option<Arc<crate::integration::guard::Authority>>,
@@ -690,15 +690,15 @@ impl Engine {
             owned_code: Arc::default(),
             #[cfg(feature = "integration")]
             owned_family: Arc::default(),
-            #[cfg(all(windows, feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             plain_custody_checkpoint: false,
-            #[cfg(all(windows, feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             plain_question_host: None,
-            #[cfg(all(windows, feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             family_agent_host: None,
-            #[cfg(all(windows, feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             plain_question_continue: RetainedQuestionSlot::default(),
-            #[cfg(all(windows, feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             family_question_continue: RetainedFamilyQuestionSlot::default(),
             #[cfg(feature = "integration")]
             native_authority,
@@ -760,7 +760,7 @@ impl Engine {
     }
     /// Read the physical source using this actual retained family's known set.
     /// This does not unlock values, restore live authority or admit dispatch.
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn family_question_known(
         &self,
         authority: &Arc<crate::integration::guard::Authority>,
@@ -820,7 +820,7 @@ impl Engine {
         *slot = Some(proof);
         Ok(())
     }
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     fn consume_family_question_continue(&self, node: &NodeInstance) -> Result<()> {
         let proof = self
             .family_question_continue
@@ -885,7 +885,7 @@ impl Engine {
         *slot = Some(proof);
         Ok(())
     }
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     fn consume_marked_question_continue(&self, node: &NodeInstance) -> Result<()> {
         // Burn before validation: an invalid or failed dispatch cannot replay it.
         let proof = self
@@ -913,7 +913,7 @@ impl Engine {
         self.plain_custody_checkpoint = true;
         self
     }
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     fn plain_integration(
         &self,
     ) -> Result<(
@@ -1184,7 +1184,7 @@ impl Engine {
                     failure.get_or_insert(error);
                 }
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Err(error) = crate::acp::plain_custody::request_stop_retained(authority) {
                 failure.get_or_insert(error);
             }
@@ -1253,9 +1253,9 @@ impl Engine {
             .plain_agent_custody
             .is_some()
         {
-            #[cfg(not(all(windows, feature = "integration")))]
+            #[cfg(not(all(any(windows, target_os = "linux"), feature = "integration")))]
             return Err(Error::PermissionDenied);
-            #[cfg(all(windows, feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             if !self.plain_custody_checkpoint {
                 return Err(Error::PermissionDenied);
             }
@@ -2422,7 +2422,7 @@ impl Engine {
     }
     #[cfg(any(windows, target_os = "linux"))]
     async fn cleanup_native_records(&self, flow: &str, keep_cached: bool) -> Result<()> {
-        #[cfg(all(windows, feature = "integration"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
         {
             let mut store = self.state.store.lock().map_err(|_| Error::Storage)?;
             let authority = store
@@ -2438,7 +2438,7 @@ impl Engine {
         }
         let database = self.state.store.lock().unwrap().database_path().to_owned();
         let records = self.state.store.lock().unwrap().agent_launches(flow)?;
-        #[cfg(all(windows, feature = "integration"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
         if self
             .state
             .store
@@ -2484,10 +2484,20 @@ impl Engine {
                 .ok_or(Error::Corrupt)?;
             if record.closed {
                 #[cfg(target_os = "linux")]
-                let _ = crate::agent_process::cleanup_closed_record(&record);
+                {
+                    #[cfg(feature = "integration")]
+                    if record.purpose.is_some() {
+                        let _ =
+                            crate::agent_process::plain_custody::cleanup_closed_resource(&record);
+                    } else {
+                        let _ = crate::agent_process::cleanup_closed_record(&record);
+                    }
+                    #[cfg(not(feature = "integration"))]
+                    let _ = crate::agent_process::cleanup_closed_record(&record);
+                }
                 continue;
             }
-            #[cfg(all(windows, feature = "integration"))]
+            #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
             if record.purpose.is_some() {
                 let mut store = self.state.store.lock().map_err(|_| Error::Storage)?;
                 let authority = store
@@ -2622,7 +2632,7 @@ impl Engine {
         &self,
         authority: &Arc<crate::integration::guard::Authority>,
     ) -> Result<()> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let mut store = self.state.store.lock().map_err(|_| Error::Storage)?;
             crate::agent_process::plain_custody::resume_cold_records(&mut store, authority)?;
@@ -2647,7 +2657,7 @@ impl Engine {
             crate::integration::cleanup::native_flows(&store, authority)?
         };
         let mut failure = None;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let result = async {
                 let (mut api, _) = self.plain_integration()?;
@@ -2689,6 +2699,14 @@ impl Engine {
         }
         for flow in flows {
             if let Err(error) = self.cleanup_native_records(&flow, false).await {
+                failure.get_or_insert(error);
+            }
+        }
+        {
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            if let Err(error) = crate::agent_process::plain_custody::ensure_cold_records_confirmed(
+                &store, authority,
+            ) {
                 failure.get_or_insert(error);
             }
         }
@@ -2936,7 +2954,7 @@ impl Engine {
             return Err(crate::code::CodeError::IncompatibleExecutor.into());
         }
         let policy = flow.definition.execution_policy.clone();
-        #[cfg(all(windows, feature = "integration"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
         let plain_dispatch = {
             if let Some(family) = &self.family_agent_host {
                 let authority = self
@@ -3132,7 +3150,7 @@ impl Engine {
         let started = tokio::time::Instant::now();
         let operation = async {
             let session = loop {
-                #[cfg(all(windows, feature = "integration"))]
+                #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
                 let plain = if plain_dispatch {
                     let (mut api, caller) = self.plain_integration()?;
                     Some(
@@ -3149,7 +3167,7 @@ impl Engine {
                 } else {
                     None
                 };
-                #[cfg(not(all(windows, feature = "integration")))]
+                #[cfg(not(all(any(windows, target_os = "linux"), feature = "integration")))]
                 let plain: Option<Result<Arc<crate::acp::Session>>> = None;
                 let spawned = if let Some(result) = plain {
                     result
@@ -3355,9 +3373,9 @@ impl Engine {
             Ok(envelope)
         }
         .await;
-        #[cfg(all(windows, feature = "integration"))]
+        #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
         let retained_plain = plain_dispatch;
-        #[cfg(not(all(windows, feature = "integration")))]
+        #[cfg(not(all(any(windows, target_os = "linux"), feature = "integration")))]
         let retained_plain = false;
         if (context.is_some() || retained_plain)
             && result

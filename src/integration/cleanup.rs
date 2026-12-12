@@ -19,10 +19,10 @@ pub(crate) mod family_lease;
 mod cold_owner;
 #[cfg(windows)]
 pub(in crate::integration) use cold_owner::fencing::Recovery as ColdRecovery;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[path = "cleanup/cold_plain.rs"]
 mod cold_plain;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) use cold_plain::{ColdPlainClose, close as cold_plain_close};
 #[path = "cleanup/detached.rs"]
 mod detached;
@@ -572,7 +572,7 @@ pub(crate) fn fence(store: &mut Store, authority: &Arc<Authority>) -> Result<()>
 
 /// Only already-incurred plain ownership/closure facts. The sealed proof remains
 /// borrowed through the exact private row plan and uncertain-outcome readback.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn plain_fact(
     store: &mut Store,
     authority: &Arc<Authority>,
