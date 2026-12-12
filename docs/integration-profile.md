@@ -259,3 +259,48 @@ stops before a withheld terminal source and resumes with the same original item
 after confirmation; it never invents a replacement terminal event. EOF revokes
 all incurred producers, joins cleanup within one shared window, and preserves
 unconfirmed ownership. EOF does not request business cancellation.
+
+## Explicit Linux Plain-Agent ACP carrier
+
+The opt-in Linux entry requires an operator-provided protected declaration,
+schema11/guard2 and a pre-delegated cgroup domain containing the engine process.
+It never elevates privileges or changes host delegation/services/mounts. Runtime
+deployment qualification is required before use. Provision existing protected
+files with the trusted Rust `LinuxPlainLaunchProfile::create_declaration` and
+`LinuxPlainLaunchProfile::provision` APIs, an empty question policy
+(`{"v":1,"nodes":{}}`), one non-secret Plain Agent and optional Gate/Approval
+nodes. The Windows provisioning command above does not provision this Linux host.
+
+```text
+acpflow-acp serve --profile ABS_PROFILE --plain-agent-host ABS_LINUX_DECLARATION
+```
+
+Initialize with `_meta["acpflow/integration"]` containing `v:1`,
+`workflowApproval:true`, `explicitContinue:true` and `toolPermissions:true`.
+Question interaction and native session load/recovery remain disabled; offering
+question/form capabilities does not enable them. Code, secrets, workers,
+fan-out, loop and unsupported native shapes are refused before durable Start.
+The profile-only entry provides no native host privilege, and no wire message
+can choose a declaration, Runtime command or workspace.
+
+Create a real Conversation with `session/new`, then send a strict Start request
+as the single text block of `session/prompt`. The operation and Conversation
+binding are written atomically under the same actual authenticated Caller.
+A real approval is exposed in the operation/current view. Submit the existing
+`_acpflow/decision` envelope with the actual `sessionId`, request ID, generation
+and epoch. This records a decision only. A separate `session/prompt` containing
+the strict Continue request drives the original controller.
+
+Final output and terminal canonical history wait for authentic native closure,
+Detached and release of original custody. Current operation/workflow scope is
+rechecked before replies and each post-wait publication. Notifications already
+queued under valid authority can still arrive after a later revocation.
+Same-key replay returns an authorized read-only view of the original operation;
+it does not acquire a driver or rebind it to a newly created Conversation.
+
+Transport EOF/revocation cleanup fences the original session, including an
+uncertain Start that returned no driver. It does not create a user cancellation
+or implicit Continue. If the shared thirty-second cleanup observation remains
+uncertain, the same process stays in cleanup-only custody instead of returning
+success or discarding its last keeper. Native load, detach/recovery, broader
+native profiles, HTTP/sidecar and macOS remain separately gated.

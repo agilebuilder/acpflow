@@ -427,6 +427,7 @@
     "tests/support/m3_family_metadata_independent.rs",
     "tests/support/m3_family_owner_setup_independent.rs",
     "tests/support/m3_http_recovery_independent.rs",
+    "tests/support/m3_linux_acp_service_consumer.rs",
     "tests/support/m3_linux_l5_independent.rs",
     "tests/support/m3_linux_mcp_observation_independent.rs",
     "tests/support/m3_linux_mcp_service_consumer.rs",
