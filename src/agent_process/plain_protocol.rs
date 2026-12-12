@@ -13,7 +13,7 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Internal closed Prepare metadata. Parsing does not prove Started, a native
 /// peer or a permission. The controller can send it only from actual custody.
-#[cfg(all(feature = "integration", windows))]
+#[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlainPrepare {
@@ -23,8 +23,9 @@ pub(crate) struct PlainPrepare {
     #[serde(deserialize_with = "metadata")]
     pub(super) origin: super::Origin,
 }
-#[cfg(all(feature = "integration", windows))]
+#[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
 impl PlainPrepare {
+    #[cfg(windows)]
     pub(super) fn new(origin: &super::LaunchOrigin) -> Result<Self> {
         let value = Self {
             v: 1,
@@ -55,6 +56,7 @@ impl PlainPrepare {
         value.validate()?;
         Ok(value)
     }
+    #[cfg(windows)]
     pub(super) fn write_frame(&self, writer: &mut impl Write) -> Result<()> {
         self.validate()?;
         super::write_frame(writer, self)

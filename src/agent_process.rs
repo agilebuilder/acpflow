@@ -21,6 +21,8 @@ mod linux;
 mod linux_control;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_fs;
+#[cfg(all(target_os = "linux", feature = "integration"))]
+mod plain_linux;
 #[cfg(target_os = "linux")]
 pub use linux_control::Control;
 pub mod journal;
@@ -572,7 +574,14 @@ pub fn launcher_main() -> std::process::ExitCode {
     };
     #[cfg(target_os = "linux")]
     let result = if plain {
-        Err(Error::Configuration)
+        #[cfg(feature = "integration")]
+        {
+            plain_linux::run(&nonce, parent)
+        }
+        #[cfg(not(feature = "integration"))]
+        {
+            Err(Error::Configuration)
+        }
     } else {
         linux::run(&nonce, parent)
     };
