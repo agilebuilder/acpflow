@@ -1364,3 +1364,7 @@ pub(crate) fn recorded_view(
 #[cfg(all(test, windows))]
 #[path = "marked_owner_independent.rs"]
 mod marked_owner_independent;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "linux_plain_engine_independent.rs"]
+mod linux_plain_engine_independent;
