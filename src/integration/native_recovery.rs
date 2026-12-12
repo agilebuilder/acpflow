@@ -1,4 +1,7 @@
 //! Trusted local cold cleanup, separate from current Caller/business authority.
+#[cfg(all(test, windows, feature = "integration", feature = "test-hooks"))]
+#[path = "../../tests/support/m3_public_native_attach_independent.rs"]
+mod independent_attach;
 use super::{
     cleanup::ColdRecovery,
     facade::{Bundle, Caller, ControllerPhase, Integration},
