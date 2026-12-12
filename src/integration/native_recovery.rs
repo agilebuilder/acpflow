@@ -497,3 +497,7 @@ fn eligible_attachment(
 #[cfg(all(test, windows))]
 #[path = "../../tests/support/m3_public_native_cleanup_independent.rs"]
 mod independent;
+
+#[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+#[path = "../../tests/support/m3_linux_native_epoch_independent.rs"]
+mod linux_l6_independent;
