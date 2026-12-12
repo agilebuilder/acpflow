@@ -498,3 +498,12 @@ mod plain_independent;
 #[cfg(all(test, windows, feature = "test-hooks"))]
 #[path = "../../../tests/support/m3_plain_cold_engine_independent.rs"]
 mod cold_engine_independent;
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "integration",
+    feature = "test-hooks"
+))]
+#[path = "../../../tests/support/m3_linux_native_epoch_g2_independent.rs"]
+mod linux_l6_g2_independent;
