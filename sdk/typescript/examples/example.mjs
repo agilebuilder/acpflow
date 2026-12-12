@@ -2,7 +2,11 @@
 import { Client, IntegrationError } from "../dist/client.js";
 import { createInterface } from "node:readline";
 
-export const terminal = snapshot => ["succeeded", "failed", "cancelled"].includes(snapshot.operation.status);
+// Business status alone does not prove native retirement. Successful output is
+// deliberately nullable until the retained owner has completed cleanup.
+export const terminal = snapshot => snapshot.operation.controllerPhase === "detached" &&
+  ["succeeded", "failed", "cancelled"].includes(snapshot.operation.status) &&
+  (snapshot.operation.status !== "succeeded" || snapshot.output !== null);
 
 export async function openExample(allowContinue = false) {
   const [file, workflow, revision, key, action, ...extra] = process.argv.slice(2);
@@ -37,7 +41,9 @@ export async function waitFor(client, operation, predicate) {
   for (;;) {
     const snapshot = await client.inspect(operation);
     if (predicate(snapshot)) return snapshot;
-    if (snapshot.operation.controllerPhase !== "active") throw new Error("owner_not_active");
+    if (!["active", "fenced", "quiescing", "detached"].includes(snapshot.operation.controllerPhase)) {
+      throw new Error("owner_not_active");
+    }
     if (Date.now() >= deadline) throw new Error("observation_deadline");
     await new Promise(resolve => setTimeout(resolve, 100));
   }

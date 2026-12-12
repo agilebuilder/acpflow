@@ -261,6 +261,7 @@
     "src/integration/sidecar.rs",
     "src/integration/sidecar/credential.rs",
     "src/integration/sidecar/driver.rs",
+    "src/integration/sidecar/native.rs",
     "src/integration/sidecar/recovery.rs",
     "src/integration/storage.rs",
     "src/integration/unconfirmed_start.rs",

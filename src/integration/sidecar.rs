@@ -1,6 +1,8 @@
 //! Paired loopback HTTP carrier over the common integration authority.
 mod credential;
 pub(in crate::integration) mod driver;
+#[cfg(target_os = "linux")]
+mod native;
 mod recovery;
 use driver::Driver;
 
@@ -62,6 +64,8 @@ pub async fn command(args: Vec<OsString>) -> Result<()> {
                 return Err(Error::Configuration);
             }
             let worker = flags.remove("--worker").map(PathBuf::from);
+            #[cfg(target_os = "linux")]
+            let plain_host = flags.remove("--plain-agent-host").map(PathBuf::from);
             if !flags.is_empty()
                 || !database.is_absolute()
                 || worker
@@ -74,6 +78,13 @@ pub async fn command(args: Vec<OsString>) -> Result<()> {
             let listener = tokio::net::TcpListener::bind(address)
                 .await
                 .map_err(|_| Error::Configuration)?;
+            #[cfg(target_os = "linux")]
+            if let Some(declaration) = plain_host {
+                if worker.is_some() {
+                    return Err(Error::Configuration);
+                }
+                return serve_with_plain_host(database, listener, declaration).await;
+            }
             serve(database, worker, listener).await
         }
         _ => Err(Error::Configuration),
@@ -82,6 +93,8 @@ pub async fn command(args: Vec<OsString>) -> Result<()> {
 
 struct Client {
     caller: Arc<Caller>,
+    #[cfg(target_os = "linux")]
+    native: Option<Arc<super::plain_local::LinuxPlainSession>>,
 }
 struct Job {
     caller: Arc<Caller>,
@@ -95,6 +108,18 @@ struct Service {
     clients: Mutex<BTreeMap<String, Arc<Client>>>,
     drivers: Mutex<BTreeMap<String, Arc<Driver>>>,
     connections: Mutex<BTreeMap<SocketAddr, Weak<Semaphore>>>,
+    #[cfg(target_os = "linux")]
+    native: Option<native::Configuration>,
+    #[cfg(target_os = "linux")]
+    native_drivers: Mutex<BTreeMap<String, Arc<native::Driver>>>,
+    #[cfg(target_os = "linux")]
+    admission: Mutex<bool>,
+    #[cfg(target_os = "linux")]
+    closing: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")]
+    close_notice: tokio::sync::Notify,
+    #[cfg(target_os = "linux")]
+    close_deadline: Mutex<Option<tokio::time::Instant>>,
 }
 impl Service {
     fn caller(&self, headers: &HeaderMap) -> Result<Arc<Client>> {
@@ -109,8 +134,17 @@ impl Service {
         if clients.len() >= 1024 {
             return Err(Error::Busy);
         }
+        let caller = Arc::new(api.authenticate(&principal, &token)?);
+        #[cfg(target_os = "linux")]
+        let native = self
+            .native
+            .as_ref()
+            .map(|config| config.session(api, caller.clone()))
+            .transpose()?;
         let client = Arc::new(Client {
-            caller: Arc::new(api.authenticate(&principal, &token)?),
+            caller,
+            #[cfg(target_os = "linux")]
+            native,
         });
         clients.insert(principal, client.clone());
         Ok(client)
@@ -147,6 +181,12 @@ impl Service {
     }
     async fn stop_principal(&self, principal: Option<&str>) {
         let owned = self.quarantine_principal(principal);
+        #[cfg(target_os = "linux")]
+        if self.native.is_some() {
+            self.fence_native(principal, principal.is_none());
+            self.join_native(principal, owned).await;
+            return;
+        }
         // This timeout discards only waiters. Entries own their transition,
         // JoinHandles, Engines and unknown attempts independently of this future.
         let _ = tokio::time::timeout(
@@ -157,6 +197,10 @@ impl Service {
     }
     async fn revocations(&self) {
         loop {
+            #[cfg(target_os = "linux")]
+            if self.native.is_some() && self.closing.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
             let invalid = {
                 let api = Integration::open(&self.database);
@@ -173,6 +217,11 @@ impl Service {
                     Err(_) => return,
                 }
             };
+            #[cfg(target_os = "linux")]
+            for principal in &invalid {
+                self.fence_native(Some(principal), false);
+                let _ = self.quarantine_principal(Some(principal));
+            }
             for principal in invalid {
                 self.stop_principal(Some(&principal)).await;
             }
@@ -181,7 +230,142 @@ impl Service {
 }
 impl Drop for Service {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.fence_native(None, true);
         let _ = self.quarantine_principal(None);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Service {
+    fn fence_native(&self, principal: Option<&str>, shutdown: bool) {
+        // Same gate as synchronous durable Start; fence every original session,
+        // including failed-Start prefixes without a Driver map entry.
+        let mut admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        if shutdown {
+            *admission = false;
+            self.close_deadline
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(30));
+            self.closing
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.close_notice.notify_one();
+        }
+        {
+            let clients = self.clients.lock().unwrap_or_else(|p| p.into_inner());
+            for client in clients
+                .values()
+                .filter(|c| principal.is_none_or(|p| c.caller.principal == p))
+            {
+                if let Some(session) = &client.native {
+                    session.fence();
+                }
+            }
+        }
+    }
+    fn native_group(
+        &self,
+        principal: Option<&str>,
+        remaining: bool,
+        legacy: Vec<Arc<Driver>>,
+    ) -> NativeGroup {
+        let selected = |id: &str| principal.is_none_or(|p| id == p) != remaining;
+        // These locks protect service custody, not an authorization proof. A
+        // poisoned registry still needs its actual remaining entries fenced.
+        let sessions = self
+            .clients
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter(|c| selected(&c.caller.principal))
+            .filter_map(|c| c.native.clone())
+            .collect();
+        let drivers = self
+            .native_drivers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter(|d| selected(&d.caller.principal))
+            .cloned()
+            .collect();
+        NativeGroup {
+            sessions,
+            drivers,
+            legacy,
+        }
+    }
+    async fn join_native(&self, principal: Option<&str>, legacy: Vec<Arc<Driver>>) {
+        let group = self.native_group(principal, false, legacy);
+        let cleanup = group.close();
+        tokio::pin!(cleanup);
+        let deadline = self
+            .close_deadline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(30));
+        let completed = tokio::select! {
+            result=tokio::time::timeout_at(deadline, &mut cleanup)=>match result {
+            Ok(true) => return,
+            Ok(false) => Some(false),
+            Err(_) => None,
+            },
+            ()=self.native_shutdown(), if principal.is_some()=>None,
+        };
+        // Escalation closes ALL admissions and synchronously fences ALL actual
+        // keepers. Poll the previously unselected set as well, including Prefix
+        // sessions with no Driver. Never restart the selected cleanup or clock.
+        self.fence_native(None, true);
+        let legacy = self
+            .quarantine_principal(None)
+            .into_iter()
+            .filter(|driver| principal.is_some_and(|p| driver.caller.principal != p))
+            .collect();
+        let remaining = self.native_group(principal, true, legacy);
+        let original = async {
+            match completed {
+                Some(done) => done,
+                None => cleanup.await,
+            }
+        };
+        let both = async { tokio::join!(original, remaining.close()) };
+        tokio::pin!(both);
+        // The remaining set joins the SAME original clock, never another30s.
+        let (closed, rest) = match tokio::time::timeout_at(deadline, &mut both).await {
+            Ok(done) => done,
+            Err(_) => both.await,
+        };
+        if closed && rest {
+            return;
+        }
+        // A completed error remains latched. Keep this SAME service/process
+        // cleanup-only rather than inventing closure or retrying original work.
+        std::future::pending::<()>().await;
+    }
+    async fn native_shutdown(&self) {
+        if !self.closing.load(std::sync::atomic::Ordering::Acquire) {
+            self.close_notice.notified().await;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct NativeGroup {
+    sessions: Vec<Arc<super::plain_local::LinuxPlainSession>>,
+    drivers: Vec<Arc<native::Driver>>,
+    legacy: Vec<Arc<Driver>>,
+}
+#[cfg(target_os = "linux")]
+impl NativeGroup {
+    async fn close(&self) -> bool {
+        let (closed, joined, _) = tokio::join!(
+            futures_util::future::join_all(self.sessions.iter().map(|session| session.close_acp())),
+            futures_util::future::join_all(self.drivers.iter().map(|driver| driver.join())),
+            futures_util::future::join_all(self.legacy.iter().map(|driver| driver.wait_stopped())),
+        );
+        closed.into_iter().all(|r| r.is_ok())
+            && joined.into_iter().all(|r| r.is_ok())
+            && self.legacy.iter().all(|driver| driver.released())
     }
 }
 
@@ -203,6 +387,47 @@ pub async fn serve(
         clients: Mutex::default(),
         drivers: Mutex::default(),
         connections: Mutex::default(),
+        #[cfg(target_os = "linux")]
+        native: None,
+        #[cfg(target_os = "linux")]
+        native_drivers: Mutex::default(),
+        #[cfg(target_os = "linux")]
+        admission: Mutex::new(true),
+        #[cfg(target_os = "linux")]
+        closing: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(target_os = "linux")]
+        close_notice: tokio::sync::Notify::new(),
+        #[cfg(target_os = "linux")]
+        close_deadline: Mutex::new(None),
+    });
+    serve_until(service, listener, shutdown_signal()).await
+}
+
+/// Explicit operator deployment; paired credentials never select this host.
+#[cfg(target_os = "linux")]
+pub async fn serve_with_plain_host(
+    database: PathBuf,
+    listener: tokio::net::TcpListener,
+    declaration: PathBuf,
+) -> Result<()> {
+    let address = listener.local_addr().map_err(|_| Error::Configuration)?;
+    if !address.ip().is_loopback() || address.port() == 0 {
+        return Err(Error::Configuration);
+    }
+    let native = native::Configuration::read(&database, declaration)?;
+    let service = Arc::new(Service {
+        database,
+        worker: None,
+        authority: address.to_string(),
+        clients: Mutex::default(),
+        drivers: Mutex::default(),
+        connections: Mutex::default(),
+        native: Some(native),
+        native_drivers: Mutex::default(),
+        admission: Mutex::new(true),
+        closing: std::sync::atomic::AtomicBool::new(false),
+        close_notice: tokio::sync::Notify::new(),
+        close_deadline: Mutex::new(None),
     });
     serve_until(service, listener, shutdown_signal()).await
 }
@@ -230,13 +455,42 @@ async fn serve_until(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown);
-    let result = tokio::select! {
-        result=server=>result,
-        ()=service.revocations()=>return Err(Error::Storage),
+    .with_graceful_shutdown({
+        let service = service.clone();
+        async move {
+            shutdown.await;
+            #[cfg(target_os = "linux")]
+            service.fence_native(None, true);
+            let _ = service.quarantine_principal(None);
+        }
+    });
+    let server = std::future::IntoFuture::into_future(server);
+    let monitor = service.revocations();
+    tokio::pin!(server, monitor);
+    let (result, monitor_done) = tokio::select! {
+        result=&mut server=>(result.map_err(|_| Error::Storage), false),
+        ()=&mut monitor=>{
+            #[cfg(target_os = "linux")]
+            if service.native.is_some() && service.closing.load(std::sync::atomic::Ordering::Acquire) {
+                (server.await.map_err(|_| Error::Storage), true)
+            } else { (Err(Error::Storage), true) }
+            #[cfg(not(target_os = "linux"))]
+            { (Err(Error::Storage), true) }
+        },
     };
+    #[cfg(target_os = "linux")]
+    if service.native.is_some() {
+        service.fence_native(None, true);
+        let _ = service.quarantine_principal(None);
+        // Never discard a revocation's in-flight original cleanup when the
+        // server finishes first. It admits the remaining global set on notice.
+        if !monitor_done {
+            monitor.await;
+        }
+    }
+    let _ = monitor_done;
     service.stop_principal(None).await;
-    result.map_err(|_| Error::Storage)
+    result
 }
 
 fn failure(status: StatusCode, code: &'static str) -> Response {
@@ -294,6 +548,58 @@ fn snapshot(api: &Integration, caller: &Caller, operation: &str) -> Result<Value
         api.approval_snapshot(caller, operation)
     }
 }
+fn snapshot_for(
+    service: &Service,
+    api: &Integration,
+    caller: &Caller,
+    operation: &str,
+) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    if service.native.is_some() {
+        return native::read(api, caller, operation, |visible| {
+            let mut value = snapshot(api, caller, operation)?;
+            if !visible {
+                value["output"] = Value::Null;
+            }
+            Ok(value)
+        });
+    }
+    let _ = service;
+    snapshot(api, caller, operation)
+}
+fn events_for(
+    service: &Service,
+    api: &Integration,
+    caller: &Caller,
+    operation: &str,
+    after: Option<&str>,
+) -> std::result::Result<super::replay::ReplayPage, super::replay::ReplayError> {
+    #[cfg(target_os = "linux")]
+    if service.native.is_some() {
+        return native::read(api, caller, operation, |visible| {
+            let barrier = if visible {
+                None
+            } else {
+                super::acp_native::barrier(api, caller, operation)?
+            };
+            let view = api.inspect(caller, operation)?;
+            let floor = match api.retained_floor(caller, operation, &view.flow_id) {
+                Ok(floor) => floor,
+                Err(super::conversation::ConversationError::HistoryUnavailable) => {
+                    return Ok(Err(super::replay::ReplayError::HistoryUnavailable));
+                }
+                Err(super::conversation::ConversationError::OutputTooLarge) => {
+                    return Ok(Err(super::replay::ReplayError::OutputTooLarge));
+                }
+                Err(super::conversation::ConversationError::Source(error)) => return Err(error),
+            };
+            Ok(api.events_released(caller, operation, after, 128, (barrier, floor, visible)))
+        })
+        .map_err(super::replay::ReplayError::Source)?;
+    }
+    let _ = service;
+    api.events(caller, operation, after, 128)
+}
 async fn handle(
     State(service): State<Arc<Service>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -345,7 +651,7 @@ async fn handle(
             Err(error) => return source(error),
         };
         if path.len() == 4 && path[1] == "v1" && path[2] == "operations" && uri.query().is_none() {
-            return match snapshot(&api, &client.caller, path[3]) {
+            return match snapshot_for(&service, &api, &client.caller, path[3]) {
                 Ok(value) => respond(StatusCode::OK, value),
                 Err(Error::PermissionDenied) => failure(StatusCode::NOT_FOUND, "not_found"),
                 Err(error) => source(error),
@@ -361,7 +667,7 @@ async fn handle(
                 }
                 _ => return failure(StatusCode::BAD_REQUEST, "invalid_request"),
             };
-            return match api.events(&client.caller, path[3], after, 128) {
+            return match events_for(&service, &api, &client.caller, path[3], after) {
                 Ok(page) => respond(
                     StatusCode::OK,
                     serde_json::to_value(page).unwrap_or(Value::Null),
@@ -427,6 +733,19 @@ async fn handle(
 }
 
 fn start(service: &Arc<Service>, client: &Arc<Client>, request: Request) -> Response {
+    #[cfg(target_os = "linux")]
+    let _admission = match service.admission.lock() {
+        Ok(gate) if *gate => gate,
+        _ => return source(Error::Busy),
+    };
+    #[cfg(target_os = "linux")]
+    if service
+        .native
+        .as_ref()
+        .is_some_and(|config| config.selects(&request))
+    {
+        return native::start(service, client, &request);
+    }
     let mut api = match Integration::open(&service.database) {
         Ok(api) => api,
         Err(error) => return source(error),
@@ -508,6 +827,14 @@ async fn action_request(
         } else {
             source(error)
         };
+    }
+    #[cfg(target_os = "linux")]
+    if service.native.is_some() {
+        match super::mcp_observation::marked(&api, &client.caller, &operation) {
+            Ok(true) => return native::action(service, client, api, &operation, request).await,
+            Ok(false) => {}
+            Err(error) => return source(error),
+        }
     }
     if matches!(
         request.command(),

@@ -36,6 +36,23 @@ pub struct LinuxPlainController {
     owner: Arc<Owner>,
 }
 impl LinuxPlainSession {
+    /// Adopt the server's actual paired Caller; never mint a profile identity.
+    pub(super) fn paired(
+        api: Integration,
+        caller: Arc<Caller>,
+        declaration: PathBuf,
+        catalog: Vec<CatalogEntry>,
+    ) -> Result<Self> {
+        if catalog.is_empty() {
+            return Err(Error::Configuration);
+        }
+        Ok(Self {
+            api: Arc::new(Mutex::new(api)),
+            caller,
+            declaration,
+            catalog,
+        })
+    }
     pub(super) fn new(
         api: Integration,
         caller: Caller,
@@ -63,6 +80,14 @@ impl LinuxPlainSession {
     }
     pub(super) fn acp_context(&self) -> Result<(Integration, Arc<Caller>)> {
         self.mcp_context()
+    }
+    pub(super) fn start_http(
+        &self,
+        caller: &Arc<Caller>,
+        request: &Request,
+    ) -> Result<LinuxPlainStart> {
+        self.acp_preflight(caller, request)?;
+        self.start_owned(request)
     }
     pub(super) fn acp_preflight(&self, caller: &Arc<Caller>, request: &Request) -> Result<()> {
         if !Arc::ptr_eq(caller, &self.caller) {
