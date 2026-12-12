@@ -246,13 +246,13 @@ pub struct Controller {
     family_setup: Option<Arc<super::family_setup::FamilySetup>>,
 }
 impl Controller {
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     pub(in crate::integration) fn family_owner_capability(
         &self,
     ) -> Option<Arc<super::family_setup::FamilySetup>> {
         self.family_setup.clone()
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     pub(in crate::integration) fn marked_owner_capability(
         &self,
     ) -> Result<Arc<super::native::PlainAgentHost>> {
@@ -696,7 +696,7 @@ impl Integration {
         self.integration_worker = Some(worker);
         Ok(self)
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     pub(crate) fn with_plain_agent_host(
         mut self,
         host: super::native::PlainAgentHost,

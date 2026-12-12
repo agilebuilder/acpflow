@@ -17,7 +17,7 @@ pub(crate) mod family_lease;
     )
 )]
 mod cold_owner;
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(in crate::integration) use cold_owner::fencing::Recovery as ColdRecovery;
 #[cfg(any(windows, target_os = "linux"))]
 #[path = "cleanup/cold_plain.rs"]

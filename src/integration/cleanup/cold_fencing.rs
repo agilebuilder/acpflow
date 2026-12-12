@@ -16,10 +16,10 @@ struct Body {
     confirmed: bool,
     finalization: Option<finalization::Progress>,
     code: Option<super::super::code_recovery::Batch>,
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     plain: Option<PlainBatch>,
 }
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 struct PlainBatch {
     items: Vec<(String, String)>,
     cursor: usize,
@@ -54,7 +54,7 @@ pub(crate) fn set_test_fault(fault: TestFault) {
 }
 
 impl Recovery {
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     pub(in crate::integration) fn adopt_unadmitted(
         source: &mut Option<crate::integration::marked_owner::Unadmitted>,
     ) -> Result<Arc<Self>> {
@@ -156,7 +156,7 @@ impl Recovery {
                 confirmed: false,
                 finalization: None,
                 code: None,
-                #[cfg(windows)]
+                #[cfg(any(windows, all(test, target_os = "linux")))]
                 plain: None,
             }),
         }))
@@ -228,7 +228,7 @@ impl Recovery {
         if !body.confirmed || body.finalization.is_some() {
             return Err(Error::Transition);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, all(test, target_os = "linux")))]
         if body.plain.is_some() {
             return Err(Error::Busy);
         }
@@ -269,7 +269,7 @@ impl Recovery {
         *code = None;
         Ok(())
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     pub(in crate::integration) fn recover_plain(self: &Arc<Self>) -> Result<()> {
         let mut body = self.body.lock().map_err(|_| Error::Storage)?;
         body.owner.check_resources()?;

@@ -29,6 +29,8 @@ use std::{
 
 #[path = "plain_linux_cold.rs"]
 mod cold;
+#[cfg(test)]
+pub(crate) use cold::retire_cold_record_with_lease;
 pub(crate) use cold::{
     dead_plain_callback_origin, ensure_cold_records_confirmed, resume_cold_records,
     retire_cold_record,

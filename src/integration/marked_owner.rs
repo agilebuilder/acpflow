@@ -50,6 +50,23 @@ pub(in crate::integration) fn incurred(caller: &Arc<Caller>) -> Vec<Arc<Owner>> 
         .collect()
 }
 
+fn owner_progress(
+    controller: &Controller,
+    store: &Store,
+    authority: &Arc<super::guard::Authority>,
+) -> Result<Progress> {
+    #[cfg(windows)]
+    if let Some(family) = controller.family_owner_capability() {
+        let ids = super::cleanup::family(&store.connection, &authority.flow)?;
+        family.matches_family(store, authority, &ids)?;
+        return Ok(Progress::family(family));
+    }
+    let host = controller.marked_owner_capability()?;
+    host.matches_store(store)?;
+    host.matches_definition(&store.flow(&authority.flow)?.definition)?;
+    Ok(Progress::marked(host))
+}
+
 struct Fence {
     entry: Arc<()>,
     authority: Arc<super::guard::Authority>,
@@ -140,6 +157,7 @@ impl Quiesced {
     }
 }
 struct Body {
+    #[cfg(windows)]
     worker_pin: Option<Arc<super::mixed_worker::PinnedWorker>>,
     held: Option<Controller>,
     engine: Option<Arc<Engine>>,
@@ -206,6 +224,7 @@ pub(crate) struct Owner {
 impl Owner {
     /// Preserve the actual Controller before any fallible preparation or await.
     pub(crate) fn register(controller: Controller, caller: Arc<Caller>) -> Result<Arc<Self>> {
+        #[cfg(windows)]
         let worker_pin = controller.worker_pin.clone();
         let control = controller.control();
         let key = (
@@ -219,6 +238,7 @@ impl Owner {
             caller,
             control,
             body: AsyncMutex::new(Body {
+                #[cfg(windows)]
                 worker_pin,
                 held: Some(controller),
                 engine: None,
@@ -334,6 +354,7 @@ impl Owner {
         {
             return Err(Error::PermissionDenied);
         }
+        #[cfg(windows)]
         if let Some(pin) = &body.worker_pin {
             let controller = body.held.as_ref().ok_or(Error::Busy)?;
             pin.check(
@@ -346,19 +367,14 @@ impl Owner {
         } else if worker_path.is_some() {
             return Err(Error::PermissionDenied);
         }
+        #[cfg(not(windows))]
+        if worker_path.is_some() {
+            return Err(Error::PermissionDenied);
+        }
         if body.fence.is_none() {
             let controller = body.held.as_ref().ok_or(Error::Corrupt)?;
             let store = controller.open_store()?;
-            let progress = if let Some(family) = controller.family_owner_capability() {
-                let ids = super::cleanup::family(&store.connection, &self.control.authority.flow)?;
-                family.matches_family(&store, &self.control.authority, &ids)?;
-                Progress::family(family)
-            } else {
-                let host = controller.marked_owner_capability()?;
-                host.matches_store(&store)?;
-                host.matches_definition(&store.flow(&self.control.authority.flow)?.definition)?;
-                Progress::marked(host)
-            };
+            let progress = owner_progress(controller, &store, &self.control.authority)?;
             body.fence = Some(Fence {
                 entry: self.entry.clone(),
                 authority: self.control.authority.clone(),
@@ -457,6 +473,7 @@ impl Owner {
         body.held.take();
         body.fence.take();
         body.engine.take();
+        #[cfg(windows)]
         body.worker_pin.take();
         body.unadmitted_cleanup.take();
         let mut all = registry().lock().unwrap_or_else(|error| error.into_inner());
@@ -527,6 +544,7 @@ impl Owner {
         // Only actual result-bearing native D permits release of these resources.
         self.released.store(true, Ordering::Release);
         body.fence.take();
+        #[cfg(windows)]
         body.worker_pin.take();
         body.engine.take();
         body.joined.take();

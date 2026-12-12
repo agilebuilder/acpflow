@@ -28,6 +28,8 @@ struct Declaration {
 // No public constructor or Deserialize implementation for an admitted host.
 pub(crate) struct PlainHostFile {
     declaration: Declaration,
+    #[cfg(all(test, target_os = "linux"))]
+    linux_qualification: bool,
 }
 
 pub(super) fn verify_asset(asset: &Asset) -> Result<()> {
@@ -53,6 +55,22 @@ impl PlainHostFile {
         if !cfg!(windows) {
             return Err(Error::Configuration);
         }
+        Self::read_local(path, false)
+    }
+
+    /// No production or transport caller can request this staged capability.
+    /// All declaration, local deployment and actual Store checks remain real.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn read_linux_qualification(path: &Path) -> Result<Self> {
+        Self::read_local(path, true)
+    }
+
+    fn read_local(path: &Path, linux_qualification: bool) -> Result<Self> {
+        if !(cfg!(windows) && !linux_qualification
+            || cfg!(all(test, target_os = "linux")) && linux_qualification)
+        {
+            return Err(Error::Configuration);
+        }
         let bytes = PrivateFile::new(path)
             .and_then(|file| file.read())
             .map_err(|_| Error::Configuration)?;
@@ -72,13 +90,12 @@ impl PlainHostFile {
             if !crate::definition::identifier(node) {
                 return Err(Error::Configuration);
             }
-            let Deployment::WindowsJob { launcher } = deployment else {
-                return Err(Error::Configuration);
+            deployment.validate_local()?;
+            let launcher = match deployment {
+                Deployment::WindowsJob { launcher } if !linux_qualification => launcher,
+                Deployment::LinuxCgroup { launcher, .. } if linux_qualification => launcher,
+                _ => return Err(Error::Configuration),
             };
-            Deployment::WindowsJob {
-                launcher: launcher.clone(),
-            }
-            .validate_local()?;
             launcher.path = dunce::canonicalize(&launcher.path)
                 .map_err(|_| Error::Configuration)?
                 .to_str()
@@ -86,11 +103,55 @@ impl PlainHostFile {
                 .into();
             verify_asset(launcher)?;
         }
-        Ok(Self { declaration })
+        Ok(Self {
+            declaration,
+            #[cfg(all(test, target_os = "linux"))]
+            linux_qualification,
+        })
+    }
+
+    fn platform_admitted(&self) -> bool {
+        if cfg!(windows) {
+            return true;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if self.linux_qualification {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn qualification_selection(
+        &self,
+        store: &Store,
+    ) -> Result<&BTreeMap<String, Deployment>> {
+        if !self.linux_qualification {
+            return Err(Error::PermissionDenied);
+        }
+        self.matches_store(store)?;
+        if self.declaration.nodes.len() != 1
+            || self
+                .declaration
+                .nodes
+                .values()
+                .any(|d| !matches!(d, Deployment::LinuxCgroup { .. }))
+        {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(&self.declaration.nodes)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn capability_linux_qualification(
+        &self,
+        store: &Store,
+    ) -> Result<super::native::PlainAgentHost> {
+        super::native::PlainAgentHost::linux_qualification(store, self)
     }
 
     pub(crate) fn matches_store(&self, store: &Store) -> Result<()> {
-        if !cfg!(windows)
+        if !self.platform_admitted()
             || store.schema_version != 11
             || super::guard::version(&store.connection)? != 2
             || dunce::canonicalize(store.database_path()).map_err(|_| Error::Configuration)?
@@ -159,6 +220,40 @@ impl PlainHostFile {
         if !cfg!(windows) || !crate::definition::identifier(node) {
             return Err(Error::Configuration);
         }
+        Self::create_declared(path, database, node, || {
+            Ok(Deployment::WindowsJob {
+                launcher: capture_asset(launcher)?,
+            })
+        })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn create_linux_qualification(
+        path: &Path,
+        database: &Path,
+        node: &str,
+        launcher: &Path,
+        cgroup_root: &Path,
+    ) -> Result<()> {
+        if !crate::definition::identifier(node) {
+            return Err(Error::Configuration);
+        }
+        Self::create_declared(path, database, node, || {
+            let deployment = Deployment::LinuxCgroup {
+                launcher: capture_asset(launcher)?,
+                cgroup_root: cgroup_root.to_str().ok_or(Error::Configuration)?.into(),
+            };
+            deployment.validate_local()?;
+            Ok(deployment)
+        })
+    }
+
+    fn create_declared(
+        path: &Path,
+        database: &Path,
+        node: &str,
+        deployment: impl FnOnce() -> Result<Deployment>,
+    ) -> Result<()> {
         let file = PrivateFile::new(path).map_err(|_| Error::Configuration)?;
         let lock = file.try_lock().map_err(|error| match error {
             NamespaceError::Busy => Error::Busy,
@@ -182,12 +277,12 @@ impl PlainHostFile {
                 |row| row.get::<_, String>(0),
             ))
         })?;
-        let asset = capture_asset(launcher)?;
+        let deployment = deployment()?;
         let declaration = Declaration {
             version: 1,
             database,
             installation,
-            nodes: BTreeMap::from([(node.to_owned(), Deployment::WindowsJob { launcher: asset })]),
+            nodes: BTreeMap::from([(node.to_owned(), deployment)]),
         };
         let data = serde_json::to_vec(&declaration).map_err(|_| Error::Configuration)?;
         file.write(&data, false, &lock)

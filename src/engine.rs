@@ -729,7 +729,7 @@ impl Engine {
         Ok(self)
     }
     /// The legacy single-root host keeps its original matching policy.
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, all(test, target_os = "linux")), feature = "integration"))]
     pub(crate) fn with_plain_agent_host(
         mut self,
         host: Arc<crate::integration::native::PlainAgentHost>,

@@ -54,7 +54,7 @@ impl Recovery {
         if body.code.is_some() {
             return Err(Error::Busy);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, all(test, target_os = "linux")))]
         if body.plain.is_some() {
             return Err(Error::Busy);
         }

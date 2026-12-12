@@ -34,7 +34,7 @@ pub(in crate::integration) struct ColdOwner {
     lease: Option<Arc<super::family_lease::FamilyLease>>,
     #[cfg(windows)]
     attachment: Option<super::acquisition::AttachedRecord>,
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     unadmitted: Option<crate::integration::marked_owner::Unadmitted>,
 }
 
@@ -97,7 +97,7 @@ fn inspect(store: &Store, installation: &str, operation: &str, epoch: u64) -> Re
 }
 
 impl ColdOwner {
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     pub(super) fn adopt_unadmitted(
         source: &mut Option<crate::integration::marked_owner::Unadmitted>,
     ) -> Result<Self> {
@@ -131,6 +131,7 @@ impl ColdOwner {
             identity,
             locks,
             lease: Some(lease),
+            #[cfg(windows)]
             attachment: None,
             unadmitted: token,
         })
@@ -231,7 +232,7 @@ impl ColdOwner {
             lease: Some(lease),
             #[cfg(windows)]
             attachment: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, all(test, target_os = "linux")))]
             unadmitted: None,
         };
         owner.check()?;
@@ -279,13 +280,15 @@ impl ColdOwner {
         let accepted_attachment = self
             .attachment
             .as_ref()
-            .is_some_and(|record| record.matches(&self.store, authority))
+            .is_some_and(|record| record.matches(&self.store, authority));
+        #[cfg(not(windows))]
+        let accepted_attachment = false;
+        #[cfg(any(windows, all(test, target_os = "linux")))]
+        let accepted_attachment = accepted_attachment
             || self
                 .unadmitted
                 .as_ref()
                 .is_some_and(|record| record.matches(&self.store, authority));
-        #[cfg(not(windows))]
-        let accepted_attachment = false;
         if authority.live.load(Ordering::Acquire)
             || (!accepted_attachment && (authority.tool_permissions || authority.questions))
             || authority.installation != self.identity.installation

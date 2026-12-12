@@ -57,5 +57,5 @@ pub mod upgrade;
 mod upgrade_schema;
 pub mod wire;
 
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(crate) mod marked_owner;

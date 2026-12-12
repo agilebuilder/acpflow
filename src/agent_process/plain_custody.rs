@@ -14,7 +14,7 @@ mod owner;
 pub use super::plain_linux_io::{PlainIo, PlainIoRevoker, PlainParentRead, PlainParentWrite};
 #[cfg(windows)]
 pub use super::plain_windows_io::{PlainIo, PlainIoRevoker, PlainParentRead, PlainParentWrite};
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(crate) use owner::retire_cold_record_with_lease;
 pub use owner::{PlainAccepted, PlainOwner, PlainTransportRead, PlainTransportWrite};
 pub(crate) use owner::{
