@@ -246,13 +246,13 @@ pub struct Controller {
     family_setup: Option<Arc<super::family_setup::FamilySetup>>,
 }
 impl Controller {
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(in crate::integration) fn family_owner_capability(
         &self,
     ) -> Option<Arc<super::family_setup::FamilySetup>> {
         self.family_setup.clone()
     }
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(in crate::integration) fn marked_owner_capability(
         &self,
     ) -> Result<Arc<super::native::PlainAgentHost>> {
@@ -499,7 +499,7 @@ pub struct DetachedAcquisition {
     pending: Arc<super::cleanup::acquisition::Pending>,
 }
 impl DetachedAcquisition {
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(in crate::integration) fn confirm_native(
         pending: &Arc<super::cleanup::acquisition::Pending>,
         caller: Arc<Caller>,
@@ -549,7 +549,7 @@ pub struct StartReceipt {
 /// API, not a sandbox against a malicious Rust embedder or same-OS owner.
 pub struct Integration {
     pub(crate) store: Store,
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     recovery_host: Option<Arc<super::native::PlainAgentHost>>,
     native_host: Option<Arc<super::native::SecretAgentHost>>,
     plain_host: Option<Arc<super::native::PlainAgentHost>>,
@@ -563,7 +563,7 @@ impl Integration {
         store.enable_integration()?;
         Ok(Self {
             store,
-            #[cfg(any(windows, all(test, target_os = "linux")))]
+            #[cfg(any(windows, target_os = "linux"))]
             recovery_host: None,
             native_host: None,
             plain_host: None,
@@ -578,7 +578,7 @@ impl Integration {
         guard::verify(&store.connection)?;
         Ok(Self {
             store,
-            #[cfg(any(windows, all(test, target_os = "linux")))]
+            #[cfg(any(windows, target_os = "linux"))]
             recovery_host: None,
             native_host: None,
             plain_host: None,
@@ -588,10 +588,18 @@ impl Integration {
             family_host: None,
         })
     }
-    /// Test-only complete Linux bridge. Metadata/declaration binding is real;
-    /// this bypasses platform availability only and supplies no Start grant.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn with_linux_plain_recovery_host_qualification(
+    // Keep reverse installation orders closed on the new Linux recovery route.
+    fn reject_linux_recovery_overlap(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.recovery_host.is_some() {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(())
+    }
+    /// Trusted local Linux cleanup selection bound to its protected declaration.
+    /// This is not Start permission or a transport-selectable mode.
+    #[cfg(target_os = "linux")]
+    pub fn with_linux_plain_recovery_host(
         mut self,
         selection: super::native::PlainAgentSelection,
     ) -> Result<Self> {
@@ -605,10 +613,16 @@ impl Integration {
         {
             return Err(Error::PermissionDenied);
         }
-        self.recovery_host = Some(Arc::new(
-            selection.linux_recovery_host_qualification(&self.store)?,
-        ));
+        self.recovery_host = Some(Arc::new(selection.linux_recovery_host(&self.store)?));
         Ok(self)
+    }
+    /// Private qualification compatibility; real checks use the ordinary path.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_linux_plain_recovery_host_qualification(
+        self,
+        selection: super::native::PlainAgentSelection,
+    ) -> Result<Self> {
+        self.with_linux_plain_recovery_host(selection)
     }
     /// Explicit trusted Windows deployment selection for cold cleanup only.
     /// This does not enable Start, Attach or automatic business continuation.
@@ -632,7 +646,7 @@ impl Integration {
     }
     /// Accept incurred cleanup after actual creator loss. Caller and immutable
     /// deployment are checked before inspecting locks or taking custody.
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn begin_native_cleanup(
         &self,
         caller: &Caller,
@@ -644,6 +658,7 @@ impl Integration {
     /// Local owner capability only. Caller tokens and catalog references cannot
     /// construct it, unlock a Vault, or select a native helper over a transport.
     pub fn with_secret_agent_host(mut self, host: super::native::SecretAgentHost) -> Result<Self> {
+        self.reject_linux_recovery_overlap()?;
         if self.family_setup.is_some() {
             return Err(Error::PermissionDenied);
         }
@@ -659,6 +674,7 @@ impl Integration {
         mut self,
         selection: super::native::PlainAgentSelection,
     ) -> Result<Self> {
+        self.reject_linux_recovery_overlap()?;
         if self.family_setup.is_some() {
             return Err(Error::PermissionDenied);
         }
@@ -677,6 +693,7 @@ impl Integration {
         secrets: super::native::SecretAgentHost,
         worker: crate::code::integration_worker::IntegrationWorker,
     ) -> Result<Self> {
+        self.reject_linux_recovery_overlap()?;
         if self.family_setup.is_some()
             || self.native_host.is_some()
             || self.plain_host.is_some()
@@ -719,11 +736,12 @@ impl Integration {
         self.integration_worker = Some(worker);
         Ok(self)
     }
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn with_plain_agent_host(
         mut self,
         host: super::native::PlainAgentHost,
     ) -> Result<Self> {
+        self.reject_linux_recovery_overlap()?;
         if self.family_setup.is_some() {
             return Err(Error::PermissionDenied);
         }

@@ -314,7 +314,7 @@ impl Control {
             path: self.path.clone(),
         })
     }
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(in crate::integration) async fn finish_joined_marked(
         &self,
         proof: super::marked_owner::Quiesced,

@@ -81,7 +81,7 @@ pub(super) fn completed_in_snapshot(
     detached_in_snapshot(api, caller, operation, store, Observation::Terminal)
 }
 
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 enum Observation {
     Terminal,
     PlainCleanup,
@@ -89,7 +89,7 @@ enum Observation {
 
 /// Historical acknowledgment only; the caller holds actual operation/root read
 /// exclusion. This creates neither ColdComplete nor a native receipt.
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn plain_cleanup_in_snapshot(
     api: &Integration,
     caller: &Caller,
@@ -99,7 +99,7 @@ pub(super) fn plain_cleanup_in_snapshot(
     detached_in_snapshot(api, caller, operation, store, Observation::PlainCleanup)
 }
 
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 fn detached_in_snapshot(
     api: &Integration,
     caller: &Caller,
@@ -184,7 +184,7 @@ fn detached_in_snapshot(
     if projected_session != history.session {
         return Err(Error::Corrupt);
     }
-    let expected_protocol = if cfg!(all(test, target_os = "linux")) {
+    let expected_protocol = if cfg!(target_os = "linux") {
         let descriptor = flow
             .definition
             .plain_agent_custody
@@ -266,7 +266,7 @@ fn detached_in_snapshot(
 }
 
 /// Pure family observation. It cannot configure a host or resume an obligation.
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 fn completed_family(
     store: &crate::store::Store,
     snapshot: super::facade::OperationSnapshot,
@@ -415,7 +415,7 @@ fn completed_family(
 }
 
 /// Pure mixed ledger check. No worker open, settlement, retry or cleanup grant.
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 fn mixed_code_complete(
     store: &crate::store::Store,
     flow: &crate::store::FlowInstance,

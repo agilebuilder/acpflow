@@ -16,7 +16,7 @@ struct Attempt {
 enum Policy {
     #[default]
     NoCode,
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     Marked(Arc<crate::integration::native::PlainAgentHost>),
     #[cfg(windows)]
     Family(Arc<crate::integration::family_setup::FamilySetup>),
@@ -25,7 +25,7 @@ impl Policy {
     fn validate(&self, store: &Store, authority: &Authority, ids: &[String]) -> Result<()> {
         match self {
             Self::NoCode => static_family(store, authority, ids),
-            #[cfg(any(windows, all(test, target_os = "linux")))]
+            #[cfg(any(windows, target_os = "linux"))]
             Self::Marked(host) => {
                 if ids.len() != 1 || ids[0] != authority.flow || !authority.questions {
                     return Err(Error::PermissionDenied);
@@ -134,7 +134,7 @@ impl Progress {
             ..Self::default()
         }
     }
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(in crate::integration) fn marked(
         host: Arc<crate::integration::native::PlainAgentHost>,
     ) -> Self {

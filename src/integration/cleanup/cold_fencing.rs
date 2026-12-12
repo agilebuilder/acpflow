@@ -24,10 +24,10 @@ struct Body {
     confirmed: bool,
     finalization: Option<finalization::Progress>,
     code: Option<super::super::code_recovery::Batch>,
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     plain: Option<PlainBatch>,
 }
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 struct PlainBatch {
     items: Vec<(String, String)>,
     cursor: usize,
@@ -62,7 +62,7 @@ pub(crate) fn set_test_fault(fault: TestFault) {
 }
 
 impl Recovery {
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(in crate::integration) fn adopt_unadmitted(
         source: &mut Option<crate::integration::marked_owner::Unadmitted>,
     ) -> Result<Arc<Self>> {
@@ -93,7 +93,7 @@ impl Recovery {
         map.insert(key, recovery.clone());
         Ok(recovery)
     }
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(in crate::integration::cleanup) fn adopt_attachment(
         handoff: &mut super::super::acquisition::Handoff<'_>,
     ) -> Result<Arc<Self>> {
@@ -164,7 +164,7 @@ impl Recovery {
                 confirmed: false,
                 finalization: None,
                 code: None,
-                #[cfg(any(windows, all(test, target_os = "linux")))]
+                #[cfg(any(windows, target_os = "linux"))]
                 plain: None,
             }),
         }))
@@ -236,7 +236,7 @@ impl Recovery {
         if !body.confirmed || body.finalization.is_some() {
             return Err(Error::Transition);
         }
-        #[cfg(any(windows, all(test, target_os = "linux")))]
+        #[cfg(any(windows, target_os = "linux"))]
         if body.plain.is_some() {
             return Err(Error::Busy);
         }
@@ -277,7 +277,7 @@ impl Recovery {
         *code = None;
         Ok(())
     }
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(in crate::integration) fn recover_plain(self: &Arc<Self>) -> Result<()> {
         let mut body = self.body.lock().map_err(|_| Error::Storage)?;
         body.owner.check_resources()?;

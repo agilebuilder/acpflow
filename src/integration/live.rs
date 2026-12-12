@@ -27,7 +27,7 @@ struct ContinueQuestion {
     #[cfg(windows)]
     family: Option<super::family_question::Wait>,
 }
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 impl ContinueQuestion {
     fn is_plain(&self) -> bool {
         #[cfg(windows)]
@@ -443,7 +443,7 @@ impl LiveController {
                 )?;
                 self.engine.install_family_question_continue(proof)?;
             }
-            #[cfg(any(windows, all(test, target_os = "linux")))]
+            #[cfg(any(windows, target_os = "linux"))]
             if let Some(question) = question
                 && question.is_plain()
                 && self.retained_owner

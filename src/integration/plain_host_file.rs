@@ -28,7 +28,7 @@ struct Declaration {
 // No public constructor or Deserialize implementation for an admitted host.
 pub(crate) struct PlainHostFile {
     declaration: Declaration,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     linux_qualification: bool,
 }
 
@@ -65,9 +65,13 @@ impl PlainHostFile {
         Self::read_local(path, true)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_linux_recovery(path: &Path) -> Result<Self> {
+        Self::read_local_with_assets(path, true, false)
+    }
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn read_linux_recovery_qualification(path: &Path) -> Result<Self> {
-        Self::read_local_with_assets(path, true, false)
+        Self::read_linux_recovery(path)
     }
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn recovery_selection_linux_qualification(
@@ -85,7 +89,7 @@ impl PlainHostFile {
         verify_current: bool,
     ) -> Result<Self> {
         if !(cfg!(windows) && !linux_qualification
-            || cfg!(all(test, target_os = "linux")) && linux_qualification)
+            || cfg!(target_os = "linux") && linux_qualification)
         {
             return Err(Error::Configuration);
         }
@@ -125,7 +129,7 @@ impl PlainHostFile {
         }
         Ok(Self {
             declaration,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(target_os = "linux")]
             linux_qualification,
         })
     }
@@ -134,14 +138,14 @@ impl PlainHostFile {
         if cfg!(windows) {
             return true;
         }
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if self.linux_qualification {
             return true;
         }
         false
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     pub(super) fn qualification_selection(
         &self,
         store: &Store,

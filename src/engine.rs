@@ -729,7 +729,7 @@ impl Engine {
         Ok(self)
     }
     /// The legacy single-root host keeps its original matching policy.
-    #[cfg(all(any(windows, all(test, target_os = "linux")), feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn with_plain_agent_host(
         mut self,
         host: Arc<crate::integration::native::PlainAgentHost>,
@@ -754,7 +754,7 @@ impl Engine {
         self.plain_question_host = Some(host);
         Ok(self)
     }
-    #[cfg(all(any(windows, all(test, target_os = "linux")), feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn has_marked_question_host(&self) -> bool {
         self.plain_question_host.is_some()
     }
@@ -856,7 +856,7 @@ impl Engine {
             .map(|proof| proof.original(self))
             .transpose()
     }
-    #[cfg(all(any(windows, all(test, target_os = "linux")), feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn install_marked_question_continue(
         &self,
         proof: crate::integration::live::RetainedQuestionContinue,
@@ -1193,7 +1193,7 @@ impl Engine {
     }
     /// Join actual owned work before acquiring family flow locks for Q.
     /// This neither shuts down the native pool nor settles durable liabilities.
-    #[cfg(all(feature = "integration", any(windows, test)))]
+    #[cfg(all(feature = "integration", any(windows, target_os = "linux", test)))]
     pub(crate) async fn stop_owned_execution(&self) -> Result<()> {
         let admission = self.close_owned_admission();
         let joined = self.join_owned_execution().await;

@@ -33,13 +33,13 @@ pub mod mcp_stdio;
 #[cfg(windows)]
 pub(crate) mod mixed_worker;
 pub mod native;
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 mod native_actor;
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 mod native_recovery;
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 pub use native_actor::NativeController;
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 pub use native_recovery::{NativeAttachmentState, NativeCleanupState, NativeRecovery};
 pub(crate) mod plain_code_host_file;
 pub(crate) mod plain_history;
@@ -59,5 +59,5 @@ pub mod upgrade;
 mod upgrade_schema;
 pub mod wire;
 
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod marked_owner;

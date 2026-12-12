@@ -423,7 +423,7 @@ pub(super) fn release_completed(store: &Store, authority: &Arc<Authority>) -> Re
 mod independent;
 
 /// Read-only publication exclusion; never constructs Authority or a receipt.
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 pub(in crate::integration) fn unconfirmed(path: &Path, operation: &str) -> Result<bool> {
     let path = path.canonicalize().map_err(|_| Error::Storage)?;
     let pending = registry()

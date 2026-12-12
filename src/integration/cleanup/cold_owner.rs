@@ -32,9 +32,9 @@ pub(in crate::integration) struct ColdOwner {
     identity: Identity,
     locks: Vec<Arc<crate::store::DriverLock>>,
     lease: Option<Arc<super::family_lease::FamilyLease>>,
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     attachment: Option<super::acquisition::AttachedRecord>,
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     unadmitted: Option<crate::integration::marked_owner::Unadmitted>,
 }
 
@@ -97,7 +97,7 @@ fn inspect(store: &Store, installation: &str, operation: &str, epoch: u64) -> Re
 }
 
 impl ColdOwner {
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn adopt_unadmitted(
         source: &mut Option<crate::integration::marked_owner::Unadmitted>,
     ) -> Result<Self> {
@@ -131,12 +131,12 @@ impl ColdOwner {
             identity,
             locks,
             lease: Some(lease),
-            #[cfg(any(windows, all(test, target_os = "linux")))]
+            #[cfg(any(windows, target_os = "linux"))]
             attachment: None,
             unadmitted: token,
         })
     }
-    #[cfg(any(windows, all(test, target_os = "linux")))]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn adopt_attachment(handoff: &mut super::acquisition::Handoff<'_>) -> Result<Self> {
         let resources = handoff.resources()?;
         let authority = resources.authority;
@@ -230,9 +230,9 @@ impl ColdOwner {
             identity,
             locks,
             lease: Some(lease),
-            #[cfg(any(windows, all(test, target_os = "linux")))]
+            #[cfg(any(windows, target_os = "linux"))]
             attachment: None,
-            #[cfg(any(windows, all(test, target_os = "linux")))]
+            #[cfg(any(windows, target_os = "linux"))]
             unadmitted: None,
         };
         owner.check()?;
@@ -276,14 +276,14 @@ impl ColdOwner {
             return Err(Error::PermissionDenied);
         }
         let authority = &self.authority;
-        #[cfg(any(windows, all(test, target_os = "linux")))]
+        #[cfg(any(windows, target_os = "linux"))]
         let accepted_attachment = self
             .attachment
             .as_ref()
             .is_some_and(|record| record.matches(&self.store, authority));
-        #[cfg(not(any(windows, all(test, target_os = "linux"))))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let accepted_attachment = false;
-        #[cfg(any(windows, all(test, target_os = "linux")))]
+        #[cfg(any(windows, target_os = "linux"))]
         let accepted_attachment = accepted_attachment
             || self
                 .unadmitted

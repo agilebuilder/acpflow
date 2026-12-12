@@ -4,7 +4,7 @@ pub(crate) mod acquisition;
 // Private actual-owner wiring; public recovery remains separately qualified.
 pub(crate) mod authorized_detach;
 mod code_recovery;
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 pub(in crate::integration) use code_recovery::unconfirmed as unconfirmed_code;
 pub(crate) mod family_lease;
 // Staged private constructor: removed when the full cold coordinator consumes it.
@@ -17,7 +17,7 @@ pub(crate) mod family_lease;
     )
 )]
 mod cold_owner;
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 pub(in crate::integration) use cold_owner::fencing::Recovery as ColdRecovery;
 #[cfg(any(windows, target_os = "linux"))]
 #[path = "cleanup/cold_plain.rs"]

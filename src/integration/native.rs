@@ -119,11 +119,21 @@ pub(crate) fn marked_cleanup_family(frozen: &FrozenDefinition, workspace: &Path)
 /// Marked catalogs remain non-executable until their native dispatcher is enabled.
 pub struct PlainAgentSelection {
     roles: std::collections::BTreeMap<String, crate::agent_process::plain_model::Deployment>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     linux_recovery_binding: Option<(PathBuf, String)>,
 }
 impl PlainAgentSelection {
-    #[cfg(all(test, target_os = "linux"))]
+    /// Trusted local cleanup selection from an owner-protected declaration.
+    /// This checks the actual database/installation and grants no Start right.
+    /// Current launcher availability is deliberately not required for old cleanup.
+    #[cfg(target_os = "linux")]
+    pub fn from_linux_recovery_file(database: &Path, declaration: &Path) -> Result<Self> {
+        let file = super::plain_host_file::PlainHostFile::read_linux_recovery(declaration)?;
+        crate::store::Store::with_read_only_snapshot(database, |store| {
+            Self::from_linux_recovery_declaration(store, &file)
+        })
+    }
+    #[cfg(target_os = "linux")]
     pub(in crate::integration) fn from_linux_recovery_declaration(
         store: &crate::store::Store,
         file: &super::plain_host_file::PlainHostFile,
@@ -139,8 +149,8 @@ impl PlainAgentSelection {
         ));
         Ok(selected)
     }
-    #[cfg(all(test, target_os = "linux"))]
-    pub(in crate::integration) fn linux_recovery_host_qualification(
+    #[cfg(target_os = "linux")]
+    pub(in crate::integration) fn linux_recovery_host(
         self,
         store: &crate::store::Store,
     ) -> Result<PlainAgentHost> {
@@ -209,7 +219,7 @@ impl PlainAgentSelection {
         }
         Ok(Self {
             roles,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(target_os = "linux")]
             linux_recovery_binding: None,
         })
     }
@@ -221,7 +231,7 @@ impl PlainAgentSelection {
 /// Private, installation-bound launch capability for the marked-Controller slice.
 /// Frozen metadata and transport/profile fields cannot construct this value.
 pub(crate) struct PlainAgentHost {
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     linux_qualification: bool,
     database: PathBuf,
     installation: String,
@@ -251,7 +261,7 @@ impl PlainAgentHost {
         if cfg!(windows) {
             return true;
         }
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if self.linux_qualification {
             return true;
         }
@@ -286,7 +296,7 @@ impl PlainAgentHost {
     }
 
     pub(crate) fn matches_store(&self, store: &crate::store::Store) -> Result<()> {
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if self.linux_qualification && store.schema_version != 11 {
             return Err(Error::PermissionDenied);
         }
@@ -363,11 +373,11 @@ impl PlainAgentHost {
         Ok(host)
     }
     pub(crate) fn configure(self: &Arc<Self>, engine: Engine) -> Result<Engine> {
-        #[cfg(any(windows, all(test, target_os = "linux")))]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             engine.with_plain_agent_host(self.clone())
         }
-        #[cfg(not(any(windows, all(test, target_os = "linux"))))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = engine;
             Err(Error::PermissionDenied)
