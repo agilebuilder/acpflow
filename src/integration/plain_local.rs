@@ -61,6 +61,48 @@ impl LinuxPlainSession {
             self.caller.clone(),
         ))
     }
+    pub(super) fn acp_context(&self) -> Result<(Integration, Arc<Caller>)> {
+        self.mcp_context()
+    }
+    pub(super) fn acp_preflight(&self, caller: &Arc<Caller>, request: &Request) -> Result<()> {
+        if !Arc::ptr_eq(caller, &self.caller) {
+            return Err(Error::PermissionDenied);
+        }
+        let Command::Start {
+            workflow, revision, ..
+        } = request.command()
+        else {
+            return Err(Error::Transition);
+        };
+        if !self
+            .catalog
+            .iter()
+            .any(|entry| entry.workflow == *workflow && entry.revision == *revision)
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let api = self.api.lock().map_err(|_| Error::Storage)?;
+        api.store.consistent_read(|store| {
+            caller.check(&store.connection, Some((workflow, revision)))?;
+            let bundle = super::facade::Bundle::read(&store.connection, workflow, revision)?;
+            // The exact same narrow Plain shape is qualified for this carrier;
+            // negotiation differs, not the set of native execution privileges.
+            if !api.linux_mcp_supported(&bundle)? {
+                return Err(Error::PermissionDenied);
+            }
+            Ok(())
+        })
+    }
+    pub(super) fn start_acp(
+        &self,
+        caller: &Arc<Caller>,
+        conversation: &super::conversation::Conversation,
+        request: &Request,
+    ) -> Result<LinuxPlainStart> {
+        self.acp_preflight(caller, request)?;
+        conversation.check(caller)?;
+        self.start_context(request, Some(conversation))
+    }
     pub(super) fn mcp_tools(&self, forms: bool) -> Result<Vec<serde_json::Value>> {
         let api = self.api.lock().map_err(|_| Error::Storage)?;
         super::mcp::tools_for_mode(&api, &self.caller, &self.catalog, forms, true)
@@ -110,6 +152,13 @@ impl LinuxPlainSession {
         self.start_owned(request)
     }
     pub(super) fn start_owned(&self, request: &Request) -> Result<LinuxPlainStart> {
+        self.start_context(request, None)
+    }
+    fn start_context(
+        &self,
+        request: &Request,
+        conversation: Option<&super::conversation::Conversation>,
+    ) -> Result<LinuxPlainStart> {
         let Command::Start {
             workflow, revision, ..
         } = request.command()
@@ -140,7 +189,11 @@ impl LinuxPlainSession {
             }
             Ok(())
         })?;
-        let (view, owner) = api.start_local_owned(&self.caller, request, &original)?;
+        let (view, owner) = if let Some(conversation) = conversation {
+            api.start_local_owned_context(&self.caller, request, &original, Some(conversation))?
+        } else {
+            api.start_local_owned(&self.caller, request, &original)?
+        };
         let Some(owner) = owner else {
             return Ok(LinuxPlainStart::Replay(view));
         };
@@ -170,6 +223,9 @@ impl LinuxPlainSession {
     /// Every incurred original Owner gets polled under the transport's shared
     /// deadline; one blocked close must not starve the remaining lifetimes.
     pub(super) async fn close_mcp(&self) -> Result<()> {
+        self.close_inner(true).await
+    }
+    pub(super) async fn close_acp(&self) -> Result<()> {
         self.close_inner(true).await
     }
     async fn close_inner(&self, concurrent: bool) -> Result<()> {
@@ -217,6 +273,32 @@ impl Drop for LinuxPlainSession {
     }
 }
 impl LinuxPlainController {
+    pub(super) fn acp_control(&self, caller: &Arc<Caller>) -> Result<super::control::Control> {
+        if !Arc::ptr_eq(caller, &self.caller) {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(self.owner.control())
+    }
+    pub(super) async fn start_acp_producer<F, Fut>(
+        &self,
+        caller: &Arc<Caller>,
+        observer: crate::engine::Observer,
+        producer: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(super::live::LiveController) -> Fut,
+        Fut: std::future::Future<Output = Result<serde_json::Value>> + Send + 'static,
+    {
+        if !Arc::ptr_eq(caller, &self.caller) {
+            return Err(Error::PermissionDenied);
+        }
+        self.owner
+            .start_producer(observer, None, move |live, _| producer(live))
+            .await
+    }
+    pub(super) async fn acp_result(&self) -> Result<serde_json::Value> {
+        self.owner.wait().await
+    }
     /// Only the retained transport can substitute its broker for the unused
     /// initial command queue. The SAME Owner admits exactly one producer.
     pub(super) async fn start_mcp_broker(&self, broker: super::mcp_form::Broker) -> Result<()> {

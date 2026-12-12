@@ -72,10 +72,14 @@ struct Slot {
     cancel: Option<Arc<Notify>>,
     #[cfg(windows)]
     native_owners: Vec<Arc<super::marked_owner::Owner>>,
+    #[cfg(target_os = "linux")]
+    linux_controllers: Vec<Arc<super::plain_local::LinuxPlainController>>,
 }
 struct Session {
     caller: Arc<Caller>,
     native: bool,
+    #[cfg(target_os = "linux")]
+    linux: Option<Arc<super::plain_local::LinuxPlainSession>>,
     conversation: Conversation,
     api: Mutex<Integration>,
     slot: Mutex<Slot>,
@@ -95,6 +99,8 @@ impl Session {
             api: Mutex::new(api),
             caller: Arc::new(caller),
             native,
+            #[cfg(target_os = "linux")]
+            linux: None,
             conversation,
             slot: Mutex::default(),
             prompt: AtomicBool::new(false),
@@ -103,11 +109,86 @@ impl Session {
             publisher: Mutex::default(),
         })
     }
+    #[cfg(target_os = "linux")]
+    fn new_linux(
+        api: Integration,
+        caller: Arc<Caller>,
+        conversation: Conversation,
+        linux: Arc<super::plain_local::LinuxPlainSession>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            api: Mutex::new(api),
+            caller,
+            native: true,
+            linux: Some(linux),
+            conversation,
+            slot: Mutex::default(),
+            prompt: AtomicBool::new(false),
+            delivery: tokio::sync::Mutex::new(0),
+            changed: Arc::new(Notify::new()),
+            publisher: Mutex::default(),
+        })
+    }
+    /// Refresh actual Caller, Conversation membership and operation scopes
+    /// immediately before enqueueing data after an async wait. This is only
+    /// authorization; it never supplies a native release/cleanup receipt.
+    fn authorize_publication(&self, operation: Option<&str>) -> Result<(), Error> {
+        let api = self.api.lock().map_err(unavailable)?;
+        api.store
+            .consistent_read(|store| {
+                self.caller.check(&store.connection, None)?;
+                let _ = api.conversation_operations(&self.caller, &self.conversation)?;
+                if let Some(operation) = operation {
+                    api.inspect(&self.caller, operation)?;
+                }
+                Ok(())
+            })
+            .map_err(start_error)
+    }
+    fn authorize_view(&self, view: &Value) -> Result<(), Error> {
+        self.authorize_publication(
+            view.pointer("/snapshot/operation/operationId")
+                .and_then(Value::as_str),
+        )
+    }
+    fn read_native<T>(
+        &self,
+        api: &Integration,
+        ids: &[String],
+        context: Option<&Conversation>,
+        read: impl FnOnce(&std::collections::BTreeSet<String>) -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        #[cfg(target_os = "linux")]
+        if self.linux.is_some() {
+            return super::acp_native::read_linux_plain(api, &self.caller, ids, context, read);
+        }
+        super::acp_native::read(api, &self.caller, ids, context, read)
+    }
+}
+#[derive(Default)]
+struct LinuxHost {
+    #[cfg(target_os = "linux")]
+    declaration: Option<std::path::PathBuf>,
+}
+#[cfg(target_os = "linux")]
+impl LinuxHost {
+    fn configured(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.declaration.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
 }
 struct Adapter {
     profile: Arc<LaunchProfile>,
     plain_host: Option<Arc<super::plain_host_file::PlainHostFile>>,
     plain_code_host: Option<Arc<super::plain_code_host_file::PlainCodeHostFile>>,
+    #[cfg(target_os = "linux")]
+    linux_host: LinuxHost,
     ready: AtomicBool,
     approval: AtomicBool,
     permission: AtomicBool,
@@ -118,6 +199,49 @@ struct Adapter {
     open: Mutex<bool>,
 }
 impl Adapter {
+    fn linux_configured(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_host.configured()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+    fn connect_session(&self) -> Result<Arc<Session>, Error> {
+        #[cfg(target_os = "linux")]
+        if let Some(declaration) = &self.linux_host.declaration {
+            let linux = Arc::new(
+                super::profile::LinuxPlainLaunchProfile::connect_acp(&self.profile, declaration)
+                    .map_err(|_| error(-32014))?,
+            );
+            let (api, caller) = linux.acp_context().map_err(|_| error(-32014))?;
+            let conversation = api.new_conversation(&caller).map_err(start_error)?;
+            return Ok(Session::new_linux(api, caller, conversation, linux));
+        }
+        let (api, caller) = if let Some(host) = &self.plain_host {
+            self.profile
+                .connect_with_plain_host(host)
+                .map_err(|_| error(-32014))?
+        } else if let Some(host) = &self.plain_code_host {
+            self.profile
+                .connect_with_plain_code_host(host)
+                .map_err(|_| error(-32014))?
+        } else {
+            self.profile.connect().map_err(|_| error(-32014))?
+        };
+        let conversation = api.new_conversation(&caller).map_err(start_error)?;
+        Ok(Session::new(
+            api,
+            caller,
+            conversation,
+            self.native_configured(),
+        ))
+    }
+    fn native_configured(&self) -> bool {
+        self.plain_host.is_some() || self.plain_code_host.is_some() || self.linux_configured()
+    }
     fn session(&self, id: &SessionId) -> Result<Arc<Session>, Error> {
         if !self.ready.load(Ordering::Acquire) {
             return Err(error(-32011));
@@ -161,6 +285,12 @@ impl Adapter {
         // queued inside the SDK when the transport closes.
         *self.open.lock().unwrap_or_else(|p| p.into_inner()) = false;
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(target_os = "linux")]
+        for session in sessions.values() {
+            if let Some(linux) = &session.linux {
+                linux.fence();
+            }
+        }
         #[cfg(windows)]
         for session in sessions.values().filter(|session| session.native) {
             for owner in super::marked_owner::incurred(&session.caller) {
@@ -238,7 +368,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_inner(profile, None, None, input, output).await
+    serve_inner(profile, None, None, LinuxHost::default(), input, output).await
 }
 
 /// Whole protected native carrier. Configuration cannot come from wire input.
@@ -253,11 +383,41 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (profile, host) = LaunchProfile::open_with_plain_host(profile, host)?;
-    if profile.worker().is_some() {
-        return Err(crate::Error::PermissionDenied);
+    #[cfg(target_os = "linux")]
+    {
+        let (profile, declaration) =
+            super::profile::LinuxPlainLaunchProfile::open(profile, host)?.into_acp();
+        if profile.worker().is_some() {
+            return Err(crate::Error::PermissionDenied);
+        }
+        return Ok(serve_inner(
+            profile,
+            None,
+            None,
+            LinuxHost {
+                declaration: Some(declaration),
+            },
+            input,
+            output,
+        )
+        .await);
     }
-    Ok(serve_inner(profile, Some(Arc::new(host)), None, input, output).await)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (profile, host) = LaunchProfile::open_with_plain_host(profile, host)?;
+        if profile.worker().is_some() {
+            return Err(crate::Error::PermissionDenied);
+        }
+        Ok(serve_inner(
+            profile,
+            Some(Arc::new(host)),
+            None,
+            LinuxHost::default(),
+            input,
+            output,
+        )
+        .await)
+    }
 }
 /// Whole explicitly configured Agent-to-Code carrier; never selected over RPC.
 pub async fn serve_with_plain_code_host<R, W>(
@@ -271,12 +431,21 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (profile, host) = LaunchProfile::open_with_plain_code_host(profile, host)?;
-    Ok(serve_inner(profile, None, Some(Arc::new(host)), input, output).await)
+    Ok(serve_inner(
+        profile,
+        None,
+        Some(Arc::new(host)),
+        LinuxHost::default(),
+        input,
+        output,
+    )
+    .await)
 }
 async fn serve_inner<R, W>(
     profile: LaunchProfile,
     plain_host: Option<Arc<super::plain_host_file::PlainHostFile>>,
     plain_code_host: Option<Arc<super::plain_code_host_file::PlainCodeHostFile>>,
+    linux_host: LinuxHost,
     input: R,
     output: W,
 ) -> Disconnect
@@ -285,10 +454,14 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (channel, sink, wire) = Wire::with_questions();
+    #[cfg(not(target_os = "linux"))]
+    let _ = linux_host;
     let adapter = Arc::new(Adapter {
         profile: Arc::new(profile),
         plain_host,
         plain_code_host,
+        #[cfg(target_os = "linux")]
+        linux_host,
         ready: AtomicBool::new(false),
         approval: AtomicBool::new(false),
         permission: AtomicBool::new(false),
@@ -316,12 +489,12 @@ where
             let permissions = supports && request.meta.as_ref().and_then(|m|m.get(META)).is_some_and(|m|m["toolPermissions"]==true);
             initialize.permission.store(permissions,Ordering::Release);
             let forms = serde_json::to_value(&request.client_capabilities).map_err(unavailable)?;
-            let questions = permissions && forms.pointer("/elicitation/form").is_some_and(Value::is_object)
+            let questions = permissions && !initialize.linux_configured() && forms.pointer("/elicitation/form").is_some_and(Value::is_object)
                 && request.meta.as_ref().and_then(|m|m.get(META)).is_some_and(|m|m["interactions"]==true);
             initialize.question.store(questions,Ordering::Release);
             let mut response = InitializeResponse::new(ProtocolVersion::V1);
-            response.agent_capabilities.load_session=initialize.plain_host.is_none() && initialize.plain_code_host.is_none();
-            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":(initialize.plain_host.is_none() && initialize.plain_code_host.is_none()),"conversationVersion":1,"interactions":questions,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"eventReplay":true,"projectionVersion":1}})).map_err(unavailable)?);
+            response.agent_capabilities.load_session=!initialize.native_configured();
+            response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":(!initialize.native_configured()),"conversationVersion":1,"interactions":questions,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"eventReplay":true,"projectionVersion":1}})).map_err(unavailable)?);
             responder.respond(response)
         },agent_client_protocol::on_receive_request!())
         .on_receive_request(async move |request:NewSessionRequest,responder,_cx| {
@@ -331,12 +504,8 @@ where
             if !request.mcp_servers.is_empty() {return Err(error(-32012));}
             let mut sessions = new_session.sessions.lock().map_err(unavailable)?;
             if sessions.len() >= MAX_SESSIONS {return Err(error(-32010));}
-            let (api,caller) = if let Some(host) = &new_session.plain_host {
-                new_session.profile.connect_with_plain_host(host)
-            } else if let Some(host) = &new_session.plain_code_host { new_session.profile.connect_with_plain_code_host(host) } else { new_session.profile.connect() }.map_err(|_|error(-32014))?;
-            let conversation=api.new_conversation(&caller).map_err(start_error)?;
-            let id=conversation.id().to_owned();
-            let session=Session::new(api,caller,conversation,new_session.plain_host.is_some() || new_session.plain_code_host.is_some());
+            let session=new_session.connect_session()?;
+            let id=session.conversation.id().to_owned();
             start_publisher(&session,new_session.sink.clone())?;
             sessions.insert(id.clone(),session);
             // request.cwd deliberately grants no filesystem authority.
@@ -380,6 +549,14 @@ where
         .filter(|session| session.native)
         .flat_map(|session| super::marked_owner::incurred(&session.caller))
         .collect();
+    #[cfg(target_os = "linux")]
+    let linux_sessions: Vec<_> = adapter
+        .sessions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .filter_map(|session| session.linux.clone())
+        .collect();
     // Capture strong ownership before aborting LiveController/Engine callers.
     let engines: Vec<_> = controls
         .iter()
@@ -396,7 +573,7 @@ where
     // Bounded local join only; retained quiescing state is not native proof.
     // Poll every retained Engine so one blocked join cannot prevent another
     // session's stop gate or Runtime shutdown from being initiated.
-    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+    let closed = tokio::time::timeout(Duration::from_secs(30), async {
         let legacy = futures_util::future::join_all(
             engines
                 .iter()
@@ -408,11 +585,31 @@ where
                 native_owners.iter().map(|owner| owner.close_once()),
             );
             let _ = tokio::join!(legacy, native);
+            true
         }
-        #[cfg(not(windows))]
-        let _ = legacy.await;
+        #[cfg(target_os = "linux")]
+        {
+            let native = futures_util::future::join_all(
+                linux_sessions.iter().map(|session| session.close_acp()),
+            );
+            let (_, native) = tokio::join!(legacy, native);
+            native.into_iter().all(|result| result.is_ok())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = legacy.await;
+            true
+        }
     })
     .await;
+    #[cfg(target_os = "linux")]
+    if !linux_sessions.is_empty() && !matches!(closed, Ok(true)) {
+        // Keep the original Session/Prefix/Controller and process in cleanup-
+        // only custody. A local timer cannot confirm or kill its last keeper.
+        std::future::pending::<()>().await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = closed;
     sdk.abort();
     let _ = sdk.await;
     reason
@@ -455,17 +652,12 @@ fn bundle(session: &Session) -> Result<ConversationLoad, Error> {
         .into_iter()
         .map(|operation| operation.operation_id)
         .collect::<Vec<_>>();
-    super::acp_native::read(
-        &api,
-        &session.caller,
-        &ids,
-        Some(&session.conversation),
-        |visible| {
+    session
+        .read_native(&api, &ids, Some(&session.conversation), |visible| {
             Ok(api.conversation_load_released(&session.caller, &session.conversation, visible))
-        },
-    )
-    .map_err(start_error)?
-    .map_err(conversation_error)
+        })
+        .map_err(start_error)?
+        .map_err(conversation_error)
 }
 
 fn preflight_view(sid: &SessionId, view: &Value) -> Result<(), Error> {
@@ -503,6 +695,7 @@ async fn deliver(session: &Session, sink: &EventSink, current: bool) -> Result<(
     for item in &bundle.history.items {
         let seq = item.seq.parse::<i64>().map_err(unavailable)?;
         if seq > *after {
+            session.authorize_publication(Some(&item.operation_id))?;
             sink.canonical(item)
                 .map_err(unavailable)?
                 .await
@@ -516,6 +709,7 @@ async fn deliver(session: &Session, sink: &EventSink, current: bool) -> Result<(
         .parse()
         .map_err(unavailable)?;
     if current {
+        session.authorize_view(&bundle.view)?;
         sink.view(&sid, bundle.view)
             .map_err(unavailable)?
             .await
@@ -527,10 +721,7 @@ async fn load(
     adapter: Arc<Adapter>,
     request: LoadSessionRequest,
 ) -> Result<LoadSessionResponse, Error> {
-    if adapter.plain_host.is_some()
-        || adapter.plain_code_host.is_some()
-        || !request.mcp_servers.is_empty()
-    {
+    if adapter.native_configured() || !request.mcp_servers.is_empty() {
         return Err(error(-32012));
     }
     let id = request.session_id.to_string();
@@ -587,6 +778,7 @@ async fn load(
     {
         let mut after = session.delivery.lock().await;
         for item in &bundle.history.items {
+            session.authorize_publication(Some(&item.operation_id))?;
             adapter
                 .sink
                 .canonical(item)
@@ -599,6 +791,7 @@ async fn load(
             .source_watermark
             .parse()
             .map_err(unavailable)?;
+        session.authorize_view(&bundle.view)?;
         adapter
             .sink
             .view(&request.session_id, bundle.view.take())
@@ -606,6 +799,7 @@ async fn load(
             .await
             .map_err(unavailable)?;
     }
+    session.authorize_publication(None)?;
     start_publisher(&session, adapter.sink.clone())?;
     let mut response = LoadSessionResponse::default();
     response.meta=Some(serde_json::from_value(json!({META:{"v":1,"readOnly":true,"conversationId":id,"sourceWatermark":bundle.history.source_watermark}})).map_err(unavailable)?);
@@ -660,8 +854,21 @@ async fn turn(
         if profile == "permission_v1" && !adapter.permission.load(Ordering::Acquire) {
             return Err(error(-32012));
         }
-        if profile == "interactive_v1" && !adapter.question.load(Ordering::Acquire) {
-            return Err(error(-32012));
+        if profile == "interactive_v1" {
+            let negotiated = if adapter.linux_configured() {
+                adapter.permission.load(Ordering::Acquire)
+            } else {
+                adapter.question.load(Ordering::Acquire)
+            };
+            if !negotiated {
+                return Err(error(-32012));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(linux) = &session.linux {
+            linux
+                .acp_preflight(&session.caller, &invocation)
+                .map_err(start_error)?;
         }
         if !matches!(
             profile.as_str(),
@@ -688,17 +895,83 @@ async fn turn(
             None
         };
         #[cfg(not(windows))]
-        let replay: Option<super::facade::StartReceipt> = None;
+        let replay: Option<super::facade::StartReceipt> =
+            if session.native && !super::marked_owner::incurred(&session.caller).is_empty() {
+                Some(super::facade::StartReceipt {
+                    view: api
+                        .replay_start(&session.caller, &invocation)
+                        .map_err(start_error)?
+                        .ok_or(error(-32010))?,
+                    controller: None,
+                })
+            } else {
+                None
+            };
+        #[cfg(target_os = "linux")]
+        let mut linux_controller = None;
         let mut receipt = if let Some(replay) = replay {
             replay
         } else {
-            api.start_in_conversation(&session.caller, &session.conversation, &invocation)
-                .map_err(start_error)?
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(linux) = &session.linux {
+                    match linux
+                        .start_acp(&session.caller, &session.conversation, &invocation)
+                        .map_err(start_error)?
+                    {
+                        super::plain_local::LinuxPlainStart::Replay(view) => {
+                            super::facade::StartReceipt {
+                                view,
+                                controller: None,
+                            }
+                        }
+                        super::plain_local::LinuxPlainStart::Accepted { view, controller } => {
+                            linux_controller = Some(Arc::new(controller));
+                            super::facade::StartReceipt {
+                                view,
+                                controller: None,
+                            }
+                        }
+                    }
+                } else {
+                    api.start_in_conversation(&session.caller, &session.conversation, &invocation)
+                        .map_err(start_error)?
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                api.start_in_conversation(&session.caller, &session.conversation, &invocation)
+                    .map_err(start_error)?
+            }
         };
         let operation = receipt.view.operation_id.clone();
-        if let Some(controller) = receipt.controller.take() {
-            let control = controller.control();
-            let mut held = Some(controller);
+        let mut held = receipt.controller.take();
+        #[cfg(target_os = "linux")]
+        let accepted = held.is_some() || linux_controller.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let accepted = held.is_some();
+        if accepted {
+            let control = if let Some(controller) = &held {
+                controller.control()
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    linux_controller
+                        .as_ref()
+                        .ok_or(error(-32015))?
+                        .acp_control(&session.caller)
+                        .map_err(start_error)?
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return Err(error(-32015));
+                }
+            };
+            #[cfg(target_os = "linux")]
+            if let Some(controller) = &linux_controller {
+                slot.linux_controllers.retain(|old| !old.released());
+                slot.linux_controllers.push(controller.clone());
+            }
             #[cfg(windows)]
             let retained = if session.native {
                 let owner = super::marked_owner::Owner::register(
@@ -727,6 +1000,69 @@ async fn turn(
             });
             let sid = request.session_id.clone();
             if session.native {
+                #[cfg(target_os = "linux")]
+                {
+                    let controller = linux_controller.take().ok_or(error(-32015))?;
+                    let (commands, receive) = mpsc::channel(4);
+                    let cancel = Arc::new(Notify::new());
+                    slot.commands = Some(commands);
+                    slot.cancel = Some(cancel.clone());
+                    let deferred = Arc::new(Mutex::new(None));
+                    let final_deferred = deferred.clone();
+                    let initial = sender.clone();
+                    slot.driver = Some(tokio::spawn(async move {
+                        let actor_adapter = driver_adapter.clone();
+                        let actor_session = driver_session.clone();
+                        let actor_sid = sid.clone();
+                        let actor_op = op.clone();
+                        let preparation_failed = controller
+                            .start_acp_producer(&driver_session.caller, observer, move |live| {
+                                live_actor(LiveActor {
+                                    adapter: actor_adapter,
+                                    session: actor_session,
+                                    sid: actor_sid,
+                                    operation: actor_op,
+                                    live,
+                                    commands: receive,
+                                    cancel,
+                                    initial,
+                                    connection,
+                                    deferred: Some(deferred),
+                                })
+                            })
+                            .await
+                            .is_err();
+                        if preparation_failed {
+                            controller.fence();
+                            let _ = controller.close().await;
+                        } else {
+                            let _ = controller.acp_result().await;
+                        }
+                        driver_session.changed.notify_one();
+                        let deferred = final_deferred
+                            .lock()
+                            .ok()
+                            .and_then(|mut value| value.take());
+                        let code = deferred
+                            .as_ref()
+                            .and_then(DeferredReply::code)
+                            .or(preparation_failed.then_some(-32015));
+                        let completion =
+                            complete(&driver_adapter, &driver_session, &sid, &op, code).await;
+                        match deferred {
+                            Some(DeferredReply::Initial(reply, _)) => {
+                                let _ = reply.send(Some(completion));
+                            }
+                            Some(DeferredReply::Continue(reply, _)) => {
+                                let _ = reply.send(completion);
+                            }
+                            None if sender.borrow().is_none() => {
+                                let _ = sender.send(Some(completion));
+                            }
+                            None => {}
+                        }
+                    }));
+                }
                 #[cfg(windows)]
                 {
                     let owner = retained.flatten();
@@ -812,7 +1148,7 @@ async fn turn(
                             cancel,
                             initial: sender,
                             connection,
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "linux"))]
                             deferred: None,
                         })
                         .await;
@@ -861,7 +1197,7 @@ async fn turn(
         })
         .await;
         if let Ok(result) = completion {
-            return response(result?);
+            return response(&session, &operation, result?);
         }
     }
     // Idempotent read or an alive-stdio wait deadline: no new execution/cancel.
@@ -879,6 +1215,7 @@ async fn turn(
         .operation_conversation(&session.caller, &operation)
         .map_err(start_error)?;
     if let Some(id) = context {
+        session.authorize_publication(Some(&operation))?;
         let view = json!({"v":1,"kind":"inspection","readOnly":true,"conversationId":id,"snapshot":completion.snapshot});
         adapter
             .sink
@@ -887,9 +1224,16 @@ async fn turn(
             .await
             .map_err(unavailable)?;
     } else {
-        publish(&adapter.sink, &request.session_id, &mut completion).await?;
+        publish(
+            &session,
+            &operation,
+            &adapter.sink,
+            &request.session_id,
+            &mut completion,
+        )
+        .await?;
     }
-    response(completion)
+    response(&session, &operation, completion)
 }
 
 #[derive(Deserialize)]
@@ -950,12 +1294,8 @@ async fn read_events(adapter: &Adapter, request: ExtRequest) -> Result<Value, Er
         } else {
             vec![query.operation_id.clone()]
         };
-        super::acp_native::read(
-            &api,
-            &session.caller,
-            &operations,
-            context.as_ref(),
-            |released| {
+        session
+            .read_native(&api, &operations, context.as_ref(), |released| {
                 let closed = released.contains(&query.operation_id);
                 let barrier = if closed {
                     None
@@ -985,10 +1325,11 @@ async fn read_events(adapter: &Adapter, request: ExtRequest) -> Result<Value, Er
                     query.limit,
                     (barrier, floor, closed),
                 ))
-            },
-        )
-        .map_err(start_error)?
+            })
+            .map_err(start_error)?
     };
+    let session = adapter.session(&query.session_id)?;
+    session.authorize_publication(Some(&query.operation_id))?;
     match result {
         Ok(page) => serde_json::to_value(page).map_err(unavailable),
         Err(super::replay::ReplayError::CursorExpired(expired)) => {
@@ -1000,6 +1341,7 @@ async fn read_events(adapter: &Adapter, request: ExtRequest) -> Result<Value, Er
                 .map_err(unavailable)?
                 .await
                 .map_err(unavailable)?;
+            session.authorize_publication(Some(&query.operation_id))?;
             Err(error(-32020))
         }
         Err(cause) => Err(match cause {
@@ -1135,7 +1477,7 @@ async fn continue_turn(
     };
     if let Some(reply) = reply {
         match tokio::time::timeout(TURN_WAIT, reply).await {
-            Ok(Ok(completion)) => return response(completion),
+            Ok(Ok(completion)) => return response(&session, &operation, completion),
             Ok(Err(_)) => return Err(error(-32015)),
             Err(_) => {}
         }
@@ -1147,7 +1489,7 @@ async fn continue_turn(
         pending_native,
     };
     deliver(&session, &adapter.sink, true).await?;
-    response(completion)
+    response(&session, &operation, completion)
 }
 async fn complete(
     adapter: &Adapter,
@@ -1177,13 +1519,16 @@ async fn complete(
                 json!({"code":if code==-32013 {"output_too_large"}else{"history_unavailable"}});
             // A bounded error view is explicitly not a complete conversation.
             let view = json!({"v":1,"kind":"projection_error","readOnly":false,"snapshot":{"v":1,"operation":completion.snapshot["operation"],"usage":completion.snapshot["usage"],"output":null,"error":completion.snapshot["error"]}});
-            match adapter.sink.view(_sid, view) {
+            match session
+                .authorize_publication(Some(operation))
+                .and_then(|_| adapter.sink.view(_sid, view).map_err(unavailable))
+            {
                 Ok(receipt) => {
                     if receipt.await.is_err() {
                         completion.error = Some(-32015);
                     }
                 }
-                Err(_) => completion.error = Some(-32015),
+                Err(cause) => completion.error = Some(i32::from(cause.code)),
             }
         }
     }
@@ -1194,12 +1539,12 @@ async fn complete(
     }
     completion
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 enum DeferredReply {
     Initial(watch::Sender<Option<Completion>>, Option<i32>),
     Continue(oneshot::Sender<Completion>, Option<i32>),
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl DeferredReply {
     fn code(&self) -> Option<i32> {
         match self {
@@ -1217,7 +1562,7 @@ struct LiveActor {
     cancel: Arc<Notify>,
     initial: watch::Sender<Option<Completion>>,
     connection: ClientConnection,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     deferred: Option<Arc<Mutex<Option<DeferredReply>>>>,
 }
 async fn live_actor(actor: LiveActor) -> crate::Result<Value> {
@@ -1231,11 +1576,11 @@ async fn live_actor(actor: LiveActor) -> crate::Result<Value> {
         cancel,
         initial,
         connection,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         deferred,
     } = actor;
     let outcome = live.drive_initial().await;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if let Some(reply) = &deferred
         && !live.paused()
     {
@@ -1320,7 +1665,7 @@ async fn live_actor(actor: LiveActor) -> crate::Result<Value> {
                 question=None;
                 let outcome=live.continue_operation(&session.caller,&job.request).await;
                 let code=outcome.err().map(|e|start_error(e).code.into());
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 if let Some(reply)=&deferred && !live.paused() {
                     *reply.lock().map_err(|_|crate::Error::Storage)?=Some(DeferredReply::Continue(job.reply,code));
                     return Ok(Value::Null);
@@ -1334,6 +1679,11 @@ async fn live_actor(actor: LiveActor) -> crate::Result<Value> {
 }
 
 fn fence_actor(session: &Session, control: &Control) {
+    #[cfg(target_os = "linux")]
+    if let Some(linux) = &session.linux {
+        linux.fence();
+        return;
+    }
     #[cfg(windows)]
     if session.native {
         for owner in super::marked_owner::incurred(&session.caller) {
@@ -1350,21 +1700,16 @@ fn snapshot(session: &Session, operation: &str) -> Result<Value, Error> {
 }
 fn observed_snapshot(session: &Session, operation: &str) -> Result<(Value, bool), Error> {
     let api = session.api.lock().map_err(unavailable)?;
-    super::acp_native::read(
-        &api,
-        &session.caller,
-        &[operation.to_owned()],
-        None,
-        |visible| {
+    session
+        .read_native(&api, &[operation.to_owned()], None, |visible| {
             let mut value = snapshot_value(&api, &session.caller, operation)?;
             let pending = !visible.contains(operation);
             if pending {
                 value["output"] = Value::Null;
             }
             Ok((value, pending))
-        },
-    )
-    .map_err(start_error)
+        })
+        .map_err(start_error)
 }
 
 fn snapshot_value(api: &Integration, caller: &Caller, operation: &str) -> crate::Result<Value> {
@@ -1389,6 +1734,8 @@ fn message(sid: &SessionId, value: &Value) -> Result<SessionNotification, Error>
     ))
 }
 async fn publish(
+    session: &Session,
+    operation: &str,
     sink: &EventSink,
     sid: &SessionId,
     completion: &mut Completion,
@@ -1406,12 +1753,18 @@ async fn publish(
         completion.error = Some(-32013);
         notification = message(sid, &completion.snapshot)?;
     }
+    session.authorize_publication(Some(operation))?;
     sink.send(notification)
         .map_err(unavailable)?
         .await
         .map_err(unavailable)
 }
-fn response(completion: Completion) -> Result<PromptResponse, Error> {
+fn response(
+    session: &Session,
+    operation: &str,
+    completion: Completion,
+) -> Result<PromptResponse, Error> {
+    session.authorize_publication(Some(operation))?;
     if let Some(code) = completion.error {
         return Err(error(code));
     }
@@ -1467,6 +1820,7 @@ fn offer_permission(
     let value = json!({"sessionId":sid,"toolCall":{"toolCallId":format!("{}:{}",view.node_id,view.attempt),"title":"Tool permission · untrusted business content","kind":view.details["kind"],"rawInput":{"operation":view.details["kind"],"paths":view.details["paths"],"authorizationScope":view.authorization_scope}},"options":[{"optionId":allow,"name":"Allow once","kind":"allow_once"},{"optionId":reject,"name":"Reject once","kind":"reject_once"}],"_meta":{META:{"v":1,"kind":"permission","operationId":view.operation_id,"controllerEpoch":view.controller_epoch,"nodeId":view.node_id,"attempt":view.attempt,"requestId":view.request_id,"generation":view.generation,"contentNotice":"untrusted_business_content"}}});
     let request: RequestPermissionRequest = serde_json::from_value(value).map_err(unavailable)?;
     let (send, reply) = oneshot::channel();
+    session.authorize_publication(Some(operation))?;
     connection
         .send_request(request)
         .on_receiving_result(move |result| async move {
@@ -1566,6 +1920,7 @@ fn offer_question(
             "contentNotice":view.content_notice,"authorizationScope":view.authorization_scope}}}),
     )?;
     let (send, reply) = oneshot::channel();
+    session.authorize_publication(Some(operation))?;
     connection
         .send_request(request)
         .on_receiving_result(move |result| async move {

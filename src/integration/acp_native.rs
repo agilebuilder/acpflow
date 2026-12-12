@@ -13,6 +13,26 @@ pub(super) fn read<T>(
     context: Option<&Conversation>,
     read: impl FnOnce(&BTreeSet<String>) -> Result<T>,
 ) -> Result<T> {
+    read_policy(api, caller, operations, context, false, read)
+}
+#[cfg(target_os = "linux")]
+pub(super) fn read_linux_plain<T>(
+    api: &Integration,
+    caller: &Caller,
+    operations: &[String],
+    context: Option<&Conversation>,
+    read: impl FnOnce(&BTreeSet<String>) -> Result<T>,
+) -> Result<T> {
+    read_policy(api, caller, operations, context, true, read)
+}
+fn read_policy<T>(
+    api: &Integration,
+    caller: &Caller,
+    operations: &[String],
+    context: Option<&Conversation>,
+    _linux: bool,
+    read: impl FnOnce(&BTreeSet<String>) -> Result<T>,
+) -> Result<T> {
     let ids: BTreeSet<_> = operations.iter().cloned().collect();
     // Native execution configuration is not a read permission. Authenticate
     // and classify the actual frozen operations on every carrier entry.
@@ -24,12 +44,12 @@ pub(super) fn read<T>(
         }
     }
     #[cfg(not(windows))]
-    if !marked.is_empty() {
+    if !marked.is_empty() && !(_linux && cfg!(target_os = "linux")) {
         return Err(Error::PermissionDenied);
     }
     let mut locks = BTreeMap::new();
     for id in &marked {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if super::marked_owner::unreleased(api.store.database_path(), id)? {
             continue;
         }
@@ -69,8 +89,20 @@ pub(super) fn read<T>(
                 continue;
             }
             #[cfg(not(windows))]
-            return Err(Error::PermissionDenied);
-            #[cfg(windows)]
+            {
+                if !_linux {
+                    return Err(Error::PermissionDenied);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let flow = store.flow(&view.flow_id)?;
+                    if flow.definition.integration_worker.is_some() {
+                        return Err(Error::PermissionDenied);
+                    }
+                    super::native::matches_plain_shape(&flow.definition)?;
+                }
+            }
+            #[cfg(any(windows, target_os = "linux"))]
             if locks.contains_key(id)
                 && !super::marked_owner::unreleased(api.store.database_path(), id)?
                 && super::mcp_observation::completed_in_snapshot(api, caller, id, store)?.is_some()

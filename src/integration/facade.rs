@@ -1271,6 +1271,19 @@ impl Integration {
         request: &Request,
         original: &Arc<Mutex<Integration>>,
     ) -> Result<(OperationView, Option<Arc<super::marked_owner::Owner>>)> {
+        self.start_local_owned_context(caller, request, original, None)
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn start_local_owned_context(
+        &mut self,
+        caller: &Arc<Caller>,
+        request: &Request,
+        original: &Arc<Mutex<Integration>>,
+        conversation: Option<&super::conversation::Conversation>,
+    ) -> Result<(OperationView, Option<Arc<super::marked_owner::Owner>>)> {
+        if let Some(conversation) = conversation {
+            conversation.check(caller)?;
+        }
         let mut held = None;
         let result = {
             let mut retain =
@@ -1302,7 +1315,7 @@ impl Integration {
                         }
                     }
                 };
-            self.start_common_retained(caller, request, None, Some(&mut retain))
+            self.start_common_retained(caller, request, conversation, Some(&mut retain))
         };
         match result {
             Ok(receipt) => Ok((receipt.view, held)),

@@ -367,6 +367,7 @@ impl LaunchProfile {
     }
     // Both protected files are read before any database validation. Neither
     // this connector nor a capable Integration is exposed to external callers.
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn open_with_plain_host(
         path: &Path,
         host: &Path,
@@ -585,6 +586,32 @@ impl LinuxPlainLaunchProfile {
     pub(super) fn into_mcp(self) -> Result<(LaunchProfile, super::plain_local::LinuxPlainSession)> {
         let session = self.connect()?;
         Ok((self.profile, session))
+    }
+    pub(super) fn into_acp(self) -> (LaunchProfile, PathBuf) {
+        (self.profile, self.declaration)
+    }
+    pub(super) fn connect_acp(
+        profile: &LaunchProfile,
+        declaration: &Path,
+    ) -> Result<super::plain_local::LinuxPlainSession> {
+        // One ACP Conversation receives one fresh authenticated outer Session.
+        // Current asset opening completes before the catalog transaction.
+        let current =
+            super::plain_host_file::StrictLinuxStartDeclaration::read_current(declaration)?;
+        profile.validate_inner(Some(current.metadata()))?;
+        let (integration, caller) = profile.connect()?;
+        let host = integration.store.consistent_read(|store| {
+            current
+                .metadata()
+                .validate_catalog(store, profile.catalog())?;
+            super::native::PlainAgentHost::linux_selected(store, &current)
+        })?;
+        super::plain_local::LinuxPlainSession::new(
+            integration.with_plain_agent_host(host)?,
+            caller,
+            declaration.to_owned(),
+            profile.catalog().to_vec(),
+        )
     }
     pub fn connect(&self) -> Result<super::plain_local::LinuxPlainSession> {
         // Fresh asset access completes before the consistent-read transaction.
