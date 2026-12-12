@@ -204,3 +204,7 @@ impl PinnedLauncher {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/m3_linux_plain_asset_independent.rs"]
+mod independent;
