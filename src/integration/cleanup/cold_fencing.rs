@@ -1,4 +1,12 @@
 //! Exact cold Quiescing attempt with original connection and positive retention.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "integration",
+    feature = "test-hooks"
+))]
+#[path = "../../../tests/support/m3_linux_l5_independent.rs"]
+mod linux_l5_independent;
 use super::*;
 use std::{path::PathBuf, sync::OnceLock};
 #[path = "cold_finalization.rs"]
