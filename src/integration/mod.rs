@@ -32,7 +32,11 @@ pub mod mcp_stdio;
 pub(crate) mod mixed_worker;
 pub mod native;
 #[cfg(windows)]
+mod native_actor;
+#[cfg(windows)]
 mod native_recovery;
+#[cfg(windows)]
+pub use native_actor::NativeController;
 #[cfg(windows)]
 pub use native_recovery::{NativeAttachmentState, NativeCleanupState, NativeRecovery};
 pub(crate) mod plain_code_host_file;

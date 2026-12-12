@@ -55,6 +55,37 @@ pub(crate) fn set_test_fault(fault: TestFault) {
 
 impl Recovery {
     #[cfg(windows)]
+    pub(in crate::integration) fn adopt_unadmitted(
+        source: &mut Option<crate::integration::marked_owner::Unadmitted>,
+    ) -> Result<Arc<Self>> {
+        let (store, authority) = source.as_ref().ok_or(Error::Busy)?.resources()?;
+        let key = (
+            store
+                .database_path()
+                .canonicalize()
+                .map_err(|_| Error::Storage)?,
+            authority.operation.clone(),
+        );
+        let mut map = registry().lock().map_err(|_| Error::Storage)?;
+        if map.contains_key(&key) {
+            return Err(Error::Busy);
+        }
+        let owner = ColdOwner::adopt_unadmitted(source)?;
+        let recovery = Arc::new(Self {
+            key: key.clone(),
+            body: Mutex::new(Body {
+                owner,
+                attempt: None,
+                confirmed: false,
+                finalization: None,
+                code: None,
+                plain: None,
+            }),
+        });
+        map.insert(key, recovery.clone());
+        Ok(recovery)
+    }
+    #[cfg(windows)]
     pub(in crate::integration::cleanup) fn adopt_attachment(
         handoff: &mut super::super::acquisition::Handoff<'_>,
     ) -> Result<Arc<Self>> {

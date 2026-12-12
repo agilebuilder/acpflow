@@ -34,6 +34,8 @@ pub(in crate::integration) struct ColdOwner {
     lease: Option<Arc<super::family_lease::FamilyLease>>,
     #[cfg(windows)]
     attachment: Option<super::acquisition::AttachedRecord>,
+    #[cfg(windows)]
+    unadmitted: Option<crate::integration::marked_owner::Unadmitted>,
 }
 
 fn inspect(store: &Store, installation: &str, operation: &str, epoch: u64) -> Result<Identity> {
@@ -96,6 +98,44 @@ fn inspect(store: &Store, installation: &str, operation: &str, epoch: u64) -> Re
 
 impl ColdOwner {
     #[cfg(windows)]
+    pub(super) fn adopt_unadmitted(
+        source: &mut Option<crate::integration::marked_owner::Unadmitted>,
+    ) -> Result<Self> {
+        let token = source.as_ref().ok_or(Error::Busy)?;
+        let (store, authority) = token.resources()?;
+        let identity = store.consistent_read(|store| {
+            inspect(
+                store,
+                &authority.installation,
+                &authority.operation,
+                authority.epoch,
+            )
+        })?;
+        if identity.principal != authority.principal
+            || identity.session != authority.session
+            || identity.flow != authority.flow
+            || identity.phase != ControllerPhase::Active
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let lease = super::family_lease::FamilyLease::acquire(store, authority)?;
+        lease.check(store, authority)?;
+        let locks = lease.locks().to_vec();
+        let authority = authority.clone();
+        // All fallible checks precede taking the first cleanup connection.
+        let store = source.as_mut().ok_or(Error::Busy)?.take_store()?;
+        let token = source.take();
+        Ok(Self {
+            store,
+            authority,
+            identity,
+            locks,
+            lease: Some(lease),
+            attachment: None,
+            unadmitted: token,
+        })
+    }
+    #[cfg(windows)]
     pub(super) fn adopt_attachment(handoff: &mut super::acquisition::Handoff<'_>) -> Result<Self> {
         let resources = handoff.resources()?;
         let authority = resources.authority;
@@ -135,6 +175,7 @@ impl ColdOwner {
             locks: moved.locks,
             lease: Some(lease),
             attachment: Some(moved.record),
+            unadmitted: None,
         })
     }
     /// Local maintenance constructor. Expected identity is a target, not a
@@ -190,6 +231,8 @@ impl ColdOwner {
             lease: Some(lease),
             #[cfg(windows)]
             attachment: None,
+            #[cfg(windows)]
+            unadmitted: None,
         };
         owner.check()?;
         Ok(owner)
@@ -236,7 +279,11 @@ impl ColdOwner {
         let accepted_attachment = self
             .attachment
             .as_ref()
-            .is_some_and(|record| record.matches(&self.store, authority));
+            .is_some_and(|record| record.matches(&self.store, authority))
+            || self
+                .unadmitted
+                .as_ref()
+                .is_some_and(|record| record.matches(&self.store, authority));
         #[cfg(not(windows))]
         let accepted_attachment = false;
         if authority.live.load(Ordering::Acquire)

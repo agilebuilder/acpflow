@@ -499,6 +499,27 @@ pub struct DetachedAcquisition {
     pending: Arc<super::cleanup::acquisition::Pending>,
 }
 impl DetachedAcquisition {
+    #[cfg(windows)]
+    pub(in crate::integration) fn confirm_native(
+        pending: &Arc<super::cleanup::acquisition::Pending>,
+        caller: Arc<Caller>,
+        host: Arc<super::native::PlainAgentHost>,
+    ) -> Result<Arc<super::marked_owner::Owner>> {
+        let (authority, path) = super::cleanup::acquisition::confirm(pending, &caller)?;
+        // No await, formatting or fallible Engine preparation between actual
+        // confirmation and positive ownership of this exact Controller.
+        let controller = Controller {
+            authority,
+            path,
+            engine: Arc::default(),
+            started: false,
+            worker_pin: None,
+            native_host: None,
+            plain_host: Some(host),
+            family_setup: None,
+        };
+        super::marked_owner::Owner::register(controller, caller)
+    }
     #[cfg(all(test, windows, feature = "test-hooks"))]
     pub(crate) fn pending_for_test(&self) -> &Arc<super::cleanup::acquisition::Pending> {
         &self.pending

@@ -9,7 +9,10 @@ use crate::{Error, Result, event};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Machine state only. It carries neither native proof nor business permission.
@@ -51,6 +54,10 @@ struct Accepted {
     host: Arc<PlainAgentHost>,
     progress: Mutex<Progress>,
     attachment: Mutex<Option<Arc<super::cleanup::acquisition::Pending>>>,
+    delivery_caller: Mutex<Option<Arc<Caller>>>,
+    attached: Mutex<Option<Arc<super::native_actor::Attached>>>,
+    initializing: tokio::sync::Mutex<()>,
+    claimed: AtomicBool,
 }
 type Registry = BTreeMap<(PathBuf, String), Arc<Accepted>>;
 fn registry() -> &'static Mutex<Registry> {
@@ -64,9 +71,158 @@ pub struct NativeRecovery {
     accepted: Arc<Accepted>,
 }
 impl NativeRecovery {
+    /// Acquire only the reviewed Agent-succeeded/Approval checkpoint. The real
+    /// producer is installed Paused and never calls drive_initial.
+    pub async fn attach(
+        &self,
+        caller: &Caller,
+        request: &Request,
+    ) -> Result<super::NativeController> {
+        let Command::Attach {
+            operation_id,
+            controller_epoch,
+            ..
+        } = request.command()
+        else {
+            return Err(Error::Transition);
+        };
+        let api = Integration::open(&self.accepted.key.0)?;
+        api.inspect(caller, operation_id)?;
+        if caller.installation != self.accepted.installation
+            || caller.principal != self.accepted.principal
+            || operation_id != &self.accepted.key.1
+            || *controller_epoch != self.accepted.epoch
+        {
+            return Err(Error::PermissionDenied);
+        }
+        tokio::runtime::Handle::try_current().map_err(|_| Error::Configuration)?;
+        let _initializing = self
+            .accepted
+            .initializing
+            .try_lock()
+            .map_err(|_| Error::Busy)?;
+        if self.accepted.claimed.load(Ordering::Acquire) {
+            return Err(Error::Conflict);
+        }
+        let existing = self
+            .accepted
+            .attached
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone();
+        let attached = if let Some(existing) = existing {
+            existing.owner.control().check_current_caller(
+                caller,
+                operation_id,
+                controller_epoch + 1,
+            )?;
+            existing
+        } else {
+            self.confirm_cleanup()?;
+            if self
+                .accepted
+                .attachment
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .is_none()
+            {
+                eligible_attachment(
+                    &api,
+                    caller,
+                    operation_id,
+                    *controller_epoch,
+                    &self.accepted.host,
+                )?;
+            }
+            let (pending, actual_caller) = {
+                let mut original = self
+                    .accepted
+                    .attachment
+                    .lock()
+                    .map_err(|_| Error::Storage)?;
+                let mut delivery = self
+                    .accepted
+                    .delivery_caller
+                    .lock()
+                    .map_err(|_| Error::Storage)?;
+                if original.is_none() {
+                    let pending = super::cleanup::acquisition::begin(&api.store, caller, request)?;
+                    let actual = Arc::new(Caller {
+                        installation: caller.installation.clone(),
+                        principal: caller.principal.clone(),
+                        session: caller.session.clone(),
+                    });
+                    let mut map = registry().lock().map_err(|_| Error::Storage)?;
+                    if map
+                        .get(&self.accepted.key)
+                        .is_some_and(|saved| !Arc::ptr_eq(saved, &self.accepted))
+                    {
+                        return Err(Error::Busy);
+                    }
+                    // Strong coordinator/selected host/Caller/Pending custody
+                    // exists before confirm can attempt an acquisition write.
+                    *original = Some(pending);
+                    *delivery = Some(actual);
+                    map.insert(self.accepted.key.clone(), self.accepted.clone());
+                }
+                (
+                    original.as_ref().ok_or(Error::Corrupt)?.clone(),
+                    delivery.as_ref().ok_or(Error::Corrupt)?.clone(),
+                )
+            };
+            if actual_caller.session != caller.session {
+                return Err(Error::PermissionDenied);
+            }
+            let owner = super::facade::DetachedAcquisition::confirm_native(
+                &pending,
+                actual_caller,
+                self.accepted.host.clone(),
+            )?;
+            let attached = super::native_actor::Attached::new(owner);
+            *self.accepted.attached.lock().map_err(|_| Error::Storage)? = Some(attached.clone());
+            attached
+        };
+        attached.start().await?;
+        // If later bookkeeping fails, this actual lifetime's Drop still stops
+        // the admitted producer; the Owner independently retains cleanup.
+        let controller = attached.controller();
+        self.accepted.claimed.store(true, Ordering::Release);
+        let mut map = registry().lock().map_err(|_| Error::Storage)?;
+        if map
+            .get(&self.accepted.key)
+            .is_some_and(|saved| Arc::ptr_eq(saved, &self.accepted))
+        {
+            map.remove(&self.accepted.key);
+        }
+        Ok(controller)
+    }
+    /// Cleanup of an actual delivered owner is distinct from reclaiming an
+    /// undelivered Pending. Failure retains its original Owner and resources.
+    pub async fn confirm_attachment_cleanup(&self) -> Result<()> {
+        let attached = self
+            .accepted
+            .attached
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone();
+        if let Some(attached) = attached {
+            attached.owner.close_once().await
+        } else {
+            self.abandon_attachment().map(|_| ())
+        }
+    }
     /// Irrevocably abandon an accepted, undelivered attempt. This never borrows
     /// today's Caller rights or reclaims an already delivered controller.
     pub fn abandon_attachment(&self) -> Result<NativeAttachmentState> {
+        if self
+            .accepted
+            .attached
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .is_some()
+        {
+            return Err(Error::Conflict);
+        }
         let accepted = self
             .accepted
             .attachment
@@ -75,14 +231,22 @@ impl NativeRecovery {
         let Some(pending) = accepted.as_ref() else {
             return Ok(NativeAttachmentState::NotAcquired);
         };
-        match super::cleanup::acquisition::abandon(pending)? {
+        let result = match super::cleanup::acquisition::abandon(pending)? {
             super::cleanup::acquisition::Abandonment::NotAcquired => {
                 Ok(NativeAttachmentState::NotAcquired)
             }
             super::cleanup::acquisition::Abandonment::Detached => {
                 Ok(NativeAttachmentState::Detached)
             }
+        };
+        let mut map = registry().lock().map_err(|_| Error::Storage)?;
+        if map
+            .get(&self.accepted.key)
+            .is_some_and(|saved| Arc::ptr_eq(saved, &self.accepted))
+        {
+            map.remove(&self.accepted.key);
         }
+        result
     }
     pub fn state(&self) -> Result<NativeCleanupState> {
         let progress = self.accepted.progress.lock().map_err(|_| Error::Storage)?;
@@ -121,6 +285,12 @@ impl NativeRecovery {
                 Step::Complete => unreachable!(),
             };
         }
+        if self
+            .accepted
+            .attachment
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .is_none()
         {
             let mut map = registry().lock().map_err(|_| Error::Storage)?;
             if map
@@ -150,7 +320,7 @@ pub(super) fn begin(
     };
     // Authenticate current Caller and exact frozen scope before registry lookup,
     // lock disclosure or cleanup acceptance. Data alone never creates a host.
-    let phase = api.store.consistent_read(|store| {
+    let (phase, actual_epoch) = api.store.consistent_read(|store| {
         let view = api.inspect(caller, operation_id)?;
         let version: i64 = crate::store::sql(store.connection.query_row(
             "PRAGMA user_version",
@@ -160,12 +330,10 @@ pub(super) fn begin(
         if version != 11 {
             return Err(Error::PermissionDenied);
         }
-        if view.controller_epoch != *controller_epoch
-            || !matches!(
-                view.controller_phase,
-                ControllerPhase::Active | ControllerPhase::Quiescing | ControllerPhase::Detached
-            )
-        {
+        if !matches!(
+            view.controller_phase,
+            ControllerPhase::Active | ControllerPhase::Quiescing | ControllerPhase::Detached
+        ) {
             return Err(Error::Conflict);
         }
         host.matches_store(store)?;
@@ -182,7 +350,7 @@ pub(super) fn begin(
         }
         host.matches_definition(&flow.definition)?;
         crate::agent_process::plain_bindings::validate_scope(&flow.definition, &flow.workspace)?;
-        Ok(view.controller_phase)
+        Ok((view.controller_phase, view.controller_epoch))
     })?;
     let key = (
         api.store
@@ -207,6 +375,9 @@ pub(super) fn begin(
         return Ok(NativeRecovery {
             accepted: saved.clone(),
         });
+    }
+    if actual_epoch != *controller_epoch {
+        return Err(Error::Conflict);
     }
     let progress = if phase == ControllerPhase::Detached {
         // Never select historical completion while a retained attempt owns the
@@ -264,11 +435,60 @@ pub(super) fn begin(
         host,
         progress: Mutex::new(progress),
         attachment: Mutex::new(None),
+        delivery_caller: Mutex::new(None),
+        attached: Mutex::new(None),
+        initializing: tokio::sync::Mutex::new(()),
+        claimed: AtomicBool::new(false),
     });
     if phase != ControllerPhase::Detached {
         map.insert(key, accepted.clone());
     }
     Ok(NativeRecovery { accepted })
+}
+
+fn eligible_attachment(
+    api: &Integration,
+    caller: &Caller,
+    operation: &str,
+    epoch: u64,
+    host: &PlainAgentHost,
+) -> Result<()> {
+    use crate::{
+        definition::Node,
+        state::{FlowStatus, NodeStatus},
+    };
+    api.store.consistent_read(|store| {
+        let view = api.inspect(caller, operation)?;
+        if view.controller_epoch != epoch || view.controller_phase != ControllerPhase::Detached
+            || !matches!(view.status, FlowStatus::WaitingHuman | FlowStatus::Running)
+        { return Err(Error::Conflict); }
+        host.matches_store(store)?;
+        let flow = store.flow(&view.flow_id)?;
+        host.matches_definition(&flow.definition)?;
+        if flow.definition.integration_worker.is_some() || !store.descendant_flows(&flow.id)?.is_empty()
+            || flow.current_node_ids.len() != 1 || !api.questions(caller, operation)?.is_empty()
+            || api.interactions(caller, operation)?.iter().any(|request| request.kind == "permission")
+        { return Err(Error::PermissionDenied); }
+        let nodes = store.nodes(&flow.id)?;
+        for declaration in &flow.definition.definition.nodes {
+            if let Node::Agent(agent) = declaration {
+                let physical: Vec<_> = nodes.iter().filter(|node| node.node_id == agent.id).collect();
+                if physical.len() != 1 || physical[0].status != NodeStatus::Succeeded {
+                    return Err(Error::PermissionDenied);
+                }
+            }
+        }
+        let node = store.node(&flow.current_node_ids[0])?;
+        if node.flow_instance_id != flow.id || !flow.definition.definition.nodes.iter()
+            .any(|definition| matches!(definition, Node::Approval(approval) if approval.id == node.node_id))
+        { return Err(Error::PermissionDenied); }
+        let request = store.node_request(&node.id)?.ok_or(Error::PermissionDenied)?;
+        if request.kind != "approval" || request.attempt != node.attempt
+            || !matches!((node.status, request.status.as_str()),
+                (NodeStatus::AwaitingHuman, "pending") | (NodeStatus::Running, "decided"))
+        { return Err(Error::PermissionDenied); }
+        Ok(())
+    })
 }
 
 #[cfg(all(test, windows))]

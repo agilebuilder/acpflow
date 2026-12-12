@@ -147,6 +147,48 @@ struct Body {
     task: Option<JoinHandle<Result<Value>>>,
     joined: Option<Joined>,
     business: Option<Result<Value>>,
+    unadmitted: Option<Unadmitted>,
+    unadmitted_cleanup: Option<Arc<super::cleanup::ColdRecovery>>,
+    unadmitted_step: UnadmittedStep,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnadmittedStep {
+    Fence,
+    Code,
+    Plain,
+    Finish,
+    Complete,
+}
+/// Positive custody of this actual Owner before any producer was admitted.
+/// Not a task join, native closure, or a Detached receipt.
+pub(in crate::integration) struct Unadmitted {
+    _entry: Arc<()>,
+    authority: Arc<super::guard::Authority>,
+    path: PathBuf,
+    store: Option<Store>,
+}
+impl Unadmitted {
+    pub(in crate::integration) fn resources(
+        &self,
+    ) -> Result<(&Store, &Arc<super::guard::Authority>)> {
+        let store = self.store.as_ref().ok_or(Error::Busy)?;
+        if !self.matches(store, &self.authority) {
+            return Err(Error::PermissionDenied);
+        }
+        Ok((store, &self.authority))
+    }
+    pub(in crate::integration) fn take_store(&mut self) -> Result<Store> {
+        self.store.take().ok_or(Error::Busy)
+    }
+    pub(in crate::integration) fn matches(
+        &self,
+        store: &Store,
+        authority: &Arc<super::guard::Authority>,
+    ) -> bool {
+        Arc::ptr_eq(&self.authority, authority)
+            && self.path == store.database_path()
+            && !authority.live.load(Ordering::Acquire)
+    }
 }
 pub(crate) struct Owner {
     entry: Arc<()>,
@@ -184,6 +226,9 @@ impl Owner {
                 task: None,
                 joined: None,
                 business: None,
+                unadmitted: None,
+                unadmitted_cleanup: None,
+                unadmitted_step: UnadmittedStep::Fence,
             }),
             worker: AsyncMutex::new(None),
             stopping: AtomicBool::new(false),
@@ -276,7 +321,7 @@ impl Owner {
         Fut: Future<Output = Result<Value>> + Send + 'static,
     {
         let mut worker = self.worker.lock().await;
-        if worker.is_some() || self.released() {
+        if worker.is_some() || self.released() || self.stopping.load(Ordering::Acquire) {
             return Err(Error::Busy);
         }
         let mut body = self.body.lock().await;
@@ -336,6 +381,9 @@ impl Owner {
     pub(crate) async fn close_once(self: &Arc<Self>) -> Result<()> {
         let previous_failure = self.cleanup_failed.load(Ordering::Acquire);
         self.request_stop();
+        if self.close_unadmitted().await? {
+            return Ok(());
+        }
         if previous_failure && !self.released() {
             self.confirm_cleanup().await?;
         }
@@ -345,6 +393,80 @@ impl Owner {
         } else {
             Err(Error::Busy)
         }
+    }
+    async fn close_unadmitted(self: &Arc<Self>) -> Result<bool> {
+        let worker = self.worker.lock().await;
+        let mut body = self.body.lock().await;
+        if self.released() {
+            return Ok(true);
+        }
+        if worker.is_some() || body.task.is_some() || body.joined.is_some() || body.held.is_none() {
+            return Ok(false);
+        }
+        if !self.stopping.load(Ordering::Acquire)
+            || self.control.authority.live.load(Ordering::Acquire)
+        {
+            return Err(Error::PermissionDenied);
+        }
+        // No task has been admitted under these same admission locks. A
+        // prepared Engine is nevertheless retained and actually stopped.
+        if let Some(engine) = &body.engine {
+            engine.stop_owned_execution().await?;
+        }
+        if body.unadmitted_cleanup.is_none() {
+            if body.unadmitted.is_none() {
+                let held = body.held.as_ref().ok_or(Error::Busy)?;
+                let actual = held.control();
+                if !Arc::ptr_eq(&actual.authority, &self.control.authority)
+                    || actual.path != self.control.path
+                    || held.family_owner_capability().is_some()
+                    || held.marked_owner_capability().is_err()
+                {
+                    return Err(Error::PermissionDenied);
+                }
+                body.unadmitted = Some(Unadmitted {
+                    _entry: self.entry.clone(),
+                    authority: self.control.authority.clone(),
+                    path: self.control.path.clone(),
+                    store: Some(self.control.store()?),
+                });
+            }
+            let recovery = super::cleanup::ColdRecovery::adopt_unadmitted(&mut body.unadmitted)?;
+            body.unadmitted_cleanup = Some(recovery);
+        }
+        let recovery = body.unadmitted_cleanup.as_ref().ok_or(Error::Busy)?.clone();
+        if body.unadmitted_step == UnadmittedStep::Fence {
+            recovery.fence()?;
+            body.unadmitted_step = UnadmittedStep::Code;
+        }
+        if body.unadmitted_step == UnadmittedStep::Code {
+            recovery.recover_code()?;
+            body.unadmitted_step = UnadmittedStep::Plain;
+        }
+        if body.unadmitted_step == UnadmittedStep::Plain {
+            recovery.recover_plain()?;
+            body.unadmitted_step = UnadmittedStep::Finish;
+        }
+        if body.unadmitted_step == UnadmittedStep::Finish {
+            recovery.finish()?;
+            body.unadmitted_step = UnadmittedStep::Complete;
+        }
+        // Full original-connection Q, native Closed and D above, not the
+        // absence of a producer, authorize releasing this actual Owner.
+        self.released.store(true, Ordering::Release);
+        body.held.take();
+        body.fence.take();
+        body.engine.take();
+        body.worker_pin.take();
+        body.unadmitted_cleanup.take();
+        let mut all = registry().lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entries) = all.get_mut(&self.key) {
+            entries.retain(|owner| !Arc::ptr_eq(owner, self));
+            if entries.is_empty() {
+                all.remove(&self.key);
+            }
+        }
+        Ok(true)
     }
     async fn run_cleanup(self: &Arc<Self>) -> Result<()> {
         let result = self.complete().await;
