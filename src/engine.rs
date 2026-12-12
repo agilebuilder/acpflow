@@ -754,7 +754,7 @@ impl Engine {
         self.plain_question_host = Some(host);
         Ok(self)
     }
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, all(test, target_os = "linux")), feature = "integration"))]
     pub(crate) fn has_marked_question_host(&self) -> bool {
         self.plain_question_host.is_some()
     }
@@ -856,7 +856,7 @@ impl Engine {
             .map(|proof| proof.original(self))
             .transpose()
     }
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, all(test, target_os = "linux")), feature = "integration"))]
     pub(crate) fn install_marked_question_continue(
         &self,
         proof: crate::integration::live::RetainedQuestionContinue,

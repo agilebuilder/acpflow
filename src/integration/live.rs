@@ -27,6 +27,19 @@ struct ContinueQuestion {
     #[cfg(windows)]
     family: Option<super::family_question::Wait>,
 }
+#[cfg(any(windows, all(test, target_os = "linux")))]
+impl ContinueQuestion {
+    fn is_plain(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.family.is_none()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+}
 /// One original live question dispatch, never a serialized/cold recovery grant.
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) struct RetainedQuestionContinue {
@@ -430,9 +443,9 @@ impl LiveController {
                 )?;
                 self.engine.install_family_question_continue(proof)?;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, all(test, target_os = "linux")))]
             if let Some(question) = question
-                && question.family.is_none()
+                && question.is_plain()
                 && self.retained_owner
                 && self.engine.has_marked_question_host()
             {
