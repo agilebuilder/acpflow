@@ -65,7 +65,25 @@ impl PlainHostFile {
         Self::read_local(path, true)
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn read_linux_recovery_qualification(path: &Path) -> Result<Self> {
+        Self::read_local_with_assets(path, true, false)
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn recovery_selection_linux_qualification(
+        &self,
+        store: &Store,
+    ) -> Result<PlainAgentSelection> {
+        PlainAgentSelection::from_linux_recovery_declaration(store, self)
+    }
     fn read_local(path: &Path, linux_qualification: bool) -> Result<Self> {
+        Self::read_local_with_assets(path, linux_qualification, true)
+    }
+    fn read_local_with_assets(
+        path: &Path,
+        linux_qualification: bool,
+        verify_current: bool,
+    ) -> Result<Self> {
         if !(cfg!(windows) && !linux_qualification
             || cfg!(all(test, target_os = "linux")) && linux_qualification)
         {
@@ -96,12 +114,14 @@ impl PlainHostFile {
                 Deployment::LinuxCgroup { launcher, .. } if linux_qualification => launcher,
                 _ => return Err(Error::Configuration),
             };
-            launcher.path = dunce::canonicalize(&launcher.path)
-                .map_err(|_| Error::Configuration)?
-                .to_str()
-                .ok_or(Error::Configuration)?
-                .into();
-            verify_asset(launcher)?;
+            if verify_current {
+                launcher.path = dunce::canonicalize(&launcher.path)
+                    .map_err(|_| Error::Configuration)?
+                    .to_str()
+                    .ok_or(Error::Configuration)?
+                    .into();
+                verify_asset(launcher)?;
+            }
         }
         Ok(Self {
             declaration,

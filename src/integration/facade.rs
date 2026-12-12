@@ -499,7 +499,7 @@ pub struct DetachedAcquisition {
     pending: Arc<super::cleanup::acquisition::Pending>,
 }
 impl DetachedAcquisition {
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     pub(in crate::integration) fn confirm_native(
         pending: &Arc<super::cleanup::acquisition::Pending>,
         caller: Arc<Caller>,
@@ -513,6 +513,7 @@ impl DetachedAcquisition {
             path,
             engine: Arc::default(),
             started: false,
+            #[cfg(windows)]
             worker_pin: None,
             native_host: None,
             plain_host: Some(host),
@@ -548,7 +549,7 @@ pub struct StartReceipt {
 /// API, not a sandbox against a malicious Rust embedder or same-OS owner.
 pub struct Integration {
     pub(crate) store: Store,
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     recovery_host: Option<Arc<super::native::PlainAgentHost>>,
     native_host: Option<Arc<super::native::SecretAgentHost>>,
     plain_host: Option<Arc<super::native::PlainAgentHost>>,
@@ -562,7 +563,7 @@ impl Integration {
         store.enable_integration()?;
         Ok(Self {
             store,
-            #[cfg(windows)]
+            #[cfg(any(windows, all(test, target_os = "linux")))]
             recovery_host: None,
             native_host: None,
             plain_host: None,
@@ -577,7 +578,7 @@ impl Integration {
         guard::verify(&store.connection)?;
         Ok(Self {
             store,
-            #[cfg(windows)]
+            #[cfg(any(windows, all(test, target_os = "linux")))]
             recovery_host: None,
             native_host: None,
             plain_host: None,
@@ -586,6 +587,28 @@ impl Integration {
             family_setup: None,
             family_host: None,
         })
+    }
+    /// Test-only complete Linux bridge. Metadata/declaration binding is real;
+    /// this bypasses platform availability only and supplies no Start grant.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_linux_plain_recovery_host_qualification(
+        mut self,
+        selection: super::native::PlainAgentSelection,
+    ) -> Result<Self> {
+        if self.native_host.is_some()
+            || self.plain_host.is_some()
+            || self.plain_selection.is_some()
+            || self.family_setup.is_some()
+            || self.family_host.is_some()
+            || self.integration_worker.is_some()
+            || self.recovery_host.is_some()
+        {
+            return Err(Error::PermissionDenied);
+        }
+        self.recovery_host = Some(Arc::new(
+            selection.linux_recovery_host_qualification(&self.store)?,
+        ));
+        Ok(self)
     }
     /// Explicit trusted Windows deployment selection for cold cleanup only.
     /// This does not enable Start, Attach or automatic business continuation.
@@ -609,7 +632,7 @@ impl Integration {
     }
     /// Accept incurred cleanup after actual creator loss. Caller and immutable
     /// deployment are checked before inspecting locks or taking custody.
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     pub fn begin_native_cleanup(
         &self,
         caller: &Caller,

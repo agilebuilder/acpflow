@@ -81,7 +81,7 @@ pub(super) fn completed_in_snapshot(
     detached_in_snapshot(api, caller, operation, store, Observation::Terminal)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 enum Observation {
     Terminal,
     PlainCleanup,
@@ -89,7 +89,7 @@ enum Observation {
 
 /// Historical acknowledgment only; the caller holds actual operation/root read
 /// exclusion. This creates neither ColdComplete nor a native receipt.
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(super) fn plain_cleanup_in_snapshot(
     api: &Integration,
     caller: &Caller,
@@ -99,7 +99,7 @@ pub(super) fn plain_cleanup_in_snapshot(
     detached_in_snapshot(api, caller, operation, store, Observation::PlainCleanup)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 fn detached_in_snapshot(
     api: &Integration,
     caller: &Caller,
@@ -184,6 +184,21 @@ fn detached_in_snapshot(
     if projected_session != history.session {
         return Err(Error::Corrupt);
     }
+    let expected_protocol = if cfg!(all(test, target_os = "linux")) {
+        let descriptor = flow
+            .definition
+            .plain_agent_custody
+            .as_ref()
+            .ok_or(Error::Corrupt)?;
+        if descriptor.nodes.values().any(|binding| {
+            binding.executor != crate::agent_process::plain_model::Executor::LinuxCgroup
+        }) {
+            return Err(Error::PermissionDenied);
+        }
+        plain_protocol::LINUX_PROTOCOL
+    } else {
+        plain_protocol::WINDOWS_PROTOCOL
+    };
     let launches = store.agent_launches(&flow.id)?;
     for launch in &launches {
         let purpose = launch.purpose.as_ref().ok_or(Error::Corrupt)?;
@@ -201,7 +216,7 @@ fn detached_in_snapshot(
         }
         let request = super::plain_history::request(&store.connection, purpose, &launch.nonce)?;
         if request.request_hash != launch.request_hash
-            || request.protocol != plain_protocol::WINDOWS_PROTOCOL
+            || request.protocol != expected_protocol
             || launch.revoked
         {
             return Err(Error::Corrupt);
@@ -213,7 +228,7 @@ fn detached_in_snapshot(
         // event/journal, not a fabricated Ready, authenticates retirement.
         if let Some(ready) = &launch.ready {
             let ready = ready.plain()?;
-            if ready.protocol != plain_protocol::WINDOWS_PROTOCOL
+            if ready.protocol != expected_protocol
                 || ready.nonce != launch.nonce
                 || ready.purpose != *purpose
             {
@@ -251,7 +266,7 @@ fn detached_in_snapshot(
 }
 
 /// Pure family observation. It cannot configure a host or resume an obligation.
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 fn completed_family(
     store: &crate::store::Store,
     snapshot: super::facade::OperationSnapshot,
@@ -400,7 +415,7 @@ fn completed_family(
 }
 
 /// Pure mixed ledger check. No worker open, settlement, retry or cleanup grant.
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 fn mixed_code_complete(
     store: &crate::store::Store,
     flow: &crate::store::FlowInstance,

@@ -111,16 +111,16 @@ struct Custody {
     // Established before any acquisition write; never reconstructed from rows.
     candidate: Option<Arc<Authority>>,
     abandoning: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     cleanup: Option<CleanupProgress>,
 }
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 struct CleanupProgress {
     recovery: Arc<super::ColdRecovery>,
     step: CleanupStep,
     plain: bool,
 }
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CleanupStep {
     Fence,
@@ -140,37 +140,37 @@ pub(crate) struct Pending {
     old_session: String,
     body: Mutex<Custody>,
 }
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(super) struct AttachedRecord {
     authority: Arc<Authority>,
     path: PathBuf,
     _original: Attempt,
 }
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 impl AttachedRecord {
     pub(super) fn matches(&self, store: &Store, authority: &Arc<Authority>) -> bool {
         Arc::ptr_eq(authority, &self.authority) && store.database_path() == self.path
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(super) struct Handoff<'a> {
     original: &'a mut Option<Body>,
 }
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(super) struct ResourceRefs<'a> {
     pub store: &'a Store,
     pub authority: &'a Arc<Authority>,
     pub ids: &'a [String],
     pub locks: &'a [Arc<crate::store::DriverLock>],
 }
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(super) struct Transferred {
     pub store: Store,
     pub authority: Arc<Authority>,
     pub locks: Vec<Arc<crate::store::DriverLock>>,
     pub record: AttachedRecord,
 }
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 impl Handoff<'_> {
     pub(super) fn resources(&self) -> Result<ResourceRefs<'_>> {
         let body = self.original.as_ref().ok_or(Error::Conflict)?;
@@ -405,7 +405,7 @@ pub(crate) fn begin(store: &Store, caller: &Caller, request: &Request) -> Result
         body: Mutex::new(Custody {
             candidate: Some(authority.clone()),
             abandoning: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, all(test, target_os = "linux")))]
             cleanup: None,
             original: Some(Body {
                 store: original,
@@ -632,7 +632,7 @@ fn release_unwritten(pending: &Arc<Pending>, body: &Body) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(crate) enum Abandonment {
     NotAcquired,
     Detached,
@@ -640,7 +640,7 @@ pub(crate) enum Abandonment {
 
 /// Resolve only this original undelivered Pending. Current Caller privileges
 /// are neither restored nor required; no new business write is possible.
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(crate) fn abandon(pending: &Arc<Pending>) -> Result<Abandonment> {
     let mut state = pending.body.lock().map_err(|_| Error::Storage)?;
     if state.original.is_none() && state.cleanup.is_none() {

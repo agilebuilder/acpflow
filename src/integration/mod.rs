@@ -20,9 +20,9 @@ pub(crate) mod guard;
 pub(crate) mod guard2;
 pub(crate) mod inner_question;
 pub mod interaction;
-pub mod live;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_cold_qualification;
+pub mod live;
 pub mod mcp;
 mod mcp_form;
 mod mcp_json;
@@ -33,13 +33,13 @@ pub mod mcp_stdio;
 #[cfg(windows)]
 pub(crate) mod mixed_worker;
 pub mod native;
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 mod native_actor;
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 mod native_recovery;
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub use native_actor::NativeController;
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub use native_recovery::{NativeAttachmentState, NativeCleanupState, NativeRecovery};
 pub(crate) mod plain_code_host_file;
 pub(crate) mod plain_history;

@@ -119,8 +119,66 @@ pub(crate) fn marked_cleanup_family(frozen: &FrozenDefinition, workspace: &Path)
 /// Marked catalogs remain non-executable until their native dispatcher is enabled.
 pub struct PlainAgentSelection {
     roles: std::collections::BTreeMap<String, crate::agent_process::plain_model::Deployment>,
+    #[cfg(all(test, target_os = "linux"))]
+    linux_recovery_binding: Option<(PathBuf, String)>,
 }
 impl PlainAgentSelection {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::integration) fn from_linux_recovery_declaration(
+        store: &crate::store::Store,
+        file: &super::plain_host_file::PlainHostFile,
+    ) -> Result<Self> {
+        let mut selected = Self::new(file.qualification_selection(store)?.clone())?;
+        selected.linux_recovery_binding = Some((
+            dunce::canonicalize(store.database_path()).map_err(|_| Error::Configuration)?,
+            crate::store::sql(store.connection.query_row(
+                "SELECT installation_id FROM integration_installation WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            ))?,
+        ));
+        Ok(selected)
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::integration) fn linux_recovery_host_qualification(
+        self,
+        store: &crate::store::Store,
+    ) -> Result<PlainAgentHost> {
+        let (database, installation) =
+            self.linux_recovery_binding.ok_or(Error::PermissionDenied)?;
+        let actual: String = crate::store::sql(store.connection.query_row(
+            "SELECT installation_id FROM integration_installation WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        ))?;
+        if database
+            != dunce::canonicalize(store.database_path()).map_err(|_| Error::Configuration)?
+            || actual != installation
+            || self.roles.len() != 1
+        {
+            return Err(Error::PermissionDenied);
+        }
+        for deployment in self.roles.values() {
+            if !matches!(
+                deployment,
+                crate::agent_process::plain_model::Deployment::LinuxCgroup { .. }
+            ) {
+                return Err(Error::PermissionDenied);
+            }
+            // Shape/local platform only; old-origin cleanup never opens fresh assets.
+            deployment.validate_local()?;
+        }
+        let host = PlainAgentHost {
+            database,
+            installation,
+            expected: Some(self.roles),
+            worker: None,
+            linux_qualification: true,
+        };
+        host.matches_store(store)?;
+        Ok(host)
+    }
+
     #[cfg(windows)]
     pub(in crate::integration) fn recovery_host(
         self,
@@ -149,7 +207,11 @@ impl PlainAgentSelection {
         for profile in roles.values() {
             profile.validate_local()?;
         }
-        Ok(Self { roles })
+        Ok(Self {
+            roles,
+            #[cfg(all(test, target_os = "linux"))]
+            linux_recovery_binding: None,
+        })
     }
     pub(crate) fn freeze(&self, frozen: &mut FrozenDefinition, workspace: &Path) -> Result<()> {
         crate::agent_process::plain_bindings::freeze_new(frozen, &self.roles, workspace)

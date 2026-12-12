@@ -93,7 +93,7 @@ impl Recovery {
         map.insert(key, recovery.clone());
         Ok(recovery)
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     pub(in crate::integration::cleanup) fn adopt_attachment(
         handoff: &mut super::super::acquisition::Handoff<'_>,
     ) -> Result<Arc<Self>> {

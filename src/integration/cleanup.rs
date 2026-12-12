@@ -4,7 +4,7 @@ pub(crate) mod acquisition;
 // Private actual-owner wiring; public recovery remains separately qualified.
 pub(crate) mod authorized_detach;
 mod code_recovery;
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(in crate::integration) use code_recovery::unconfirmed as unconfirmed_code;
 pub(crate) mod family_lease;
 // Staged private constructor: removed when the full cold coordinator consumes it.
