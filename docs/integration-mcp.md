@@ -47,7 +47,7 @@ the response cap, the carrier closes and runs its owner-stop path. It does not
 truncate the ID or emit an oversized error frame.
 
 The profile-only entry remains a limited Code/approval transport. The explicit
-Windows host entry below is separate and narrowly scoped. Other interactive profiles, Agent native recovery, complete detach/attach and
+host entries below are separate and narrowly scoped. Other interactive profiles, Agent native recovery, complete detach/attach and
 their qualification matrix remain mandatory M3 work. No task execution, sampling, URL elicitation,
 remote MCP or broader profile capability is advertised. The timer and interruption
 paths exist; this document does not claim that their full M3 acceptance evidence
@@ -140,3 +140,46 @@ never performs cleanup or starts a Runtime. Cancellation fences the call without
 durably cancelling its business flow. Lifetime close requests stop for all retained
 owners within one shared 30-second observation window; uncertain responsibility
 stays retained. Process death alone grants no Detached or attach guarantee.
+
+## Explicit Linux plain-Agent host
+
+The opt-in Linux entry uses a protected operator declaration and an explicitly
+delegated cgroup domain. The engine must already run inside the delegated domain;
+it does not elevate privileges or change host services, mounts or delegation.
+Runtime deployment qualification is required. This entry does not enable macOS,
+cold recovery, ACP or HTTP/sidecar native execution.
+
+Provision a dedicated protected profile using the trusted Rust
+`LinuxPlainLaunchProfile::create_declaration` and
+`LinuxPlainLaunchProfile::provision` APIs. The database must already have
+schema11 and guard2. Use an empty question policy (`{"v":1,"nodes":{}}`), one
+non-secret marked Agent and optional Gate/Approval nodes. The selected launcher,
+role, frozen revision, workspace and Linux deployment must agree. This path
+does not provision through the Windows `plain-host` command shown above.
+
+With absolute paths to those existing protected files, start the stdio server:
+
+```text
+acpflow-mcp --profile ABS_PROFILE --plain-agent-host ABS_LINUX_DECLARATION
+```
+
+Clients must negotiate form elicitation before listing or calling marked tools.
+Code, declared questions, secrets, workers, fan-out, loop regions, AutoApprove
+and broader native shapes are refused before durable Start. The profile-only
+entry grants no native host capability; wire requests cannot select a host.
+
+The connection retains its original authenticated session and controller. The
+form broker decides the genuine current approval and then explicitly continues;
+a key replay never acquires another controller or dispatches work again.
+Pending results, approval prompts and final outputs require fresh authorization
+for the actual operation and its workflow scope.
+
+EOF, revocation, interruption and deadline fence the original lifetime without
+durably cancelling the business flow. Closing the connection includes failed
+Start obligations that returned no driver, and visits its incurred owners within
+one shared thirty-second confirmation window. If native or persistence closure
+remains uncertain, the same process stays in cleanup-only custody. A timer does
+not authorize killing the last keeper, publishing success or retrying business.
+Final output still requires authenticated terminal history, native Close,
+Detached and release of original custody. Deployment-specific recovery and
+broader native qualification remain separate requirements.

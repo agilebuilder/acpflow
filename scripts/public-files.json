@@ -429,6 +429,7 @@
     "tests/support/m3_http_recovery_independent.rs",
     "tests/support/m3_linux_l5_independent.rs",
     "tests/support/m3_linux_mcp_observation_independent.rs",
+    "tests/support/m3_linux_mcp_service_consumer.rs",
     "tests/support/m3_linux_native_epoch_g2_independent.rs",
     "tests/support/m3_linux_native_epoch_independent.rs",
     "tests/support/m3_linux_native_independent.rs",
