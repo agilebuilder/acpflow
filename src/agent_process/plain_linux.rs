@@ -170,3 +170,7 @@ pub(super) fn run(nonce: &str, parent: u32) -> Result<()> {
     let _ = monitor.join();
     reaper.terminate()
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/m3_linux_plain_stdio_independent.rs"]
+mod independent_stdio;

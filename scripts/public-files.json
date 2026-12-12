@@ -419,6 +419,7 @@
     "tests/support/m3_http_recovery_independent.rs",
     "tests/support/m3_linux_native_independent.rs",
     "tests/support/m3_linux_native_peer.py",
+    "tests/support/m3_linux_plain_stdio_independent.rs",
     "tests/support/m3_live_owner_independent.rs",
     "tests/support/m3_marked_controller_question_peer.py",
     "tests/support/m3_mcp_question_independent.rs",
