@@ -3436,11 +3436,15 @@ impl Engine {
                 .map_err(|_| Error::Storage)?
                 .clone();
             if let Some(authority) = context.filter(|a| a.questions) {
-                if authority.flow == node.flow_instance_id {
-                    true
-                } else {
-                    #[cfg(windows)]
-                    if let Some(host) = &self.family_agent_host {
+                #[cfg(not(windows))]
+                {
+                    authority.flow == node.flow_instance_id
+                }
+                #[cfg(windows)]
+                {
+                    if authority.flow == node.flow_instance_id {
+                        true
+                    } else if let Some(host) = &self.family_agent_host {
                         let flow = store.flow(&node.flow_instance_id)?;
                         let agent = flow
                             .definition
@@ -3455,10 +3459,6 @@ impl Engine {
                         host.matches_dispatch(&store, &authority, node, agent, &flow.workspace)?;
                         true
                     } else {
-                        false
-                    }
-                    #[cfg(not(windows))]
-                    {
                         false
                     }
                 }
