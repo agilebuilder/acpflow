@@ -227,6 +227,7 @@
     "src/integration/guard2.rs",
     "src/integration/inner_question.rs",
     "src/integration/interaction.rs",
+    "src/integration/linux_plain_continuation_independent.rs",
     "src/integration/linux_plain_engine_independent.rs",
     "src/integration/live.rs",
     "src/integration/marked_owner.rs",
