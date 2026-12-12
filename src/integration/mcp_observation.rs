@@ -4,6 +4,10 @@ use super::facade::{Caller, Integration};
 use crate::{Error, Result};
 use serde_json::Value;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/support/m3_linux_mcp_observation_independent.rs"]
+mod independent;
+
 pub(super) fn marked(api: &Integration, caller: &Caller, operation: &str) -> Result<bool> {
     api.store.consistent_read(|store| {
         caller.check(&store.connection, None)?;
@@ -17,12 +21,12 @@ pub(super) fn marked(api: &Integration, caller: &Caller, operation: &str) -> Res
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) fn completed(_: &Integration, _: &Caller, _: &str) -> Result<Option<Value>> {
     Err(Error::PermissionDenied)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn completed(
     api: &Integration,
     caller: &Caller,
@@ -43,7 +47,7 @@ pub(super) fn completed(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn completed_snapshot(
     api: &Integration,
     caller: &Caller,
@@ -71,7 +75,7 @@ fn completed_snapshot(
 
 /// Caller already holds the operation's read exclusion and a fresh transaction.
 /// This backend check does not acquire locks, format transport data or finalize.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn completed_in_snapshot(
     api: &Integration,
     caller: &Caller,
@@ -128,6 +132,16 @@ fn detached_in_snapshot(
         return Ok(None);
     }
     let flow = store.flow(&view.flow_id)?;
+    #[cfg(target_os = "linux")]
+    if matches!(observation, Observation::Terminal) {
+        // The new carrier's terminal reader is limited to the same qualified
+        // sole-Plain-Agent shape. Existing cleanup-only history may have a
+        // broader purpose; it does not unlock terminal family/worker export.
+        if flow.definition.integration_worker.is_some() {
+            return Err(Error::PermissionDenied);
+        }
+        super::native::matches_plain_shape(&flow.definition)?;
+    }
     if flow
         .definition
         .integration_worker
