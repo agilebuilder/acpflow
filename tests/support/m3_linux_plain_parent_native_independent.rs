@@ -439,7 +439,7 @@ fn independent_linux_plain_real_transport_lease_cancel_revoke_and_retirement() {
             authorize_send(lab, owner);
             let (writer, mut reader) = owner.take_transport(&lab.api, &lab.caller).unwrap();
             tokio::time::timeout(Duration::from_secs(30), async {
-                while !lab.root.join("ready").is_file() {
+                while !std::fs::read(lab.root.join("ready")).is_ok_and(|bytes| bytes == b"park") {
                     tokio::task::yield_now().await;
                 }
             })
