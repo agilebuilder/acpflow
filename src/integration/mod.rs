@@ -44,11 +44,15 @@ pub use native_recovery::{NativeAttachmentState, NativeCleanupState, NativeRecov
 pub(crate) mod plain_code_host_file;
 pub(crate) mod plain_history;
 pub(crate) mod plain_host_file;
+#[cfg(target_os = "linux")]
+pub mod plain_local;
 pub mod plain_metadata;
 pub mod profile;
 pub mod question;
 pub mod question_record;
 pub(crate) mod question_storage;
+#[cfg(target_os = "linux")]
+mod unconfirmed_start;
 pub use question_storage::StoredQuestion;
 pub use question_storage::{QuestionReceipt, QuestionView};
 pub mod replay;

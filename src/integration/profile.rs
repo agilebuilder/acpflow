@@ -68,9 +68,12 @@ impl fmt::Debug for LaunchProfile {
         f.write_str("LaunchProfile([protected data omitted])")
     }
 }
+#[derive(Clone, Copy)]
 enum HostPath<'a> {
     Plain(&'a Path),
     PlainCode(&'a Path),
+    #[cfg(target_os = "linux")]
+    LinuxPlain(&'a Path),
 }
 impl LaunchProfile {
     /// Create exactly one new owner-only directory; never repair existing ACLs.
@@ -227,6 +230,8 @@ impl LaunchProfile {
         let (plain_host, plain_code_host) = match host {
             Some(HostPath::Plain(path)) => (Some(path), None),
             Some(HostPath::PlainCode(path)) => (None, Some(path)),
+            #[cfg(target_os = "linux")]
+            Some(HostPath::LinuxPlain(path)) => (Some(path), None),
             None => (None, None),
         };
         let mixed = plain_code_host
@@ -238,7 +243,16 @@ impl LaunchProfile {
             return Err(Error::Configuration);
         }
         let plain = plain_host
-            .map(super::plain_host_file::PlainHostFile::read)
+            .map(|path| {
+                #[cfg(target_os = "linux")]
+                if matches!(host, Some(HostPath::LinuxPlain(_))) {
+                    return Ok(
+                        super::plain_host_file::StrictLinuxStartDeclaration::read_current(path)?
+                            .into_metadata(),
+                    );
+                }
+                super::plain_host_file::PlainHostFile::read(path)
+            })
             .transpose()?;
         if plain.is_some() && (worker.is_some() || profile != "interactive_v1") {
             return Err(Error::Configuration);
@@ -513,5 +527,78 @@ impl LaunchProfile {
     }
     pub fn worker(&self) -> Option<&Path> {
         self.material.worker.as_deref()
+    }
+}
+
+/// Explicit trusted-local Linux deployment. No transport-selectable host path
+/// and no raw execution-enabled Integration can escape this connector.
+#[cfg(target_os = "linux")]
+pub struct LinuxPlainLaunchProfile {
+    profile: LaunchProfile,
+    declaration: PathBuf,
+}
+#[cfg(target_os = "linux")]
+impl LinuxPlainLaunchProfile {
+    /// The administrator must have delegated the cgroup domain beforehand.
+    /// Capture a new protected declaration; never repair an existing namespace.
+    pub fn create_declaration(
+        path: &Path,
+        database: &Path,
+        node: &str,
+        launcher: &Path,
+        cgroup: &Path,
+    ) -> Result<()> {
+        super::plain_host_file::PlainHostFile::create_linux_execution(
+            path, database, node, launcher, cgroup,
+        )
+    }
+    pub fn provision(
+        path: &Path,
+        database: &Path,
+        registrations: &[Registration<'_>],
+        questions: &super::question::QuestionPolicy,
+        declaration: &Path,
+    ) -> Result<Vec<CatalogEntry>> {
+        LaunchProfile::provision_mode(
+            path,
+            database,
+            registrations,
+            None,
+            "interactive_v1",
+            Some(questions),
+            Some(HostPath::LinuxPlain(declaration)),
+        )
+    }
+    pub fn open(path: &Path, declaration: &Path) -> Result<Self> {
+        let current =
+            super::plain_host_file::StrictLinuxStartDeclaration::read_current(declaration)?;
+        let profile = LaunchProfile::read_profile(path)?;
+        profile.validate_inner(Some(current.metadata()))?;
+        Ok(Self {
+            profile,
+            declaration: declaration.to_owned(),
+        })
+    }
+    pub fn catalog(&self) -> &[CatalogEntry] {
+        self.profile.catalog()
+    }
+    pub fn connect(&self) -> Result<super::plain_local::LinuxPlainSession> {
+        // Fresh asset access completes before the consistent-read transaction.
+        let current =
+            super::plain_host_file::StrictLinuxStartDeclaration::read_current(&self.declaration)?;
+        self.profile.validate_inner(Some(current.metadata()))?;
+        let (integration, caller) = self.profile.connect()?;
+        let host = integration.store.consistent_read(|store| {
+            current
+                .metadata()
+                .validate_catalog(store, self.profile.catalog())?;
+            super::native::PlainAgentHost::linux_selected(store, &current)
+        })?;
+        super::plain_local::LinuxPlainSession::new(
+            integration.with_plain_agent_host(host)?,
+            caller,
+            self.declaration.clone(),
+            self.profile.catalog().to_vec(),
+        )
     }
 }

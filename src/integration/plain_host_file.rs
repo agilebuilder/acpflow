@@ -32,6 +32,23 @@ pub(crate) struct PlainHostFile {
     linux_qualification: bool,
 }
 
+/// Strict current deployment, distinct from metadata-only old-origin recovery.
+/// No caller-supplied map/Boolean or recovery selection constructs this type.
+#[cfg(target_os = "linux")]
+pub(in crate::integration) struct StrictLinuxStartDeclaration(PlainHostFile);
+#[cfg(target_os = "linux")]
+impl StrictLinuxStartDeclaration {
+    pub(in crate::integration) fn read_current(path: &Path) -> Result<Self> {
+        Ok(Self(PlainHostFile::read_local(path, true)?))
+    }
+    pub(in crate::integration) fn metadata(&self) -> &PlainHostFile {
+        &self.0
+    }
+    pub(in crate::integration) fn into_metadata(self) -> PlainHostFile {
+        self.0
+    }
+}
+
 pub(super) fn verify_asset(asset: &Asset) -> Result<()> {
     #[cfg(windows)]
     {
@@ -248,6 +265,27 @@ impl PlainHostFile {
             Ok(Deployment::WindowsJob {
                 launcher: capture_asset(launcher)?,
             })
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::integration) fn create_linux_execution(
+        path: &Path,
+        database: &Path,
+        node: &str,
+        launcher: &Path,
+        cgroup_root: &Path,
+    ) -> Result<()> {
+        if !crate::definition::identifier(node) {
+            return Err(Error::Configuration);
+        }
+        Self::create_declared(path, database, node, || {
+            let deployment = Deployment::LinuxCgroup {
+                launcher: capture_asset(launcher)?,
+                cgroup_root: cgroup_root.to_str().ok_or(Error::Configuration)?.into(),
+            };
+            deployment.validate_local()?;
+            Ok(deployment)
         })
     }
 

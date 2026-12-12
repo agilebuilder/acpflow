@@ -1,0 +1,179 @@
+//! Explicit trusted-local Linux consumer. Wire clients cannot select a host,
+//! extract an execution-enabled Integration, or create an unregistered driver.
+use super::{
+    facade::{Caller, Integration, OperationSnapshot, OperationView},
+    interaction::DecisionResult,
+    marked_owner::Owner,
+    native_actor::{Attached, NativeController},
+    plain_host_file::StrictLinuxStartDeclaration,
+    profile::CatalogEntry,
+    request::{Command, Request},
+};
+use crate::{Error, Result, engine::Outcome};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+pub struct LinuxPlainSession {
+    api: Arc<Mutex<Integration>>,
+    caller: Arc<Caller>,
+    declaration: PathBuf,
+    catalog: Vec<CatalogEntry>,
+}
+/// Replay contains metadata only; it never creates another initial producer.
+pub enum LinuxPlainStart {
+    Replay(OperationView),
+    Accepted {
+        view: OperationView,
+        controller: LinuxPlainController,
+    },
+}
+pub struct LinuxPlainController {
+    native: NativeController,
+    caller: Arc<Caller>,
+    operation: String,
+    owner: Arc<Owner>,
+}
+impl LinuxPlainSession {
+    pub(super) fn new(
+        api: Integration,
+        caller: Caller,
+        declaration: PathBuf,
+        catalog: Vec<CatalogEntry>,
+    ) -> Result<Self> {
+        if catalog.is_empty() {
+            return Err(Error::Configuration);
+        }
+        Ok(Self {
+            api: Arc::new(Mutex::new(api)),
+            caller: Arc::new(caller),
+            declaration,
+            catalog,
+        })
+    }
+    pub fn snapshot(&self, operation: &str) -> Result<OperationSnapshot> {
+        self.api
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .snapshot(&self.caller, operation)
+    }
+    /// The whole durable Start→original Owner prefix is synchronous. No await,
+    /// response publication or external producer closure can split custody.
+    pub fn start(&mut self, request: &Request) -> Result<LinuxPlainStart> {
+        let Command::Start {
+            workflow, revision, ..
+        } = request.command()
+        else {
+            return Err(Error::Transition);
+        };
+        if !self
+            .catalog
+            .iter()
+            .any(|entry| entry.workflow == *workflow && entry.revision == *revision)
+        {
+            return Err(Error::PermissionDenied);
+        }
+        if super::unconfirmed_start::blocked(&self.caller) {
+            return Err(Error::Busy);
+        }
+        let current = StrictLinuxStartDeclaration::read_current(&self.declaration)?;
+        let original = self.api.clone();
+        let mut api = original.lock().map_err(|_| Error::Storage)?;
+        api.store.consistent_read(|store| {
+            current.metadata().validate_catalog(store, &self.catalog)?;
+            let bundle = super::facade::Bundle::read(&store.connection, workflow, revision)?;
+            if bundle.profile != "interactive_v1"
+                || bundle.definition.plain_agent_custody.is_none()
+                || bundle.definition.integration_worker.is_some()
+            {
+                return Err(Error::PermissionDenied);
+            }
+            Ok(())
+        })?;
+        let (view, owner) = api.start_local_owned(&self.caller, request, &original)?;
+        let Some(owner) = owner else {
+            return Ok(LinuxPlainStart::Replay(view));
+        };
+        let attached = match Attached::new_initial(owner.clone()) {
+            Ok(attached) => attached,
+            Err(error) => {
+                owner.request_stop();
+                return Err(error);
+            }
+        };
+        let operation = owner.control().authority.operation.clone();
+        Ok(LinuxPlainStart::Accepted {
+            view,
+            controller: LinuxPlainController {
+                native: attached.controller(),
+                caller: self.caller.clone(),
+                operation,
+                owner,
+            },
+        })
+    }
+    /// Continue only incurred original cleanup for this exact session Arc.
+    /// This remains available after a dropped response/controller; no new start.
+    pub async fn close(&self) -> Result<()> {
+        let mut failed = false;
+        let prefixes = super::unconfirmed_start::incurred(&self.caller);
+        for prefix in &prefixes {
+            if prefix.prepare_cleanup().is_err() {
+                failed = true;
+            }
+        }
+        // Do not retry a newly failed cleanup in the same call: each actual
+        // Owner is enumerated once, after prefix preparation has finished.
+        for owner in super::marked_owner::incurred(&self.caller) {
+            if owner.close_once().await.is_err() {
+                failed = true;
+            }
+        }
+        for prefix in prefixes {
+            if prefix.confirm_cleanup().is_err() {
+                failed = true;
+            }
+        }
+        if failed { Err(Error::Busy) } else { Ok(()) }
+    }
+}
+impl Drop for LinuxPlainSession {
+    fn drop(&mut self) {
+        for prefix in super::unconfirmed_start::incurred(&self.caller) {
+            prefix.fence();
+        }
+        for owner in super::marked_owner::incurred(&self.caller) {
+            owner.request_stop();
+        }
+    }
+}
+impl LinuxPlainController {
+    pub fn operation(&self) -> &str {
+        &self.operation
+    }
+    pub fn epoch(&self) -> u64 {
+        self.native.epoch()
+    }
+    /// Exactly one explicit initial drive. Inspection, replay and decisions
+    /// never invoke this path, nor can an acquired Paused controller use it.
+    pub async fn drive_initial(&self) -> Result<Outcome> {
+        self.native.drive_initial(&self.caller).await
+    }
+    pub fn decide(&self, request: &Request) -> Result<DecisionResult> {
+        self.native.decide(&self.caller, request)
+    }
+    pub async fn continue_operation(&self, request: &Request) -> Result<Outcome> {
+        self.native.continue_operation(&self.caller, request).await
+    }
+
+    pub fn cancel(&self, request: &Request) -> Result<OperationView> {
+        self.native.cancel(&self.caller, request)
+    }
+    pub async fn close(&self) -> Result<()> {
+        self.owner.close_once().await
+    }
+    pub fn released(&self) -> bool {
+        self.native.released()
+    }
+}

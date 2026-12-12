@@ -246,6 +246,17 @@ pub struct Controller {
     family_setup: Option<Arc<super::family_setup::FamilySetup>>,
 }
 impl Controller {
+    #[cfg(target_os = "linux")]
+    pub(in crate::integration) fn assert_never_driven_prefix(&self) -> Result<()> {
+        let binding = self.engine.lock().map_err(|_| Error::Storage)?;
+        if self.started
+            || binding.engine.is_some()
+            || binding.phase != super::control::DrivePhase::Ready
+        {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(())
+    }
     #[cfg(any(windows, target_os = "linux"))]
     pub(in crate::integration) fn family_owner_capability(
         &self,
@@ -544,6 +555,10 @@ pub struct StartReceipt {
     pub view: OperationView,
     pub controller: Option<Controller>,
 }
+enum StartRetention {
+    Known,
+    Failed,
+}
 
 /// Trusted local setup. Possession of a Store in the same process is an owner
 /// API, not a sandbox against a malicious Rust embedder or same-OS owner.
@@ -750,6 +765,11 @@ impl Integration {
         Ok(self)
     }
     pub(crate) fn plain_mcp_supported(&self, bundle: &Bundle) -> Result<bool> {
+        // Local Linux Start is a distinct retained consumer. Its host does not
+        // qualify MCP's Windows-only producer/publication path after Start.
+        if !cfg!(windows) {
+            return Ok(false);
+        }
         if bundle.profile != "interactive_v1"
             || bundle.definition.plain_agent_custody.is_none()
             || bundle.definition.integration_worker.is_some()
@@ -1217,6 +1237,67 @@ impl Integration {
         request: &Request,
         conversation: Option<&super::conversation::Conversation>,
     ) -> Result<StartReceipt> {
+        self.start_common_retained(caller, request, conversation, None)
+    }
+    /// Private local admission: preserve the original Controller before every
+    /// fallible post-create cleanup/read. Replay supplies no new producer.
+    #[cfg(target_os = "linux")]
+    pub(super) fn start_local_owned(
+        &mut self,
+        caller: &Arc<Caller>,
+        request: &Request,
+        original: &Arc<Mutex<Integration>>,
+    ) -> Result<(OperationView, Option<Arc<super::marked_owner::Owner>>)> {
+        let mut held = None;
+        let result = {
+            let mut retain =
+                |controller: Controller, disposition: StartRetention, store: &mut Store| {
+                    if matches!(disposition, StartRetention::Failed) {
+                        super::unconfirmed_start::retain_failed(
+                            controller,
+                            caller.clone(),
+                            original.clone(),
+                            store,
+                        );
+                        return Ok(());
+                    }
+                    let operation = controller.control().authority.operation.clone();
+                    match super::marked_owner::Owner::register(controller, caller.clone()) {
+                        Ok(owner) => {
+                            held = Some(owner);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            // Registration conservatively retains collisions. Only
+                            // this actual operation's incurred entries are fenced.
+                            for owner in super::marked_owner::incurred(caller) {
+                                if owner.control().authority.operation == operation {
+                                    owner.request_stop();
+                                }
+                            }
+                            Err(error)
+                        }
+                    }
+                };
+            self.start_common_retained(caller, request, None, Some(&mut retain))
+        };
+        match result {
+            Ok(receipt) => Ok((receipt.view, held)),
+            Err(error) => {
+                if let Some(owner) = &held {
+                    owner.request_stop();
+                }
+                Err(error)
+            }
+        }
+    }
+    fn start_common_retained(
+        &mut self,
+        caller: &Caller,
+        request: &Request,
+        conversation: Option<&super::conversation::Conversation>,
+        retainer: Option<&mut dyn FnMut(Controller, StartRetention, &mut Store) -> Result<()>>,
+    ) -> Result<StartReceipt> {
         let Command::Start {
             workflow,
             revision,
@@ -1291,6 +1372,64 @@ impl Integration {
                 .ok_or(Error::Corrupt)?,
             &admission,
         );
+        if let Some(retain) = retainer {
+            // Keep failed creation in the original no-producer prefix, distinct
+            // from an admitted Owner. Readback never mints a fresh producer.
+            let controller = Controller {
+                authority,
+                path: self.store.database_path().to_owned(),
+                engine: Arc::default(),
+                started: false,
+                #[cfg(windows)]
+                worker_pin,
+                native_host,
+                plain_host: if bundle.definition.plain_agent_custody.is_some() {
+                    self.plain_host.clone()
+                } else {
+                    None
+                },
+                family_setup: if bundle.definition.integration_worker.as_ref().is_some_and(
+                    |worker| worker.mode == crate::code::integration_worker::FAMILY_MODE,
+                ) {
+                    self.family_host.clone()
+                } else {
+                    None
+                },
+            };
+            let disposition = if outcome.is_ok() {
+                StartRetention::Known
+            } else {
+                StartRetention::Failed
+            };
+            let retained = retain(controller, disposition, &mut self.store);
+            let cleared = self
+                .store
+                .integration_context
+                .lock()
+                .map_err(|_| Error::Storage)
+                .map(|mut context| {
+                    context.take();
+                });
+            retained?;
+            cleared?;
+            match outcome {
+                Ok(_) => {}
+                Err(Error::Conflict) => {
+                    return self
+                        .replay(caller, idempotency_key, &fingerprint)?
+                        .map(|view| StartReceipt {
+                            view,
+                            controller: None,
+                        })
+                        .ok_or(Error::Conflict);
+                }
+                Err(error) => return Err(error),
+            }
+            return Ok(StartReceipt {
+                view: self.inspect(caller, &operation)?,
+                controller: None,
+            });
+        }
         self.store
             .integration_context
             .lock()

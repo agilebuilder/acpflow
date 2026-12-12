@@ -240,6 +240,41 @@ pub(crate) struct PlainAgentHost {
         Option<std::collections::BTreeMap<String, crate::agent_process::plain_model::Deployment>>,
 }
 impl PlainAgentHost {
+    #[cfg(target_os = "linux")]
+    pub(in crate::integration) fn linux_selected(
+        store: &crate::store::Store,
+        current: &super::plain_host_file::StrictLinuxStartDeclaration,
+    ) -> Result<Self> {
+        // read_current completed real current executable preflight outside SQL.
+        // This constructor cannot accept the metadata-only recovery type.
+        let expected = current.metadata().qualification_selection(store)?.clone();
+        if expected.len() != 1 {
+            return Err(Error::PermissionDenied);
+        }
+        for deployment in expected.values() {
+            if !matches!(
+                deployment,
+                crate::agent_process::plain_model::Deployment::LinuxCgroup { .. }
+            ) {
+                return Err(Error::PermissionDenied);
+            }
+            deployment.validate_local()?;
+        }
+        let host = Self {
+            database: dunce::canonicalize(store.database_path())
+                .map_err(|_| Error::Configuration)?,
+            installation: crate::store::sql(store.connection.query_row(
+                "SELECT installation_id FROM integration_installation WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            ))?,
+            expected: Some(expected),
+            worker: None,
+            linux_qualification: true,
+        };
+        host.matches_store(store)?;
+        Ok(host)
+    }
     #[cfg(all(test, windows))]
     pub(crate) fn windows_checkpoint(database: &Path) -> Result<Self> {
         let api = super::facade::Integration::open(database)?;
