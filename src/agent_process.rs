@@ -23,6 +23,8 @@ mod linux_control;
 pub(crate) mod linux_fs;
 #[cfg(all(target_os = "linux", feature = "integration"))]
 mod plain_linux;
+#[cfg(all(target_os = "linux", feature = "integration"))]
+pub(crate) mod plain_linux_asset;
 #[cfg(target_os = "linux")]
 pub use linux_control::Control;
 pub mod journal;

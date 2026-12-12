@@ -145,6 +145,7 @@
     "src/agent_process/plain_custody.rs",
     "src/agent_process/plain_lifecycle.rs",
     "src/agent_process/plain_linux.rs",
+    "src/agent_process/plain_linux_asset.rs",
     "src/agent_process/plain_model.rs",
     "src/agent_process/plain_protocol.rs",
     "src/agent_process/plain_session.rs",
