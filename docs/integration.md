@@ -236,3 +236,18 @@ Linux families without an owning retainer; narrow Plain HTTP/ACP/MCP paths keep
 their existing shape restrictions. This does not enable a new wire family mode,
 Linux loop admission or Mac native support. Mac native lifecycle and the loop
 negative-tail qualification remain deferred to M3b, without a passing claim.
+
+
+The Linux mixed-family native evidence covers an optimized build with
+`CARGO_PROFILE_RELEASE_OPT_LEVEL=3`, `CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true`,
+`CARGO_PROFILE_RELEASE_PANIC=unwind` and `CARGO_PROFILE_RELEASE_DEBUG=0`.
+Use these settings for the application and matching helper builds with
+`cargo build --release`. An unoptimized qualification timed out; its cause is
+unresolved and this evidence does not qualify debug native execution. Portable
+compilation/tests do not extend that native qualification.
+
+Cancellation can retire the original response before final usage arrives. Keep
+missing usage explicitly unknown; it is neither zero token consumption nor zero
+cost. The public cancellation receipt does not promise a private test-peer ACK.
+Still await the original managed cleanup; cancellation or terminal database rows
+alone do not establish native retirement.
