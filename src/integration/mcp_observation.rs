@@ -134,13 +134,16 @@ fn detached_in_snapshot(
     let flow = store.flow(&view.flow_id)?;
     #[cfg(target_os = "linux")]
     if matches!(observation, Observation::Terminal) {
-        // The new carrier's terminal reader is limited to the same qualified
-        // sole-Plain-Agent shape. Existing cleanup-only history may have a
-        // broader purpose; it does not unlock terminal family/worker export.
-        if flow.definition.integration_worker.is_some() {
-            return Err(Error::PermissionDenied);
+        // Route only the exact Linux family mode to the complete family
+        // verifier below. Other worker modes remain denied on this platform;
+        // the existing sole-Plain-Agent path keeps its original shape check.
+        match flow.definition.integration_worker.as_ref() {
+            Some(worker) if worker.mode == crate::code::integration_worker::LINUX_FAMILY_MODE => {}
+            Some(_) => return Err(Error::PermissionDenied),
+            None => {
+                super::native::matches_plain_shape(&flow.definition)?;
+            }
         }
-        super::native::matches_plain_shape(&flow.definition)?;
     }
     if flow
         .definition
