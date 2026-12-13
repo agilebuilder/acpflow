@@ -10,6 +10,12 @@ pub(super) struct OwnedFamily {
     tasks: TaskTracker,
 }
 impl OwnedFamily {
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    pub(super) fn closed_empty(&self) -> Result<bool> {
+        Ok(*self.stopped.lock().map_err(|_| Error::Storage)?
+            && self.tasks.is_closed()
+            && self.tasks.is_empty())
+    }
     pub(super) fn spawn<T: Send + 'static>(
         &self,
         coordinator: &mut JoinSet<T>,

@@ -157,6 +157,10 @@ impl Quiesced {
 struct Body {
     #[cfg(target_os = "linux")]
     initial_family: Option<super::family_unadmitted::InitialWitness>,
+    #[cfg(target_os = "linux")]
+    family_origin: Option<Arc<super::family_unadmitted::OriginalFamilyUnadmitted>>,
+    #[cfg(target_os = "linux")]
+    family_cleanup: Option<super::cleanup::unadmitted_family::Source>,
     #[cfg(any(windows, target_os = "linux"))]
     worker_pin: Option<Arc<super::mixed_worker::PinnedWorker>>,
     held: Option<Controller>,
@@ -250,6 +254,10 @@ impl Owner {
             body: AsyncMutex::new(Body {
                 #[cfg(target_os = "linux")]
                 initial_family,
+                #[cfg(target_os = "linux")]
+                family_origin: None,
+                #[cfg(target_os = "linux")]
+                family_cleanup: None,
                 #[cfg(any(windows, target_os = "linux"))]
                 worker_pin,
                 held: Some(controller),
@@ -424,8 +432,13 @@ impl Owner {
     pub(crate) async fn close_once(self: &Arc<Self>) -> Result<()> {
         let previous_failure = self.cleanup_failed.load(Ordering::Acquire);
         self.request_stop();
-        if self.close_unadmitted().await? {
-            return Ok(());
+        match self.close_unadmitted().await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                self.cleanup_failed.store(true, Ordering::Release);
+                return Err(error);
+            }
         }
         if previous_failure && !self.released() {
             self.confirm_cleanup().await?;
@@ -450,6 +463,15 @@ impl Owner {
             || self.control.authority.live.load(Ordering::Acquire)
         {
             return Err(Error::PermissionDenied);
+        }
+        #[cfg(target_os = "linux")]
+        if body.family_origin.is_some()
+            || body
+                .held
+                .as_ref()
+                .is_some_and(|held| held.family_owner_capability().is_some())
+        {
+            return self.close_unadmitted_family(&mut body).await;
         }
         // No task has been admitted under these same admission locks. A
         // prepared Engine is nevertheless retained and actually stopped.
@@ -505,6 +527,58 @@ impl Owner {
         #[cfg(target_os = "linux")]
         body.initial_family.take();
         body.unadmitted_cleanup.take();
+        let mut all = registry().lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entries) = all.get_mut(&self.key) {
+            entries.retain(|owner| !Arc::ptr_eq(owner, self));
+            if entries.is_empty() {
+                all.remove(&self.key);
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn close_unadmitted_family(self: &Arc<Self>, body: &mut Body) -> Result<bool> {
+        // The outer method still holds BOTH original admission mutexes and has
+        // checked no producer/cleanup task was admitted. The positive original
+        // witness, not those empty slots, is the issuer below.
+        if body.family_origin.is_none() {
+            let Body {
+                initial_family,
+                held,
+                engine,
+                ..
+            } = body;
+            let original = super::family_unadmitted::OriginalFamilyUnadmitted::seal(
+                initial_family,
+                held.as_ref().ok_or(Error::Busy)?,
+                &self.caller,
+                &self.entry,
+                engine.as_ref(),
+            )
+            .await?;
+            // Strong custody precedes even a fallible open of the Q writer.
+            body.family_origin = Some(original);
+        }
+        if body.family_cleanup.is_none() {
+            let original = body.family_origin.as_ref().ok_or(Error::Busy)?.clone();
+            let store = self.control.store()?;
+            body.family_cleanup = Some(super::cleanup::unadmitted_family::Source::new(
+                original, store,
+            ));
+        }
+        body.family_cleanup.as_mut().ok_or(Error::Busy)?.advance()?;
+        // advance returns success ONLY after actual joins and confirmed typed D.
+        // Drop every independent strong pin/proof/Engine reference before the
+        // release publication; retained released handles must not own the image.
+        body.family_cleanup.take();
+        body.family_origin.take();
+        body.initial_family.take();
+        body.held.take();
+        body.fence.take();
+        body.engine.take();
+        body.worker_pin.take();
+        self.released.store(true, Ordering::Release);
         let mut all = registry().lock().unwrap_or_else(|error| error.into_inner());
         if let Some(entries) = all.get_mut(&self.key) {
             entries.retain(|owner| !Arc::ptr_eq(owner, self));

@@ -8,7 +8,7 @@ use crate::integration::{
 };
 #[path = "authorized_quiescing.rs"]
 pub(in crate::integration) mod quiescing;
-#[cfg(all(test, windows, feature = "test-hooks"))]
+#[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
 pub(crate) use quiescing::{
     TestFault as QuiescingFault, set_test_fault as quiescing_fault,
     set_test_fault_for as quiescing_fault_for,

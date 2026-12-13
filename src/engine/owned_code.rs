@@ -14,6 +14,13 @@ impl OwnedCode {
     pub(super) fn stopped(&self) -> bool {
         self.stop.is_cancelled()
     }
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    pub(super) fn closed_empty(&self) -> Result<bool> {
+        Ok(*self.stopped.lock().map_err(|_| Error::Storage)?
+            && self.stop.is_cancelled()
+            && self.joins.is_closed()
+            && self.joins.is_empty())
+    }
 
     pub(super) async fn run<T: Send + 'static>(
         &self,

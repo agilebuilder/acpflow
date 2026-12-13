@@ -1229,6 +1229,26 @@ impl Engine {
         let joined = self.join_owned_execution().await;
         admission.and(joined)
     }
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    pub(crate) fn check_unadmitted_joined(
+        &self,
+        authority: &Arc<crate::integration::guard::Authority>,
+        path: &Path,
+    ) -> Result<()> {
+        self.check_integration_owner(authority, path)?;
+        if !self.owned_code.closed_empty()?
+            || !self.owned_family.closed_empty()?
+            || !self.active.lock().map_err(|_| Error::Storage)?.is_empty()
+            || !self
+                .host_tasks
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .is_empty()
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
     #[cfg(feature = "integration")]
     async fn join_owned_execution(&self) -> Result<()> {
         let (joined, family) = tokio::join!(

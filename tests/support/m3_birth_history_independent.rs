@@ -17,6 +17,8 @@ fn replay() -> Replay<'static> {
         terminal: false,
         intervals: Vec::new(),
         last_seq: 0,
+        unadmitted_pending: None,
+        unadmitted_marker: None,
     }
 }
 fn control(seq: i64, kind: &str, id: &str, payload: Value) -> Event {

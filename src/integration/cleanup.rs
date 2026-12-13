@@ -7,6 +7,8 @@ mod code_recovery;
 #[cfg(any(windows, target_os = "linux"))]
 pub(in crate::integration) use code_recovery::unconfirmed as unconfirmed_code;
 pub(crate) mod family_lease;
+#[cfg(target_os = "linux")]
+pub(in crate::integration) mod unadmitted_family;
 // Staged private constructor: removed when the full cold coordinator consumes it.
 // Keep this an expectation so wiring the module forces removal of the marker.
 #[cfg_attr(
@@ -31,9 +33,9 @@ use crate::{
     event::{self, Event, NewEvent},
     store::{Store, sql},
 };
-#[cfg(all(test, windows, feature = "test-hooks"))]
+#[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
 pub(crate) use detached::commit_fault_for as detach_commit_fault_for;
-#[cfg(all(test, windows, feature = "test-hooks"))]
+#[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
 pub(crate) use detached::{CommitFault as DetachCommitFault, commit_fault as detach_commit_fault};
 pub(super) use detached::{finish_stopped_driver, resume_stopped_driver, retain_detach_owner};
 use rusqlite::{

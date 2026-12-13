@@ -73,6 +73,22 @@ pub(crate) fn request_stop_retained(
     }
     PlainOwner::request_stop_retained(authority)
 }
+/// An additional negative predicate for original no-producer custody. It must
+/// always be combined with that positive generative witness and actual joins.
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_no_retained(
+    authority: &Arc<crate::integration::guard::Authority>,
+) -> Result<()> {
+    if registry()
+        .lock()
+        .map_err(|_| Error::Storage)?
+        .values()
+        .any(|context| Arc::ptr_eq(&context.write_fence.authority, authority))
+    {
+        return Err(Error::Busy);
+    }
+    PlainOwner::ensure_no_retained(authority)
+}
 impl Context {
     pub(crate) fn publish_spawn(&self, sink: &EventSink) -> Result<()> {
         let mut observations = self.observations.lock().map_err(|_| Error::Storage)?;

@@ -20,6 +20,8 @@ enum Policy {
     Marked(Arc<crate::integration::native::PlainAgentHost>),
     #[cfg(any(windows, target_os = "linux"))]
     Family(Arc<crate::integration::family_setup::FamilySetup>),
+    #[cfg(target_os = "linux")]
+    FamilyUnadmitted(Arc<crate::integration::family_unadmitted::OriginalFamilyUnadmitted>),
 }
 impl Policy {
     fn validate(&self, store: &Store, authority: &Authority, ids: &[String]) -> Result<()> {
@@ -40,6 +42,8 @@ impl Policy {
                 }
                 host.matches_family(store, authority, ids)
             }
+            #[cfg(target_os = "linux")]
+            Self::FamilyUnadmitted(original) => original.matches(store, authority, ids).map(|_| ()),
         }
     }
 }
@@ -71,7 +75,7 @@ pub(crate) fn set_test_fault(fault: TestFault) {
         *slot.borrow_mut() = Some((None, fault));
     });
 }
-#[cfg(all(test, windows, feature = "test-hooks"))]
+#[cfg(all(test, any(windows, target_os = "linux"), feature = "test-hooks"))]
 pub(crate) fn set_test_fault_for(operation: &str, fault: TestFault) {
     FAULT.with(|slot| {
         assert!(slot.borrow().is_none());
@@ -125,6 +129,48 @@ fn expected_after(before: &Snapshot, event: &Event) -> Result<Snapshot> {
 }
 
 impl Progress {
+    #[cfg(target_os = "linux")]
+    pub(in crate::integration) fn family_unadmitted(
+        original: Arc<crate::integration::family_unadmitted::OriginalFamilyUnadmitted>,
+    ) -> Self {
+        Self {
+            policy: Policy::FamilyUnadmitted(original),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::integration) fn seal_family_unadmitted(
+        &self,
+        store: &Store,
+        authority: &Arc<Authority>,
+        original: &Arc<crate::integration::family_unadmitted::OriginalFamilyUnadmitted>,
+    ) -> Result<UnadmittedFamilyComplete> {
+        let Policy::FamilyUnadmitted(owned) = &self.policy else {
+            return Err(Error::PermissionDenied);
+        };
+        let attempt = self.attempt.as_ref().ok_or(Error::Busy)?;
+        let lease = self.lease.as_ref().ok_or(Error::Busy)?;
+        if !Arc::ptr_eq(owned, original) || !self.confirmed || !attempt.known_commit {
+            return Err(Error::PermissionDenied);
+        }
+        lease.check_resources(store, authority)?;
+        store.consistent_read(|store| {
+            let prefix = original.matches(store, authority, lease.ids())?;
+            if prefix.stage != crate::integration::family_unadmitted_history::Stage::Quiescing
+                || prefix.q.as_ref().map(event::encode).transpose()?
+                    != Some(event::encode(&attempt.event)?)
+            {
+                return Err(Error::PermissionDenied);
+            }
+            attempt.rows.verify(&store.connection)?;
+            Ok(UnadmittedFamilyComplete {
+                original: original.clone(),
+                lease: lease.clone(),
+                q: attempt.event.clone(),
+            })
+        })
+    }
     #[cfg(any(windows, target_os = "linux"))]
     pub(in crate::integration) fn family(
         host: Arc<crate::integration::family_setup::FamilySetup>,
@@ -322,5 +368,78 @@ impl Progress {
             return Err(Error::Busy);
         }
         Ok(())
+    }
+}
+
+/// Actual original scope + confirmed exact Q + original family locks. This is
+/// neither Clone/Deserialize nor constructed from the persisted marker.
+#[cfg(target_os = "linux")]
+pub(in crate::integration) struct UnadmittedFamilyComplete {
+    original: Arc<crate::integration::family_unadmitted::OriginalFamilyUnadmitted>,
+    lease: Arc<FamilyLease>,
+    q: Event,
+}
+#[cfg(target_os = "linux")]
+impl UnadmittedFamilyComplete {
+    pub(in crate::integration) fn lease(&self) -> &Arc<FamilyLease> {
+        &self.lease
+    }
+    pub(in crate::integration) fn authority(&self) -> &Arc<Authority> {
+        self.original.authority()
+    }
+    pub(in crate::integration) fn validate(
+        &self,
+        store: &Store,
+        authority: &Authority,
+    ) -> Result<crate::integration::family_unadmitted_history::Prefix> {
+        let prefix = self.original.matches(store, authority, self.lease.ids())?;
+        if prefix.q.as_ref().map(event::encode).transpose()? != Some(event::encode(&self.q)?) {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(prefix)
+    }
+    pub(in crate::integration) fn marker(&self, store: &Store) -> Result<NewEvent> {
+        let prefix = self.validate(store, self.authority())?;
+        if prefix.stage != crate::integration::family_unadmitted_history::Stage::Quiescing {
+            return Err(Error::PermissionDenied);
+        }
+        let worker = prefix
+            .flow
+            .definition
+            .integration_worker
+            .as_ref()
+            .ok_or(Error::Corrupt)?;
+        let binding = event::digest(
+            event::canonical_encode(&("linux-family-worker-binding/v1", worker))?.as_bytes(),
+        );
+        let record = crate::integration::family_unadmitted_record::Record {
+            version: 1,
+            domain: "linux-family-unadmitted/v1".into(),
+            origin_id: self.original.origin_id().into(),
+            installation_id: prefix.installation,
+            operation_id: prefix.operation,
+            flow_id: prefix.flow.id.clone(),
+            workflow_id: prefix.workflow,
+            revision: prefix.revision,
+            principal_id: prefix.principal,
+            session_id: prefix.session,
+            controller_epoch: 1,
+            admission_event_id: prefix.admission.event_id,
+            admission_seq: prefix.admission.seq,
+            admission_hash: prefix.admission.hash,
+            q_event_id: self.q.event_id.clone(),
+            q_seq: self.q.seq,
+            q_hash: self.q.hash.clone(),
+            worker_binding_sha256: binding,
+        };
+        let new = NewEvent {
+            event_id: format!("{}:unadmitted-family:1", prefix.flow.id),
+            flow_instance_id: prefix.flow.id,
+            node_instance_id: None,
+            kind: crate::integration::family_unadmitted_record::KIND.into(),
+            payload: serde_json::to_value(record).map_err(|_| Error::Corrupt)?,
+        };
+        crate::integration::family_unadmitted_record::validate_new_event(&new)?;
+        Ok(new)
     }
 }

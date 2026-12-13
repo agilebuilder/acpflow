@@ -183,6 +183,29 @@ pub(crate) fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
 }
 /// Authenticate persisted machine evidence within the caller's existing SQL
 /// snapshot. Kept separate from Agent replay to avoid recursive verification.
+/// Pure global hash-chain replay. No admission, question, Agent journal or
+/// controller-history replay is called here, so historical control readers can
+/// authenticate their existing snapshot without recursively re-entering them.
+pub(crate) fn verified_event_chain(connection: &Connection) -> Result<Vec<Event>> {
+    let mut event_query = sql(connection.prepare(&format!(
+        "SELECT {EVENT_COLUMNS} FROM event_log ORDER BY seq"
+    )))?;
+    let events = sql(event_query.query_map([], event_row))?
+        .collect::<rusqlite::Result<Vec<Event>>>()
+        .map_err(|_| Error::Corrupt)?;
+    let mut previous = event::GENESIS.to_owned();
+    for (index, event) in events.iter().enumerate() {
+        if event.seq != index as i64 + 1
+            || event.prev_hash != previous
+            || event.calculate_hash()? != event.hash
+        {
+            return Err(Error::Corrupt);
+        }
+        previous = event.hash.clone();
+    }
+    Ok(events)
+}
+
 pub(crate) fn verified_events(connection: &Connection, version: i32) -> Result<Vec<Event>> {
     if !(1..=MAX_SCHEMA_VERSION).contains(&version)
         || sql(connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0)))? != version
@@ -204,22 +227,7 @@ pub(crate) fn verified_events(connection: &Connection, version: i32) -> Result<V
             return Err(Error::Corrupt);
         }
     }
-    let mut event_query = sql(connection.prepare(&format!(
-        "SELECT {EVENT_COLUMNS} FROM event_log ORDER BY seq"
-    )))?;
-    let events = sql(event_query.query_map([], event_row))?
-        .collect::<rusqlite::Result<Vec<Event>>>()
-        .map_err(|_| Error::Corrupt)?;
-    let mut previous = event::GENESIS.to_owned();
-    for (index, event) in events.iter().enumerate() {
-        if event.seq != index as i64 + 1
-            || event.prev_hash != previous
-            || event.calculate_hash()? != event.hash
-        {
-            return Err(Error::Corrupt);
-        }
-        previous = event.hash.clone();
-    }
+    let events = verified_event_chain(connection)?;
     let mut stmt =
         sql(connection.prepare("SELECT id,last_event_seq,last_event_hash FROM flow_instances"))?;
     let anchors = sql(stmt.query_map([], |r| {
@@ -575,6 +583,11 @@ pub(crate) fn prepare_uncommitted(
             "principal_id",
             "session_id",
         ],
+        #[cfg(feature = "integration")]
+        crate::integration::family_unadmitted_record::KIND => {
+            crate::integration::family_unadmitted_record::validate_new_event(new)?;
+            crate::integration::family_unadmitted_record::CONTROL_KEYS
+        }
         #[cfg(feature = "integration")]
         "IntegrationDriverDetached" | "IntegrationDriverQuiescing" => {
             &["version", "operation_id", "controller_epoch", "reason"]

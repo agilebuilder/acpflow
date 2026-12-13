@@ -845,6 +845,18 @@ impl PlainOwner {
         }
         failure.map_or(Ok(()), Err)
     }
+    /// Negative guard only; empty bookkeeping is never a native or D proof.
+    pub(crate) fn ensure_no_retained(authority: &Arc<Authority>) -> Result<()> {
+        if registry()
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .values()
+            .any(|core| Arc::ptr_eq(&core.authority, authority))
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
     pub(crate) async fn wait_helper(&self) -> Result<()> {
         loop {
             let exited = {

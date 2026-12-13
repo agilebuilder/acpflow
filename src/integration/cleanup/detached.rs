@@ -245,6 +245,19 @@ pub(super) fn prepare(
         None,
         entries.last(),
     )?);
+    commit_entries(store, authority, ids, tx, entries, pins, retained)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_entries(
+    store: &Store,
+    authority: &Authority,
+    ids: &[String],
+    tx: Transaction<'_>,
+    entries: Vec<Event>,
+    pins: Vec<String>,
+    retained: &mut Option<FinalReceipt>,
+) -> Result<()> {
     let mut changes = Vec::new();
     let mut anchors = BTreeMap::<String, Vec<Cell>>::new();
     for entry in &entries {
@@ -342,6 +355,107 @@ pub(super) fn prepare(
     }
     Ok(())
 }
+
+/// A different live issuer; it does not weaken closed_snapshot or accept a
+/// record/Boolean as a NoCode/native/joined-family completion proof.
+#[cfg(target_os = "linux")]
+pub(super) fn prepare_unadmitted(
+    store: &Store,
+    proof: &super::authorized_detach::quiescing::UnadmittedFamilyComplete,
+    retained: &mut Option<FinalReceipt>,
+) -> Result<()> {
+    proof.lease().check_resources(store, proof.authority())?;
+    let tx = sql(Transaction::new_unchecked(
+        &store.connection,
+        TransactionBehavior::Immediate,
+    ))?;
+    let marker = proof.marker(store)?;
+    let marker = crate::store::prepare_uncommitted(&tx, &marker, None, None)?;
+    let authority = proof.authority();
+    let detached = NewEvent {
+        event_id: format!("{}:controller-closed:1", authority.flow),
+        flow_instance_id: authority.flow.clone(),
+        node_instance_id: None,
+        kind: "IntegrationDriverDetached".into(),
+        payload: serde_json::json!({"version":1,"operation_id":authority.operation,"controller_epoch":1,"reason":"detach_driver"}),
+    };
+    let detached = crate::store::prepare_uncommitted(&tx, &detached, None, Some(&marker))?;
+    commit_entries(
+        store,
+        authority,
+        proof.lease().ids(),
+        tx,
+        vec![marker, detached],
+        Vec::new(),
+        retained,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn confirm_unadmitted(
+    store: &Store,
+    proof: &super::authorized_detach::quiescing::UnadmittedFamilyComplete,
+    receipt: &FinalReceipt,
+) -> Result<Confirmation> {
+    proof.lease().check_resources(store, proof.authority())?;
+    #[cfg(all(test, feature = "test-hooks"))]
+    if BLOCK_CONFIRM.with(|slot| slot.replace(false)) {
+        return Err(Error::Busy);
+    }
+    if !store.connection.is_autocommit()
+        || store
+            .integration_cleanup
+            .0
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .is_some()
+    {
+        return Err(Error::Busy);
+    }
+    // Only this view is new. The actual original writer, exact Q/D receipts,
+    // scope and physical locks remain retained by the source throughout.
+    let reader = Store::open_read_only(store.database_path())?;
+    reader.consistent_read(|reader| {
+        let prefix = proof.validate(reader, proof.authority())?;
+        let owner = crate::integration::controller_history::read(
+            &reader.connection,
+            &proof.authority().operation,
+        )?;
+        if owner.epoch != 1 || owner.session != proof.authority().session {
+            return Err(Error::Corrupt);
+        }
+        match prefix.stage {
+            crate::integration::family_unadmitted_history::Stage::Quiescing => {
+                if owner.phase != crate::integration::facade::ControllerPhase::Quiescing {
+                    return Err(Error::Corrupt);
+                }
+                verify_unchanged(&reader.connection, &receipt.rows)?;
+                for event in &receipt.events {
+                    if crate::store::find_event(&reader.connection, &event.event_id)?.is_some() {
+                        return Err(Error::Corrupt);
+                    }
+                }
+                Ok(Confirmation::Unchanged)
+            }
+            crate::integration::family_unadmitted_history::Stage::Detached => {
+                if owner.phase != crate::integration::facade::ControllerPhase::Detached {
+                    return Err(Error::Corrupt);
+                }
+                receipt.rows.verify(&reader.connection)?;
+                for expected in &receipt.events {
+                    let actual = crate::store::find_event(&reader.connection, &expected.event_id)?
+                        .ok_or(Error::Busy)?;
+                    if event::encode(&actual)? != event::encode(expected)? {
+                        return Err(Error::Corrupt);
+                    }
+                }
+                Ok(Confirmation::Committed)
+            }
+            _ => Err(Error::Corrupt),
+        }
+    })
+}
+
 pub(super) enum Confirmation {
     Committed,
     Unchanged,

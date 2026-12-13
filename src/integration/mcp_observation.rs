@@ -149,6 +149,41 @@ fn detached_in_snapshot(
         .is_some_and(|worker| worker.is_family_mode())
     {
         if matches!(observation, Observation::PlainCleanup) {
+            #[cfg(target_os = "linux")]
+            if flow
+                .definition
+                .integration_worker
+                .as_ref()
+                .is_some_and(|worker| {
+                    worker.mode == crate::code::integration_worker::LINUX_FAMILY_MODE
+                })
+            {
+                // A selector is not evidence: require the complete immutable
+                // admission-only record and unchanged projection below. This
+                // acknowledges resource history only, never business output.
+                let marker = store::find_event(
+                    &store.connection,
+                    &format!("{}:unadmitted-family:1", flow.id),
+                )?;
+                if marker.is_some() {
+                    if super::marked_owner::unreleased(store.database_path(), operation)?
+                        || super::cleanup::unconfirmed_code(store.database_path(), operation)?
+                    {
+                        return Ok(None);
+                    }
+                    let history =
+                        super::family_unadmitted_history::at_d(&store.connection, &flow.id)?;
+                    let detached = store::find_event(
+                        &store.connection,
+                        &format!("{}:controller-closed:1", flow.id),
+                    )?
+                    .ok_or(Error::Corrupt)?;
+                    if history.cutoff() != detached.seq {
+                        return Err(Error::Corrupt);
+                    }
+                    return Ok(Some(snapshot));
+                }
+            }
             return Err(Error::PermissionDenied);
         }
         return completed_family(store, snapshot, operation, history.epoch);
@@ -293,6 +328,22 @@ fn completed_family(
         store::{self, sql},
     };
     let root = &snapshot.operation.flow_id;
+    let linux = store
+        .flow(root)?
+        .definition
+        .integration_worker
+        .as_ref()
+        .is_some_and(|worker| worker.mode == crate::code::integration_worker::LINUX_FAMILY_MODE);
+    let plain_protocol = if linux {
+        crate::agent_process::plain_protocol::LINUX_PROTOCOL
+    } else {
+        crate::agent_process::plain_protocol::WINDOWS_PROTOCOL
+    };
+    let secret_protocol = if linux {
+        crate::agent_process::LINUX_PROTOCOL
+    } else {
+        crate::agent_process::PROTOCOL
+    };
     let ids = super::family_snapshot::validate(store, root)?;
     if super::cleanup::unconfirmed_code(store.database_path(), operation)? {
         return Ok(None);
@@ -374,8 +425,7 @@ fn completed_family(
                 }
                 let request =
                     super::plain_history::request(&store.connection, purpose, &launch.nonce)?;
-                if request.request_hash != launch.request_hash
-                    || request.protocol != crate::agent_process::plain_protocol::WINDOWS_PROTOCOL
+                if request.request_hash != launch.request_hash || request.protocol != plain_protocol
                 {
                     return Err(Error::Corrupt);
                 }
@@ -391,9 +441,7 @@ fn completed_family(
                 }
                 if let Some(ready) = &launch.ready {
                     let ready = ready.legacy()?;
-                    if ready.nonce != launch.nonce
-                        || ready.protocol != crate::agent_process::PROTOCOL
-                    {
+                    if ready.nonce != launch.nonce || ready.protocol != secret_protocol {
                         return Err(Error::Corrupt);
                     }
                 }

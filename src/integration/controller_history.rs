@@ -86,6 +86,8 @@ struct Replay<'a> {
     terminal: bool,
     intervals: Vec<Interval>,
     last_seq: i64,
+    unadmitted_pending: Option<i64>,
+    unadmitted_marker: Option<i64>,
 }
 fn payload<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     // Deserialize the original SQL JSON directly: Value would erase duplicate
@@ -97,6 +99,12 @@ impl Replay<'_> {
         if event.seq <= self.last_seq || event.flow_instance_id != self.root {
             return Err(Error::Corrupt);
         }
+        if let Some(marker) = self.unadmitted_pending {
+            if event.kind != "IntegrationDriverDetached" || marker.checked_add(1) != Some(event.seq)
+            {
+                return Err(Error::Corrupt);
+            }
+        }
         self.last_seq = event.seq;
         let control = matches!(
             event.kind.as_str(),
@@ -104,6 +112,7 @@ impl Replay<'_> {
                 | "IntegrationDriverQuiescing"
                 | "IntegrationDriverDetached"
                 | "IntegrationDriverAttached"
+                | "IntegrationDriverUnadmittedFamily"
         );
         if !control {
             if event.kind.starts_with("IntegrationDriver") {
@@ -153,6 +162,25 @@ impl Replay<'_> {
             return Ok(());
         }
         let current = self.current.as_mut().ok_or(Error::Corrupt)?;
+        if event.kind == super::family_unadmitted_record::KIND {
+            let record = super::family_unadmitted_record::Record::parse(raw)?;
+            if self.terminal
+                || current.phase != ControllerPhase::Quiescing
+                || current.epoch != 1
+                || self.unadmitted_marker.is_some()
+                || record.operation_id != self.operation
+                || record.flow_id != self.root
+                || record.principal_id != self.principal
+                || record.session_id != current.session
+                || record.revision != self.revision
+                || event.event_id != format!("{}:unadmitted-family:1", self.root)
+            {
+                return Err(Error::Corrupt);
+            }
+            self.unadmitted_pending = Some(event.seq);
+            self.unadmitted_marker = Some(event.seq);
+            return Ok(());
+        }
         if event.kind == "IntegrationDriverAttached" {
             let attached: Attached = payload(raw)?;
             if self.terminal
@@ -225,6 +253,7 @@ impl Replay<'_> {
             close_interval(&mut self.intervals, current.epoch, event.seq)?;
             current.phase = ControllerPhase::Detached;
             self.detached = Some(event.event_id.clone());
+            self.unadmitted_pending = None;
         }
         Ok(())
     }
@@ -233,6 +262,16 @@ impl Replay<'_> {
 /// The caller must authenticate the chain/admission in the same read or write
 /// snapshot. Deliberately do not recursively invoke Agent journal verification.
 fn history(connection: &Connection, operation: &str) -> Result<History> {
+    if !connection.is_autocommit() {
+        return history_snapshot(connection, operation);
+    }
+    let tx = sql(connection.unchecked_transaction())?;
+    let history = history_snapshot(&tx, operation)?;
+    sql(tx.commit())?;
+    Ok(history)
+}
+
+fn history_snapshot(connection: &Connection, operation: &str) -> Result<History> {
     let (root, principal, creation_session, revision): (String,String,String,String) = sql(connection.query_row(
         "SELECT flow_id,principal_id,session_id,revision FROM integration_operations WHERE operation_id=?1", [operation],
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))))?;
@@ -247,6 +286,8 @@ fn history(connection: &Connection, operation: &str) -> Result<History> {
         terminal: false,
         intervals: Vec::new(),
         last_seq: 0,
+        unadmitted_pending: None,
+        unadmitted_marker: None,
     };
     let events = store::events_for(connection, &root)?;
     if events.first().is_none_or(|e| e.kind != "Start") {
@@ -270,6 +311,7 @@ fn history(connection: &Connection, operation: &str) -> Result<History> {
                 | "IntegrationDriverQuiescing"
                 | "IntegrationDriverDetached"
                 | "IntegrationDriverAttached"
+                | "IntegrationDriverUnadmittedFamily"
         ) {
             sql(connection.query_row(
                 "SELECT payload FROM event_log WHERE seq=?1",
@@ -280,6 +322,15 @@ fn history(connection: &Connection, operation: &str) -> Result<History> {
             String::new()
         };
         replay.step(&event, &raw)?;
+    }
+    if replay.unadmitted_pending.is_some() {
+        return Err(Error::Corrupt);
+    }
+    if let Some(marker) = replay.unadmitted_marker {
+        let historical = super::family_unadmitted_history::at_d(connection, &root)?;
+        if historical.cutoff() != marker.checked_add(1).ok_or(Error::Corrupt)? {
+            return Err(Error::Corrupt);
+        }
     }
     let current = replay.current.ok_or(Error::Corrupt)?;
     let projected: (String,String,i64,String) = sql(connection.query_row(

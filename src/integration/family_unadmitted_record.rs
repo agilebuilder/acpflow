@@ -7,8 +7,42 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub(super) const KIND: &str = "IntegrationDriverUnadmittedFamily";
+pub(crate) const KIND: &str = "IntegrationDriverUnadmittedFamily";
 const DOMAIN: &str = "linux-family-unadmitted/v1";
+
+pub(crate) const CONTROL_KEYS: &[&str] = &[
+    "version",
+    "domain",
+    "origin_id",
+    "installation_id",
+    "operation_id",
+    "flow_id",
+    "workflow_id",
+    "revision",
+    "principal_id",
+    "session_id",
+    "controller_epoch",
+    "admission_event_id",
+    "admission_seq",
+    "admission_hash",
+    "q_event_id",
+    "q_seq",
+    "q_hash",
+    "worker_binding_sha256",
+];
+
+/// Typed machine-field privacy exemption only. This grants no write scope.
+pub(crate) fn validate_new_event(new: &event::NewEvent) -> Result<()> {
+    let record = Record::parse(&event::encode(&new.payload)?)?;
+    if new.kind != KIND
+        || new.node_instance_id.is_some()
+        || new.flow_instance_id != record.flow_id
+        || new.event_id != format!("{}:unadmitted-family:1", record.flow_id)
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
