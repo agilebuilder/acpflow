@@ -688,3 +688,7 @@ mod terminal_none_independent;
 #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
 #[path = "../../tests/support/m3_linux_family_b2_independent.rs"]
 mod linux_family_b2_independent;
+
+#[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
+#[path = "../../tests/support/m3_linux_family_mixed_independent.rs"]
+mod linux_family_mixed_independent;

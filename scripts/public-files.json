@@ -436,6 +436,8 @@
     "tests/support/m3_linux_acp_service_consumer.rs",
     "tests/support/m3_linux_family_a1_independent.rs",
     "tests/support/m3_linux_family_b2_independent.rs",
+    "tests/support/m3_linux_family_mixed_independent.rs",
+    "tests/support/m3_linux_family_mixed_peer.py",
     "tests/support/m3_linux_family_unadmitted_record_independent.rs",
     "tests/support/m3_linux_http_service_consumer.rs",
     "tests/support/m3_linux_l5_independent.rs",
