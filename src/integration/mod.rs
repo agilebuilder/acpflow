@@ -29,6 +29,8 @@ pub mod interaction;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_cold_qualification;
 pub mod live;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod loop_snapshot;
 pub mod mcp;
 mod mcp_form;
 mod mcp_json;

@@ -45,10 +45,27 @@ pub struct RecordBinding {
     pub workspace_binding: String,
 }
 impl RecordBinding {
+    /// Address syntax only. Store context and the live host must separately
+    /// authenticate this exact persisted occurrence and its actual authority.
+    fn canonical_node_instance(&self) -> bool {
+        if self.node_instance == crate::store::node_instance_id(&self.flow, &self.node) {
+            return true;
+        }
+        let Some(physical) = self.node_instance.strip_prefix(&format!("{}:", self.flow)) else {
+            return false;
+        };
+        let Ok(Some((region, iteration, logical))) = crate::loop_region::occurrence(physical)
+        else {
+            return false;
+        };
+        logical == self.node
+            && crate::loop_region::physical(&region, iteration, &logical) == physical
+            && crate::store::node_instance_id(&self.flow, physical) == self.node_instance
+    }
     fn validate(&self) -> Result<()> {
         if self.attempt == 0
             || self.generation == 0
-            || self.node_instance != crate::store::node_instance_id(&self.flow, &self.node)
+            || !self.canonical_node_instance()
             || ![&self.flow, &self.node, &self.question, &self.logical]
                 .iter()
                 .all(|id| identifier(id))

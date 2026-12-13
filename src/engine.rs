@@ -787,6 +787,20 @@ impl Engine {
     #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn has_marked_question_host(&self) -> bool {
         self.plain_question_host.is_some()
+            || self
+                .family_agent_host
+                .as_ref()
+                .is_some_and(|host| host.is_loop())
+    }
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
+    fn root_question_host(&self) -> Result<crate::integration::live::RootQuestionHostRef<'_>> {
+        use crate::integration::live::RootQuestionHostRef;
+        match (&self.plain_question_host, &self.family_agent_host) {
+            (Some(host), None) => Ok(RootQuestionHostRef::Plain(host)),
+            #[cfg(windows)]
+            (None, Some(host)) if host.is_loop() => Ok(RootQuestionHostRef::Loop(host)),
+            _ => Err(Error::PermissionDenied),
+        }
     }
     /// Read the physical source using this actual retained family's known set.
     /// This does not unlock values, restore live authority or admit dispatch.
@@ -891,10 +905,7 @@ impl Engine {
         &self,
         proof: crate::integration::live::RetainedQuestionContinue,
     ) -> Result<()> {
-        let host = self
-            .plain_question_host
-            .as_ref()
-            .ok_or(Error::PermissionDenied)?;
+        let host = self.root_question_host()?;
         let authority = self
             .native_authority
             .as_ref()
@@ -925,10 +936,7 @@ impl Engine {
             .map_err(|_| Error::Storage)?
             .take()
             .ok_or(Error::PermissionDenied)?;
-        let host = self
-            .plain_question_host
-            .as_ref()
-            .ok_or(Error::PermissionDenied)?;
+        let host = self.root_question_host()?;
         let authority = self
             .native_authority
             .as_ref()
@@ -3078,7 +3086,11 @@ impl Engine {
                         return Err(Error::PermissionDenied);
                     }
                     if recovering {
-                        if self.family_agent_host.is_some() {
+                        if self
+                            .family_agent_host
+                            .as_ref()
+                            .is_some_and(|host| !host.is_loop())
+                        {
                             self.consume_family_question_continue(node)?;
                         } else {
                             self.consume_marked_question_continue(node)?;
@@ -3552,7 +3564,42 @@ impl Engine {
                 #[cfg(windows)]
                 {
                     if authority.flow == node.flow_instance_id {
-                        true
+                        #[cfg(windows)]
+                        if let Some(host) = self
+                            .family_agent_host
+                            .as_ref()
+                            .filter(|host| host.is_loop())
+                        {
+                            let flow = store.flow(&authority.flow)?;
+                            let agent = flow
+                                .definition
+                                .definition
+                                .nodes
+                                .iter()
+                                .find_map(|spec| match spec {
+                                    Node::Agent(agent) if agent.id == node.node_id => Some(agent),
+                                    _ => None,
+                                })
+                                .ok_or(Error::PermissionDenied)?;
+                            if !agent.secrets.is_empty() {
+                                false
+                            } else {
+                                host.matches_dispatch(
+                                    &store,
+                                    &authority,
+                                    node,
+                                    agent,
+                                    &flow.workspace,
+                                )?;
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            true
+                        }
                     } else if let Some(host) = &self.family_agent_host {
                         let flow = store.flow(&node.flow_instance_id)?;
                         let agent = flow
