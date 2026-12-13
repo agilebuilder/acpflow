@@ -204,3 +204,35 @@ Trusted Rust owners can explicitly configure the limited existing Windows
 secret-Agent backend; see [native secret ownership](integration-secret-native.md).
 This does not enable Agent profiles in transport adapters or claim complete
 native recovery, Detached or epoch attach.
+
+
+## Trusted-local Linux managed family
+
+The selected Linux family shape is Plain fan-out → Secret Agent → Code, with
+an empty question policy, schema11/guard2 and the operator-selected delegated
+cgroup backend. Configure metadata with `with_same_process_family_setup` and
+execution separately with `with_same_process_family_host`; setup never unlocks a
+Vault or creates execution authority. The operator supplies the matching unlocked
+Vault and current launcher/worker assets. Existing Windows selections are distinct.
+
+Keep the configured `Integration` in `Arc<Mutex<Integration>>` and the actual
+authenticated `Caller` in `Arc<Caller>`. Create
+`plain_local::LinuxFamilySession::new(api, caller)` before Start. `session.start`
+returns existing `LinuxPlainStart::Accepted` with an opaque controller, or
+`Replay` with metadata only. Call the controller's explicit `drive_initial`;
+inspect sealed results through `session.snapshot`. A replay never creates another
+driver or adds model usage.
+
+Always await `session.close`, including when Start returns an error before a
+controller is returned. It finishes only obligations already incurred by that
+same original session; cleanup remains available after revocation and does not
+restore business authority. A failed close retains custody: keep the containing
+runtime alive and report the failure. Drop only fences outstanding work; it is
+not native retirement or Detached proof. Do not infer cleanup from database
+terminal rows or substitute a newly opened Integration for the original session.
+
+This is an in-process Rust entry. Raw `Integration::start` still refuses new
+Linux families without an owning retainer; narrow Plain HTTP/ACP/MCP paths keep
+their existing shape restrictions. This does not enable a new wire family mode,
+Linux loop admission or Mac native support. Mac native lifecycle and the loop
+negative-tail qualification remain deferred to M3b, without a passing claim.

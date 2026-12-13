@@ -7,6 +7,7 @@ use crate::{
 };
 use std::path::Path;
 
+#[cfg(windows)]
 pub(crate) fn recognizes(frozen: &FrozenDefinition) -> bool {
     shape(frozen).is_ok()
 }

@@ -406,6 +406,7 @@ pub(crate) struct ResumedQuestionBinding {
 }
 #[cfg(any(windows, target_os = "linux"))]
 impl ResumedQuestionBinding {
+    #[cfg(windows)]
     pub(crate) fn node_id(&self) -> &str {
         &self.source.node_instance
     }

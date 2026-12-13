@@ -53,11 +53,13 @@ pub(crate) struct RetainedQuestionContinue {
 #[cfg(any(windows, target_os = "linux"))]
 enum RootQuestionHost {
     Plain(Arc<super::native::PlainAgentHost>),
+    #[cfg(windows)]
     Loop(Arc<super::family_setup::FamilySetup>),
 }
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) enum RootQuestionHostRef<'a> {
     Plain(&'a Arc<super::native::PlainAgentHost>),
+    #[cfg(windows)]
     Loop(&'a Arc<super::family_setup::FamilySetup>),
 }
 #[cfg(any(windows, target_os = "linux"))]
@@ -500,14 +502,23 @@ impl LiveController {
                 }
                 let proof = RetainedQuestionContinue {
                     engine: Arc::downgrade(&self.engine),
-                    host: if let Some(host) = self
-                        .controller
-                        .family_owner_capability()
-                        .filter(|host| host.is_loop())
-                    {
-                        RootQuestionHost::Loop(host)
-                    } else {
-                        RootQuestionHost::Plain(self.controller.marked_owner_capability()?)
+                    host: {
+                        #[cfg(windows)]
+                        {
+                            if let Some(host) = self
+                                .controller
+                                .family_owner_capability()
+                                .filter(|host| host.is_loop())
+                            {
+                                RootQuestionHost::Loop(host)
+                            } else {
+                                RootQuestionHost::Plain(self.controller.marked_owner_capability()?)
+                            }
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            RootQuestionHost::Plain(self.controller.marked_owner_capability()?)
+                        }
                     },
                     authority: self.controller.authority.clone(),
                     database: self.controller.path.clone(),

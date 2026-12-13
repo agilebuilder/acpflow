@@ -35,6 +35,121 @@ pub struct LinuxPlainController {
     operation: String,
     owner: Arc<Owner>,
 }
+/// Trusted-local lifetime for an already selected Linux family. The session
+/// retains the same API and Caller even when Start fails before a receipt.
+/// Always close it before discarding the containing runtime.
+pub struct LinuxFamilySession {
+    api: Arc<Mutex<Integration>>,
+    caller: Arc<Caller>,
+}
+impl LinuxFamilySession {
+    pub fn new(api: Arc<Mutex<Integration>>, caller: Arc<Caller>) -> Result<Self> {
+        {
+            let locked = api.lock().map_err(|_| Error::Storage)?;
+            caller.check(&locked.store.connection, None)?;
+        }
+        Ok(Self { api, caller })
+    }
+    pub fn start(&self, request: &Request) -> Result<LinuxPlainStart> {
+        start_managed_family(&self.api, &self.caller, request)
+    }
+    pub fn snapshot(&self, operation: &str) -> Result<OperationSnapshot> {
+        self.api
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .snapshot(&self.caller, operation)
+    }
+    /// Only finish obligations already incurred by this exact Caller Arc.
+    /// Revocation does not restore business authority or authorize new work.
+    pub async fn close(&self) -> Result<()> {
+        let mut failed = false;
+        let prefixes = super::unconfirmed_start::incurred(&self.caller);
+        for prefix in &prefixes {
+            if prefix.prepare_cleanup().is_err() {
+                failed = true;
+            }
+        }
+        let owners = super::marked_owner::incurred(&self.caller);
+        for owner in owners {
+            if owner.close_once().await.is_err() {
+                failed = true;
+            }
+        }
+        for prefix in prefixes {
+            if prefix.confirm_cleanup().is_err() {
+                failed = true;
+            }
+        }
+        if failed { Err(Error::Busy) } else { Ok(()) }
+    }
+}
+impl Drop for LinuxFamilySession {
+    fn drop(&mut self) {
+        for prefix in super::unconfirmed_start::incurred(&self.caller) {
+            prefix.fence();
+        }
+        for owner in super::marked_owner::incurred(&self.caller) {
+            owner.request_stop();
+        }
+    }
+}
+
+/// Start the already selected Linux family through the same managed custody
+/// used by local consumers. This is a trusted in-process entry, not wire host
+/// selection. A replay never returns a new controller or producer.
+fn start_managed_family(
+    original: &Arc<Mutex<Integration>>,
+    caller: &Arc<Caller>,
+    request: &Request,
+) -> Result<LinuxPlainStart> {
+    let Command::Start {
+        workflow, revision, ..
+    } = request.command()
+    else {
+        return Err(Error::Transition);
+    };
+    if super::unconfirmed_start::blocked(caller) {
+        return Err(Error::Busy);
+    }
+    let mut api = original.lock().map_err(|_| Error::Storage)?;
+    api.store.consistent_read(|store| {
+        caller.check(&store.connection, Some((workflow, revision)))?;
+        let bundle = super::facade::Bundle::read(&store.connection, workflow, revision)?;
+        if bundle.profile != "interactive_v1"
+            || !bundle
+                .definition
+                .integration_worker
+                .as_ref()
+                .is_some_and(|worker| {
+                    worker.mode == crate::code::integration_worker::LINUX_FAMILY_MODE
+                })
+        {
+            return Err(Error::PermissionDenied);
+        }
+        Ok(())
+    })?;
+    let (view, owner) = api.start_local_owned(caller, request, original)?;
+    let Some(owner) = owner else {
+        return Ok(LinuxPlainStart::Replay(view));
+    };
+    let attached = match Attached::new_initial(owner.clone()) {
+        Ok(attached) => attached,
+        Err(error) => {
+            owner.request_stop();
+            return Err(error);
+        }
+    };
+    Ok(LinuxPlainStart::Accepted {
+        view,
+        controller: LinuxPlainController {
+            native: attached.controller(),
+            caller: caller.clone(),
+            operation: owner.control().authority.operation.clone(),
+            owner,
+        },
+    })
+}
+
 impl LinuxPlainSession {
     /// Adopt the server's actual paired Caller; never mint a profile identity.
     pub(super) fn paired(

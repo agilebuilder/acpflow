@@ -12,7 +12,7 @@ pub(in crate::integration) mod unadmitted_family;
 // Staged private constructor: removed when the full cold coordinator consumes it.
 // Keep this an expectation so wiring the module forces removal of the marker.
 #[cfg_attr(
-    not(windows),
+    not(any(windows, target_os = "linux")),
     expect(
         dead_code,
         reason = "cold coordinator is a separate required checkpoint"
