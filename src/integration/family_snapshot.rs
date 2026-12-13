@@ -146,13 +146,18 @@ fn validate_in_snapshot(store: &Store, root: &str) -> Result<Vec<String>> {
         return Err(Error::PermissionDenied);
     }
     let parent = store.flow(root)?;
-    if !parent
+    let protocol = match parent
         .definition
         .integration_worker
         .as_ref()
-        .is_some_and(|worker| worker.mode == FAMILY_MODE)
-        || parent.workspace != bundle.workspace
-        || parent.definition.agent_executor.as_deref() != Some(crate::agent_process::PROTOCOL)
+        .map(|worker| worker.mode.as_str())
+    {
+        Some(FAMILY_MODE) => crate::agent_process::PROTOCOL,
+        Some(LINUX_FAMILY_MODE) => crate::agent_process::LINUX_PROTOCOL,
+        _ => return Err(Error::PermissionDenied),
+    };
+    if parent.workspace != bundle.workspace
+        || parent.definition.agent_executor.as_deref() != Some(protocol)
     {
         return Err(Error::PermissionDenied);
     }
