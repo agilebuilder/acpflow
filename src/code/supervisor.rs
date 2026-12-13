@@ -141,6 +141,8 @@ pub struct Request {
 }
 pub struct Supervisor {
     executable: PathBuf,
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    worker_image: Option<Arc<super::linux_worker_image::PinnedWorkerImage>>,
     active_cancel_poll: Option<ActiveCancelPoll>,
     #[cfg(feature = "test-hooks")]
     trace: Option<std::sync::Arc<super::diagnostics::Trace>>,
@@ -171,12 +173,27 @@ impl Supervisor {
     pub fn new(executable: impl AsRef<Path>) -> Self {
         Self {
             executable: executable.as_ref().into(),
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            worker_image: None,
             active_cancel_poll: None,
             #[cfg(feature = "test-hooks")]
             trace: None,
             #[cfg(all(windows, feature = "test-hooks"))]
             vm_progress: None,
         }
+    }
+    /// The actual family Engine supplies its original retained image. This is
+    /// not a public path/descriptor selection or a deserializable capability.
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    pub(crate) fn with_worker_image(
+        mut self,
+        image: Arc<super::linux_worker_image::PinnedWorkerImage>,
+    ) -> Result<Self> {
+        if self.executable != image.path() {
+            return Err(Error::PermissionDenied);
+        }
+        self.worker_image = Some(image);
+        Ok(self)
     }
     /// Engine-only advisory sampling after Begin is queued and dispatched has
     /// returned. Preparation and final decisions retain the original callback.
@@ -345,6 +362,8 @@ impl Supervisor {
             let (spawn_tx, spawn_rx) = mpsc::sync_channel(1);
             let (creator_life, creator_wait) = mpsc::channel::<()>();
             let executable = self.executable.clone();
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            let worker_image = self.worker_image.clone();
             let limits = limits.clone();
             #[cfg(all(windows, feature = "test-hooks"))]
             let vm_progress = self.vm_progress.clone();
@@ -368,7 +387,19 @@ impl Supervisor {
                         inherited_lifetime,
                         vm_progress,
                     );
-                    #[cfg(not(all(windows, feature = "test-hooks")))]
+                    #[cfg(all(target_os = "linux", feature = "integration"))]
+                    let process = Process::spawn(
+                        &executable,
+                        &limits,
+                        payload,
+                        begin,
+                        inherited_lifetime,
+                        worker_image,
+                    );
+                    #[cfg(not(any(
+                        all(windows, feature = "test-hooks"),
+                        all(target_os = "linux", feature = "integration")
+                    )))]
                     let process =
                         Process::spawn(&executable, &limits, payload, begin, inherited_lifetime);
                     trace_point!(SpawnReturn, u64::from(process.is_ok()), 0);
@@ -881,8 +912,48 @@ impl Issued {
     }
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
+fn spawn_unpinned(
+    executable: &Path,
+    limits: &CodeLimits,
+    lifetime: Option<&std::fs::File>,
+) -> CodeResult<std::process::Child> {
+    let mut command = Command::new(executable);
+    command
+        .args([
+            limits.memory_mb.to_string(),
+            limits.stack_kb.to_string(),
+            limits.timeout_ms.to_string(),
+        ])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    if let Some(lifetime) = &lifetime {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        let descriptor = lifetime.as_raw_fd();
+        // Preserve this existing private fd, not a fixed fd3. Parent retains
+        // CLOEXEC. Only async-signal-safe fcntl calls run after fork.
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(descriptor, libc::F_GETFD);
+                if flags < 0
+                    || libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    command.spawn().map_err(|_| CodeError::Worker)
+}
+
 struct Process {
     child: platform::Child,
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    _worker_image: Option<Arc<super::linux_worker_image::PinnedWorkerImage>>,
     commands: Option<mpsc::SyncSender<Control>>,
     replies: mpsc::Receiver<Received>,
     reader: Option<JoinHandle<()>>,
@@ -904,6 +975,9 @@ impl Process {
         payload: Vec<u8>,
         begin: Instant,
         lifetime: Option<std::fs::File>,
+        #[cfg(all(target_os = "linux", feature = "integration"))] worker_image: Option<
+            Arc<super::linux_worker_image::PinnedWorkerImage>,
+        >,
         #[cfg(all(windows, feature = "test-hooks"))] vm_progress: Option<
             Arc<super::vm_progress::Capture>,
         >,
@@ -934,39 +1008,19 @@ impl Process {
         #[cfg(target_os = "macos")]
         let child = super::macos_process::spawn(executable, limits, lifetime.as_ref())
             .map_err(|_| CodeError::Worker)?;
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let child = {
-            let mut command = Command::new(executable);
-            command
-                .args([
-                    limits.memory_mb.to_string(),
-                    limits.stack_kb.to_string(),
-                    limits.timeout_ms.to_string(),
-                ])
-                .env_clear()
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            #[cfg(unix)]
-            if let Some(lifetime) = &lifetime {
-                use std::os::{fd::AsRawFd, unix::process::CommandExt};
-                let descriptor = lifetime.as_raw_fd();
-                // Preserve this existing private fd, not a fixed fd3. Parent retains
-                // CLOEXEC. Only async-signal-safe fcntl calls run after fork.
-                unsafe {
-                    command.pre_exec(move || {
-                        let flags = libc::fcntl(descriptor, libc::F_GETFD);
-                        if flags < 0
-                            || libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
-                        {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
-            }
-            command.spawn().map_err(|_| CodeError::Worker)?
+        #[cfg(all(target_os = "linux", feature = "integration"))]
+        let child = if let Some(image) = &worker_image {
+            image
+                .spawn(limits, lifetime.as_ref())
+                .map_err(|_| CodeError::Worker)?
+        } else {
+            spawn_unpinned(executable, limits, lifetime.as_ref())?
         };
+        #[cfg(all(
+            not(any(windows, target_os = "macos")),
+            not(all(target_os = "linux", feature = "integration"))
+        ))]
+        let child = spawn_unpinned(executable, limits, lifetime.as_ref())?;
         let (reply_tx, replies) = mpsc::sync_channel(2);
         let (command_tx, command_rx) = mpsc::sync_channel(2);
         let writer_state = Arc::new(AtomicU8::new(0));
@@ -977,6 +1031,8 @@ impl Process {
         let reader_published = published.clone();
         let mut process = Self {
             child,
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            _worker_image: worker_image,
             commands: Some(command_tx),
             replies,
             reader: None,

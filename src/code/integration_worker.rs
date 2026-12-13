@@ -22,6 +22,10 @@ pub struct IntegrationWorker {
     pub asset: Asset,
 }
 impl IntegrationWorker {
+    /// Metadata classification only; a matching actual family host is required.
+    pub(crate) fn is_family_mode(&self) -> bool {
+        matches!(self.mode.as_str(), FAMILY_MODE | LINUX_FAMILY_MODE)
+    }
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 || self.executor != super::EXECUTOR_VERSION {
             return Err(Error::Corrupt);
@@ -65,7 +69,7 @@ impl IntegrationWorker {
             return Ok(());
         };
         worker.validate()?;
-        if matches!(worker.mode.as_str(), FAMILY_MODE | LINUX_FAMILY_MODE) {
+        if worker.is_family_mode() {
             return validate_family(frozen, worker);
         }
         if frozen.code_executor.as_deref() != Some(worker.executor.as_str())

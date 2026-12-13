@@ -98,7 +98,7 @@ impl Bundle {
                 .definition
                 .integration_worker
                 .as_ref()
-                .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE);
+                .is_some_and(|worker| worker.is_family_mode());
         let loaded = LoadedDefinition::from_frozen(self.definition.clone())?;
         if self.definition.integration_worker.is_some() && self.profile != "interactive_v1" {
             return Err(Error::PermissionDenied);
@@ -113,9 +113,21 @@ impl Bundle {
         }
         match (self.profile.as_str(), &self.questions) {
             ("interactive_v1", Some(value)) => {
-                super::question::QuestionPolicy::parse(event::encode(value)?.as_bytes())
-                    .and_then(|policy| policy.validate_nodes(&loaded))
-                    .map_err(|_| Error::Corrupt)?;
+                let policy =
+                    super::question::QuestionPolicy::parse(event::encode(value)?.as_bytes())
+                        .map_err(|_| Error::Corrupt)?;
+                policy.validate_nodes(&loaded).map_err(|_| Error::Corrupt)?;
+                if self
+                    .definition
+                    .integration_worker
+                    .as_ref()
+                    .is_some_and(|worker| {
+                        worker.mode == crate::code::integration_worker::LINUX_FAMILY_MODE
+                    })
+                    && !policy.is_empty()
+                {
+                    return Err(Error::PermissionDenied);
+                }
             }
             ("interactive_v1", None) | (_, Some(_)) => return Err(Error::Corrupt),
             _ => {}
@@ -239,11 +251,13 @@ pub struct Controller {
     pub(crate) path: PathBuf,
     pub(crate) engine: super::control::EngineBinding,
     started: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(in crate::integration) worker_pin: Option<Arc<super::mixed_worker::PinnedWorker>>,
     native_host: Option<Arc<super::native::SecretAgentHost>>,
     plain_host: Option<Arc<super::native::PlainAgentHost>>,
     family_setup: Option<Arc<super::family_setup::FamilySetup>>,
+    #[cfg(target_os = "linux")]
+    pub(in crate::integration) initial_family: Option<super::family_unadmitted::InitialWitness>,
 }
 impl Controller {
     #[cfg(target_os = "linux")]
@@ -350,7 +364,7 @@ impl Controller {
             return Err(Error::Busy);
         }
         let store = self.open_store()?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let worker = if let Some(pin) = &self.worker_pin {
             pin.check(&store.flow(&self.authority.flow)?.definition, worker)?;
             Some(pin.path())
@@ -365,7 +379,7 @@ impl Controller {
             }
             worker
         };
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         if store
             .flow(&self.authority.flow)?
             .definition
@@ -375,7 +389,7 @@ impl Controller {
             return Err(Error::PermissionDenied);
         }
         let engine = crate::engine::Engine::new(store, observer);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let engine = if let Some(family) = &self.family_setup {
             family.secret_host().configure(engine)?
         } else if let Some(host) = &self.native_host {
@@ -383,7 +397,7 @@ impl Controller {
         } else {
             engine
         };
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let engine = if let Some(host) = &self.native_host {
             host.configure(engine)?
         } else {
@@ -394,7 +408,7 @@ impl Controller {
         } else {
             engine
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let engine = if let Some(family) = &self.family_setup {
             family.configure(engine)?
         } else {
@@ -407,6 +421,12 @@ impl Controller {
         };
         let engine = if let Some(worker) = worker {
             engine.with_code_worker(worker)
+        } else {
+            engine
+        };
+        #[cfg(target_os = "linux")]
+        let engine = if let Some(pin) = &self.worker_pin {
+            engine.with_family_worker_image(pin.image())?
         } else {
             engine
         };
@@ -524,11 +544,13 @@ impl DetachedAcquisition {
             path,
             engine: Arc::default(),
             started: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             worker_pin: None,
             native_host: None,
             plain_host: Some(host),
             family_setup: None,
+            #[cfg(target_os = "linux")]
+            initial_family: None,
         };
         super::marked_owner::Owner::register(controller, caller)
     }
@@ -543,11 +565,13 @@ impl DetachedAcquisition {
             path,
             engine: Arc::default(),
             started: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             worker_pin: None,
             native_host: None,
             plain_host: None,
             family_setup: None,
+            #[cfg(target_os = "linux")]
+            initial_family: None,
         })
     }
 }
@@ -824,16 +848,16 @@ impl Integration {
         if frozen
             .integration_worker
             .as_ref()
-            .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE)
+            .is_some_and(|worker| worker.is_family_mode())
         {
             let setup = self.family_host.as_ref().ok_or(Error::PermissionDenied)?;
             setup.matches_root(&self.store, frozen, workspace)?;
             if profile != "interactive_v1" {
                 return Err(Error::PermissionDenied);
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             return Ok(Some(setup.secret_host()));
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             return Err(Error::PermissionDenied);
         }
         // Only the installation-bound local capability enables this private
@@ -1016,7 +1040,7 @@ impl Integration {
                 .definition
                 .integration_worker
                 .as_ref()
-                .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE)
+                .is_some_and(|worker| worker.is_family_mode())
             {
                 self.family_setup
                     .as_ref()
@@ -1262,7 +1286,7 @@ impl Integration {
         request: &Request,
         conversation: Option<&super::conversation::Conversation>,
     ) -> Result<StartReceipt> {
-        self.start_common_retained(caller, request, conversation, None)
+        self.start_common_retained(caller, request, conversation, None, None)
     }
     /// Private local admission: preserve the original Controller before every
     /// fallible post-create cleanup/read. Replay supplies no new producer.
@@ -1317,7 +1341,13 @@ impl Integration {
                         }
                     }
                 };
-            self.start_common_retained(caller, request, conversation, Some(&mut retain))
+            self.start_common_retained(
+                caller,
+                request,
+                conversation,
+                Some(&mut retain),
+                Some(caller.clone()),
+            )
         };
         match result {
             Ok(receipt) => Ok((receipt.view, held)),
@@ -1335,6 +1365,7 @@ impl Integration {
         request: &Request,
         conversation: Option<&super::conversation::Conversation>,
         retainer: Option<&mut dyn FnMut(Controller, StartRetention, &mut Store) -> Result<()>>,
+        _initial_caller: Option<Arc<Caller>>,
     ) -> Result<StartReceipt> {
         let Command::Start {
             workflow,
@@ -1358,9 +1389,28 @@ impl Integration {
                 controller: None,
             });
         }
+        // Authenticated idempotent replay above remains read-only. A NEW Linux
+        // family must retain its actual initial resources before any CREATE.
+        #[cfg(target_os = "linux")]
+        let initial_family = bundle
+            .definition
+            .integration_worker
+            .as_ref()
+            .is_some_and(|worker| {
+                worker.mode == crate::code::integration_worker::LINUX_FAMILY_MODE
+            });
+        #[cfg(target_os = "linux")]
+        if initial_family
+            && (retainer.is_none()
+                || !_initial_caller
+                    .as_ref()
+                    .is_some_and(|actual| std::ptr::eq(actual.as_ref(), caller)))
+        {
+            return Err(Error::PermissionDenied);
+        }
         let native_host =
             self.native_owner(&bundle.definition, &bundle.profile, &bundle.workspace)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let worker_pin = bundle
             .definition
             .integration_worker
@@ -1383,6 +1433,41 @@ impl Integration {
             callback_gate: Mutex::new(()),
             lock: Mutex::new(Some(self.store.lock_flow(&operation)?)),
         });
+        #[allow(unused_mut)]
+        let mut controller = Controller {
+            authority: authority.clone(),
+            path: self.store.database_path().to_owned(),
+            engine: Arc::default(),
+            started: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            worker_pin,
+            native_host,
+            plain_host: if bundle.definition.plain_agent_custody.is_some() {
+                self.plain_host.clone()
+            } else {
+                None
+            },
+            family_setup: if bundle
+                .definition
+                .integration_worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_family_mode())
+            {
+                self.family_host.clone()
+            } else {
+                None
+            },
+            #[cfg(target_os = "linux")]
+            initial_family: None,
+        };
+        #[cfg(target_os = "linux")]
+        if initial_family {
+            controller.initial_family =
+                Some(super::family_unadmitted::InitialWitness::before_create(
+                    &controller,
+                    _initial_caller.ok_or(Error::PermissionDenied)?,
+                )?);
+        }
         let admission = admission::Admission {
             catalog: &bundle.definition,
             caller,
@@ -1413,27 +1498,6 @@ impl Integration {
         if let Some(retain) = retainer {
             // Keep failed creation in the original no-producer prefix, distinct
             // from an admitted Owner. Readback never mints a fresh producer.
-            let controller = Controller {
-                authority,
-                path: self.store.database_path().to_owned(),
-                engine: Arc::default(),
-                started: false,
-                #[cfg(windows)]
-                worker_pin,
-                native_host,
-                plain_host: if bundle.definition.plain_agent_custody.is_some() {
-                    self.plain_host.clone()
-                } else {
-                    None
-                },
-                family_setup: if bundle.definition.integration_worker.as_ref().is_some_and(
-                    |worker| worker.mode == crate::code::integration_worker::FAMILY_MODE,
-                ) {
-                    self.family_host.clone()
-                } else {
-                    None
-                },
-            };
             let disposition = if outcome.is_ok() {
                 StartRetention::Known
             } else {
@@ -1476,27 +1540,7 @@ impl Integration {
         match outcome {
             Ok(_) => Ok(StartReceipt {
                 view: self.inspect(caller, &operation)?,
-                controller: Some(Controller {
-                    authority,
-                    path: self.store.database_path().to_owned(),
-                    engine: Arc::default(),
-                    started: false,
-                    #[cfg(windows)]
-                    worker_pin,
-                    native_host,
-                    plain_host: if bundle.definition.plain_agent_custody.is_some() {
-                        self.plain_host.clone()
-                    } else {
-                        None
-                    },
-                    family_setup: if bundle.definition.integration_worker.as_ref().is_some_and(
-                        |worker| worker.mode == crate::code::integration_worker::FAMILY_MODE,
-                    ) {
-                        self.family_host.clone()
-                    } else {
-                        None
-                    },
-                }),
+                controller: Some(controller),
             }),
             Err(Error::Conflict) => self
                 .replay(caller, idempotency_key, &fingerprint)?

@@ -18,7 +18,7 @@ enum Policy {
     NoCode,
     #[cfg(any(windows, target_os = "linux"))]
     Marked(Arc<crate::integration::native::PlainAgentHost>),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     Family(Arc<crate::integration::family_setup::FamilySetup>),
 }
 impl Policy {
@@ -33,7 +33,7 @@ impl Policy {
                 host.matches_store(store)?;
                 host.matches_definition(&store.flow(&authority.flow)?.definition)
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Self::Family(host) => {
                 if !authority.questions {
                     return Err(Error::PermissionDenied);
@@ -125,7 +125,7 @@ fn expected_after(before: &Snapshot, event: &Event) -> Result<Snapshot> {
 }
 
 impl Progress {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(in crate::integration) fn family(
         host: Arc<crate::integration::family_setup::FamilySetup>,
     ) -> Self {

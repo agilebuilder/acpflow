@@ -55,7 +55,7 @@ fn owner_progress(
     store: &Store,
     authority: &Arc<super::guard::Authority>,
 ) -> Result<Progress> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if let Some(family) = controller.family_owner_capability() {
         let ids = super::cleanup::family(&store.connection, &authority.flow)?;
         family.matches_family(store, authority, &ids)?;
@@ -103,9 +103,7 @@ impl Fence {
                 Some(worker) if worker.mode == crate::code::integration_worker::MODE => {
                     CompletionKind::Code
                 }
-                Some(worker) if worker.mode == crate::code::integration_worker::FAMILY_MODE => {
-                    CompletionKind::Family
-                }
+                Some(worker) if worker.is_family_mode() => CompletionKind::Family,
                 _ => return Err(Error::PermissionDenied),
             },
             authority: self.authority.clone(),
@@ -157,7 +155,9 @@ impl Quiesced {
     }
 }
 struct Body {
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
+    initial_family: Option<super::family_unadmitted::InitialWitness>,
+    #[cfg(any(windows, target_os = "linux"))]
     worker_pin: Option<Arc<super::mixed_worker::PinnedWorker>>,
     held: Option<Controller>,
     engine: Option<Arc<Engine>>,
@@ -223,8 +223,18 @@ pub(crate) struct Owner {
 }
 impl Owner {
     /// Preserve the actual Controller before any fallible preparation or await.
-    pub(crate) fn register(controller: Controller, caller: Arc<Caller>) -> Result<Arc<Self>> {
-        #[cfg(windows)]
+    #[allow(unused_mut)]
+    pub(crate) fn register(mut controller: Controller, caller: Arc<Caller>) -> Result<Arc<Self>> {
+        #[cfg(target_os = "linux")]
+        let initial_family = controller.initial_family.take();
+        #[cfg(target_os = "linux")]
+        let entry = initial_family
+            .as_ref()
+            .map(|witness| witness.entry())
+            .unwrap_or_else(|| Arc::new(()));
+        #[cfg(not(target_os = "linux"))]
+        let entry = Arc::new(());
+        #[cfg(any(windows, target_os = "linux"))]
         let worker_pin = controller.worker_pin.clone();
         let control = controller.control();
         let key = (
@@ -233,12 +243,14 @@ impl Owner {
             control.authority.epoch,
         );
         let owner = Arc::new(Self {
-            entry: Arc::new(()),
+            entry,
             key,
             caller,
             control,
             body: AsyncMutex::new(Body {
-                #[cfg(windows)]
+                #[cfg(target_os = "linux")]
+                initial_family,
+                #[cfg(any(windows, target_os = "linux"))]
                 worker_pin,
                 held: Some(controller),
                 engine: None,
@@ -354,7 +366,7 @@ impl Owner {
         {
             return Err(Error::PermissionDenied);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(pin) = &body.worker_pin {
             let controller = body.held.as_ref().ok_or(Error::Busy)?;
             pin.check(
@@ -367,9 +379,17 @@ impl Owner {
         } else if worker_path.is_some() {
             return Err(Error::PermissionDenied);
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         if worker_path.is_some() {
             return Err(Error::PermissionDenied);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(witness) = &body.initial_family {
+            witness.check(
+                body.held.as_ref().ok_or(Error::Busy)?,
+                &self.caller,
+                &self.entry,
+            )?;
         }
         if body.fence.is_none() {
             let controller = body.held.as_ref().ok_or(Error::Corrupt)?;
@@ -387,6 +407,13 @@ impl Owner {
             Controller::into_live_retained_held(held, &self.caller, observer, worker_path, engine)?;
         // The strong Engine slot is installed before this actual task is admitted.
         let path = self.control.path.clone();
+        // Both original admission mutexes remain held. Consume BEFORE even
+        // invoking the producer closure: panic/error/failed spawn cannot turn
+        // empty task slots back into never-admitted authority.
+        #[cfg(target_os = "linux")]
+        if let Some(witness) = &mut body.initial_family {
+            witness.consume()?;
+        }
         body.task = Some(tokio::spawn(producer(live, path)));
         let owned = self.clone();
         *worker = Some(tokio::spawn(async move { owned.run_cleanup().await }));
@@ -473,8 +500,10 @@ impl Owner {
         body.held.take();
         body.fence.take();
         body.engine.take();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         body.worker_pin.take();
+        #[cfg(target_os = "linux")]
+        body.initial_family.take();
         body.unadmitted_cleanup.take();
         let mut all = registry().lock().unwrap_or_else(|error| error.into_inner());
         if let Some(entries) = all.get_mut(&self.key) {
@@ -544,8 +573,10 @@ impl Owner {
         // Only actual result-bearing native D permits release of these resources.
         self.released.store(true, Ordering::Release);
         body.fence.take();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         body.worker_pin.take();
+        #[cfg(target_os = "linux")]
+        body.initial_family.take();
         body.engine.take();
         body.joined.take();
         let mut all = registry().lock().unwrap_or_else(|error| error.into_inner());

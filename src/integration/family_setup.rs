@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    code::integration_worker::{FAMILY_MODE, IntegrationWorker},
+    code::integration_worker::{FAMILY_MODE, IntegrationWorker, LINUX_FAMILY_MODE},
     definition::FrozenDefinition,
     store::{Store, sql},
 };
@@ -23,12 +23,12 @@ pub(crate) struct FamilySetup {
 }
 
 impl FamilySetup {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn secret_host(&self) -> Arc<SecretAgentHost> {
         self.secrets.clone()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn configure(
         self: &Arc<Self>,
         engine: crate::engine::Engine,
@@ -147,7 +147,9 @@ impl FamilySetup {
         worker: IntegrationWorker,
     ) -> Result<Self> {
         worker.validate()?;
-        if !cfg!(windows) || worker.mode != FAMILY_MODE {
+        if !(cfg!(windows) && worker.mode == FAMILY_MODE
+            || cfg!(target_os = "linux") && worker.mode == LINUX_FAMILY_MODE)
+        {
             return Err(Error::PermissionDenied);
         }
         let setup = Self {
@@ -166,13 +168,19 @@ impl FamilySetup {
         let schema: i32 = sql(store
             .connection
             .query_row("PRAGMA user_version", [], |row| row.get(0)))?;
-        if !cfg!(windows)
+        if !(cfg!(windows) && self.worker.mode == FAMILY_MODE
+            || cfg!(target_os = "linux") && self.worker.mode == LINUX_FAMILY_MODE)
             || schema != 11
             || guard::version(&store.connection)? != 2
             || dunce::canonicalize(store.database_path()).map_err(|_| Error::Configuration)?
                 != self.database
             || installation(store)? != self.installation
-            || self.secrets.protocol() != crate::agent_process::PROTOCOL
+            || self.secrets.protocol()
+                != if cfg!(target_os = "linux") {
+                    crate::agent_process::LINUX_PROTOCOL
+                } else {
+                    crate::agent_process::PROTOCOL
+                }
         {
             return Err(Error::PermissionDenied);
         }

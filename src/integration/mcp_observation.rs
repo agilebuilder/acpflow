@@ -146,7 +146,7 @@ fn detached_in_snapshot(
         .definition
         .integration_worker
         .as_ref()
-        .is_some_and(|worker| worker.mode == crate::code::integration_worker::FAMILY_MODE)
+        .is_some_and(|worker| worker.is_family_mode())
     {
         if matches!(observation, Observation::PlainCleanup) {
             return Err(Error::PermissionDenied);
@@ -445,7 +445,13 @@ fn mixed_code_complete(
         .integration_worker
         .as_ref()
         .map(|worker| worker.mode.as_str());
-    let family = mode == Some(crate::code::integration_worker::FAMILY_MODE);
+    let family = matches!(
+        mode,
+        Some(
+            crate::code::integration_worker::FAMILY_MODE
+                | crate::code::integration_worker::LINUX_FAMILY_MODE
+        )
+    );
     let pins: bool = sql(store.connection.query_row(
         if family {
             "SELECT EXISTS(SELECT 1 FROM secret_pins WHERE flow_instance_id=?1 AND released=0)"
@@ -477,6 +483,7 @@ fn mixed_code_complete(
             Some(
                 crate::code::integration_worker::MODE
                     | crate::code::integration_worker::FAMILY_MODE
+                    | crate::code::integration_worker::LINUX_FAMILY_MODE
             )
         ) || !flow.status.terminal()
         {

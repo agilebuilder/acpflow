@@ -16,6 +16,8 @@ pub(crate) mod family_question;
 pub(crate) mod family_setup;
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod family_snapshot;
+#[cfg(target_os = "linux")]
+mod family_unadmitted;
 pub(crate) mod guard;
 pub(crate) mod guard2;
 pub(crate) mod inner_question;
@@ -30,7 +32,7 @@ mod mcp_observation;
 mod mcp_question;
 mod mcp_schema;
 pub mod mcp_stdio;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod mixed_worker;
 pub mod native;
 #[cfg(any(windows, target_os = "linux"))]

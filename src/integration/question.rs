@@ -47,7 +47,6 @@ struct Policy {
 #[serde(transparent)]
 pub struct QuestionPolicy(Policy);
 impl QuestionPolicy {
-    #[cfg(target_os = "linux")]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.nodes.is_empty()
     }

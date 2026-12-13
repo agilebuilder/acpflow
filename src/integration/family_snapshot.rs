@@ -2,7 +2,7 @@
 use super::facade::Bundle;
 use crate::{
     Error, Result,
-    code::integration_worker::{FAMILY_MODE, IntegrationWorker},
+    code::integration_worker::{FAMILY_MODE, IntegrationWorker, LINUX_FAMILY_MODE},
     definition::{LoadedDefinition, Node},
     event,
     store::{Store, get_flow, get_node, sql},
@@ -35,13 +35,17 @@ pub(crate) fn member(db: &Connection, root: &str, id: &str) -> Result<Member> {
         return Err(Error::PermissionDenied);
     }
     let parent = get_flow(db, root)?;
-    if !parent
+    let worker = parent
         .definition
         .integration_worker
         .as_ref()
-        .is_some_and(|worker| worker.mode == FAMILY_MODE)
-        || parent.definition.agent_executor.as_deref() != Some(crate::agent_process::PROTOCOL)
-    {
+        .ok_or(Error::PermissionDenied)?;
+    let protocol = match worker.mode.as_str() {
+        FAMILY_MODE => crate::agent_process::PROTOCOL,
+        LINUX_FAMILY_MODE => crate::agent_process::LINUX_PROTOCOL,
+        _ => return Err(Error::PermissionDenied),
+    };
+    if parent.definition.agent_executor.as_deref() != Some(protocol) {
         return Err(Error::PermissionDenied);
     }
     IntegrationWorker::validate_frozen(&parent.definition)?;

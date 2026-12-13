@@ -604,6 +604,8 @@ pub struct Engine {
     vault: Option<Arc<dyn crate::vault::Resolver>>,
     known_secrets: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     code_worker: std::path::PathBuf,
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    code_worker_image: Option<Arc<crate::code::linux_worker_image::PinnedWorkerImage>>,
     agent_launcher: std::path::PathBuf,
     #[cfg(any(target_os = "macos", test))]
     agent_vm_profiles: Option<std::path::PathBuf>,
@@ -669,6 +671,8 @@ impl Engine {
                     })
                 })
                 .unwrap_or_default(),
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            code_worker_image: None,
             agent_launcher: std::env::current_exe()
                 .ok()
                 .and_then(|path| {
@@ -705,7 +709,7 @@ impl Engine {
         }
     }
     /// Actual typed Controller branch; no public wire or catalog switch.
-    #[cfg(all(windows, feature = "integration"))]
+    #[cfg(all(any(windows, target_os = "linux"), feature = "integration"))]
     pub(crate) fn with_family_agent_host(
         mut self,
         host: Arc<crate::integration::family_setup::FamilySetup>,
@@ -726,6 +730,32 @@ impl Engine {
         }
         self.family_agent_host = Some(host);
         self.plain_custody_checkpoint = true;
+        Ok(self)
+    }
+    #[cfg(all(target_os = "linux", feature = "integration"))]
+    pub(crate) fn with_family_worker_image(
+        mut self,
+        image: Arc<crate::code::linux_worker_image::PinnedWorkerImage>,
+    ) -> Result<Self> {
+        if self.family_agent_host.is_none() || self.code_worker_image.is_some() {
+            return Err(Error::PermissionDenied);
+        }
+        let authority = self
+            .native_authority
+            .as_ref()
+            .ok_or(Error::PermissionDenied)?;
+        {
+            let store = self.state.store.lock().map_err(|_| Error::Storage)?;
+            self.family_agent_host
+                .as_ref()
+                .ok_or(Error::PermissionDenied)?
+                .matches_engine(&store, authority)?;
+            image.check(
+                &store.flow(&authority.flow)?.definition,
+                Some(&self.code_worker),
+            )?;
+        }
+        self.code_worker_image = Some(image);
         Ok(self)
     }
     /// The legacy single-root host keeps its original matching policy.
@@ -2274,6 +2304,11 @@ impl Engine {
         cancel: CancellationToken,
         drive_lock: Arc<crate::store::DriverLock>,
     ) -> Result<Envelope> {
+        #[cfg(all(target_os = "linux", feature = "integration"))]
+        if self.family_agent_host.is_some() && self.code_worker_image.is_none() {
+            // A family cannot silently fall back to the legacy pathname worker.
+            return Err(Error::PermissionDenied);
+        }
         let cancel = cancel.child_token();
         let _cancellation = CodeCancellation(cancel.clone());
         let frozen: crate::code::frozen::FrozenInputs =
@@ -2282,6 +2317,35 @@ impl Engine {
         {
             let store = self.state.store.lock().unwrap();
             let flow = store.flow(&node.flow_instance_id)?;
+            if flow
+                .definition
+                .integration_worker
+                .as_ref()
+                .is_some_and(|worker| {
+                    worker.mode == crate::code::integration_worker::LINUX_FAMILY_MODE
+                })
+            {
+                #[cfg(all(target_os = "linux", feature = "integration"))]
+                {
+                    let authority = self
+                        .native_authority
+                        .as_ref()
+                        .ok_or(Error::PermissionDenied)?;
+                    if authority.flow != flow.id {
+                        return Err(Error::PermissionDenied);
+                    }
+                    self.family_agent_host
+                        .as_ref()
+                        .ok_or(Error::PermissionDenied)?
+                        .matches_engine(&store, authority)?;
+                    self.code_worker_image
+                        .as_ref()
+                        .ok_or(Error::PermissionDenied)?
+                        .check(&flow.definition, Some(&self.code_worker))?;
+                }
+                #[cfg(not(all(target_os = "linux", feature = "integration")))]
+                return Err(Error::PermissionDenied);
+            }
             store.verify_secret_bindings(&flow)?;
             crate::vault::bindings::validate_code_source(&flow.definition, code, &frozen)?;
         }
@@ -2303,6 +2367,8 @@ impl Engine {
             let id = node.id.clone();
             let flow_id = node.flow_instance_id.clone();
             let worker = self.code_worker.clone();
+            #[cfg(all(target_os = "linux", feature = "integration"))]
+            let worker_image = self.code_worker_image.clone();
             let provider = self.code_provider.clone();
             let vault = self.vault.clone();
             let known_secrets = self.known_secrets.clone();
@@ -2365,6 +2431,11 @@ impl Engine {
                         startup_permit: Some(startup_permit),
                     };
                     let supervisor = crate::code::supervisor::Supervisor::new(worker);
+                    #[cfg(all(target_os = "linux", feature = "integration"))]
+                    let supervisor = match worker_image {
+                        Some(image) => supervisor.with_worker_image(image)?,
+                        None => supervisor,
+                    };
                     #[cfg(feature = "test-hooks")]
                     let supervisor = match &state.code_trace {
                         Some(trace) => supervisor.with_trace(trace.clone()),

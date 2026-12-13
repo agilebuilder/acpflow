@@ -9,6 +9,8 @@ pub mod integration_worker;
 pub mod journal;
 pub mod ledger;
 pub mod lifetime;
+#[cfg(all(target_os = "linux", feature = "integration"))]
+pub(crate) mod linux_worker_image;
 #[cfg(target_os = "macos")]
 mod macos_process;
 mod platform;
