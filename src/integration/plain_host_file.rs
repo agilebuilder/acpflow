@@ -347,7 +347,12 @@ impl PlainHostFile {
         }
         let database = dunce::canonicalize(database).map_err(|_| Error::Configuration)?;
         let installation = Store::with_read_only_snapshot(&database, |store| {
-            if store.schema_version != 11 || super::guard::version(&store.connection)? != 2 {
+            // Declaration capture is setup metadata, not execution authority.
+            // Linux Question provisioning needs it before the explicit opt-in;
+            // full host matching and every execution path still require11.
+            let setup_schema = store.schema_version == 11
+                || (cfg!(target_os = "linux") && store.schema_version == 10);
+            if !setup_schema || super::guard::version(&store.connection)? != 2 {
                 return Err(Error::Transition);
             }
             sql(store.connection.query_row(
