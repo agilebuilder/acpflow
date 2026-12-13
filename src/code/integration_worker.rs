@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MODE: &str = "windows_plain_code_v1";
 /// Static private-family selection; never an execution or native capability.
 pub const FAMILY_MODE: &str = "windows_same_process_family_v1";
+/// Linux family metadata only; an actual retained family host is still required.
+pub const LINUX_FAMILY_MODE: &str = "linux_same_process_family_v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,17 +23,39 @@ pub struct IntegrationWorker {
 }
 impl IntegrationWorker {
     pub fn validate(&self) -> Result<()> {
-        if self.version != 1
-            || !matches!(self.mode.as_str(), MODE | FAMILY_MODE)
-            || self.executor != super::EXECUTOR_VERSION
-            || !self.asset.path.to_ascii_lowercase().ends_with(".exe")
-        {
+        if self.version != 1 || self.executor != super::EXECUTOR_VERSION {
             return Err(Error::Corrupt);
         }
-        Deployment::WindowsJob {
-            launcher: self.asset.clone(),
+        match self.mode.as_str() {
+            MODE | FAMILY_MODE => {
+                if !self.asset.path.to_ascii_lowercase().ends_with(".exe") {
+                    return Err(Error::Corrupt);
+                }
+                Deployment::WindowsJob {
+                    launcher: self.asset.clone(),
+                }
+                .validate_shape()
+            }
+            LINUX_FAMILY_MODE => {
+                if self.asset.path.ends_with('/')
+                    || self
+                        .asset
+                        .path
+                        .split('/')
+                        .skip(1)
+                        .any(|part| part.is_empty() || matches!(part, "." | ".."))
+                {
+                    return Err(Error::Corrupt);
+                }
+                // Shape-only: this neither selects nor delegates a cgroup.
+                Deployment::LinuxCgroup {
+                    launcher: self.asset.clone(),
+                    cgroup_root: "/".into(),
+                }
+                .validate_shape()
+            }
+            _ => Err(Error::Corrupt),
         }
-        .validate_shape()
     }
 
     /// Validate every possible graph edge, independently of its runtime condition.
@@ -41,7 +65,7 @@ impl IntegrationWorker {
             return Ok(());
         };
         worker.validate()?;
-        if worker.mode == FAMILY_MODE {
+        if matches!(worker.mode.as_str(), FAMILY_MODE | LINUX_FAMILY_MODE) {
             return validate_family(frozen, worker);
         }
         if frozen.code_executor.as_deref() != Some(worker.executor.as_str())
@@ -134,7 +158,11 @@ fn validate_family(frozen: &FrozenDefinition, worker: &IntegrationWorker) -> Res
         || descriptor
             .deployments
             .values()
-            .any(|value| !matches!(value, Deployment::WindowsJob { .. }))
+            .any(|value| match worker.mode.as_str() {
+                FAMILY_MODE => !matches!(value, Deployment::WindowsJob { .. }),
+                LINUX_FAMILY_MODE => !matches!(value, Deployment::LinuxCgroup { .. }),
+                _ => true,
+            })
     {
         return Err(Error::Corrupt);
     }
@@ -231,3 +259,7 @@ pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
 #[cfg(all(test, windows, feature = "integration"))]
 #[path = "../../tests/support/m3_family_metadata_independent.rs"]
 mod family_independent;
+
+#[cfg(all(test, feature = "integration"))]
+#[path = "../../tests/support/m3_linux_family_a1_independent.rs"]
+mod linux_family_a1_independent;
