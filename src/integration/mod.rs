@@ -18,6 +18,16 @@ pub(crate) mod family_setup;
 pub(crate) mod family_snapshot;
 #[cfg(target_os = "linux")]
 mod family_unadmitted;
+// Data codec first; the distinct original-owner Q/D issuer and relational
+// history verifier are still required before this origin can be enabled.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "unadmitted family writer and history reader pending"
+    )
+)]
+mod family_unadmitted_record;
 pub(crate) mod guard;
 pub(crate) mod guard2;
 pub(crate) mod inner_question;
