@@ -489,7 +489,7 @@ where
             let permissions = supports && request.meta.as_ref().and_then(|m|m.get(META)).is_some_and(|m|m["toolPermissions"]==true);
             initialize.permission.store(permissions,Ordering::Release);
             let forms = serde_json::to_value(&request.client_capabilities).map_err(unavailable)?;
-            let questions = permissions && !initialize.linux_configured() && forms.pointer("/elicitation/form").is_some_and(Value::is_object)
+            let questions = permissions && forms.pointer("/elicitation/form").is_some_and(Value::is_object)
                 && request.meta.as_ref().and_then(|m|m.get(META)).is_some_and(|m|m["interactions"]==true);
             initialize.question.store(questions,Ordering::Release);
             let mut response = InitializeResponse::new(ProtocolVersion::V1);

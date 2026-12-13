@@ -192,8 +192,25 @@ impl PlainHostFile {
     }
 
     pub(crate) fn matches_store(&self, store: &Store) -> Result<()> {
+        if store.schema_version != 11 {
+            return Err(Error::PermissionDenied);
+        }
+        self.matches_store_identity(store)
+    }
+
+    /// Trusted local setup only, never a Start/attach/execution selection.
+    /// The caller already read the strict CURRENT declaration and must run
+    /// full matches_store again after the existing question-schema transaction.
+    #[cfg(target_os = "linux")]
+    pub(super) fn matches_question_setup_store(&self, store: &Store) -> Result<()> {
+        if !self.linux_qualification || !matches!(store.schema_version, 10 | 11) {
+            return Err(Error::PermissionDenied);
+        }
+        self.matches_store_identity(store)
+    }
+
+    fn matches_store_identity(&self, store: &Store) -> Result<()> {
         if !self.platform_admitted()
-            || store.schema_version != 11
             || super::guard::version(&store.connection)? != 2
             || dunce::canonicalize(store.database_path()).map_err(|_| Error::Configuration)?
                 != self.declaration.database

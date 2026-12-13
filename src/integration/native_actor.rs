@@ -183,6 +183,17 @@ impl NativeController {
     pub fn decide(&self, caller: &Caller, request: &Request) -> Result<DecisionResult> {
         self.attached.owner.control().decide(caller, request)
     }
+    /// A durable answer on the original paused controller; never a drive.
+    pub fn answer_question(
+        &self,
+        caller: &Caller,
+        request: &Request,
+    ) -> Result<super::QuestionReceipt> {
+        self.attached
+            .owner
+            .control()
+            .answer_question(caller, request)
+    }
     pub async fn continue_operation(&self, caller: &Caller, request: &Request) -> Result<Outcome> {
         if !matches!(request.command(), Command::Continue { .. }) {
             return Err(Error::Transition);

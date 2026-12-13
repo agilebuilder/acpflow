@@ -353,6 +353,10 @@ impl LinuxPlainController {
     pub fn decide(&self, request: &Request) -> Result<DecisionResult> {
         self.native.decide(&self.caller, request)
     }
+    /// Commit only the answer using this session's actual paired Caller.
+    pub fn answer_question(&self, request: &Request) -> Result<super::QuestionReceipt> {
+        self.native.answer_question(&self.caller, request)
+    }
     pub async fn continue_operation(&self, request: &Request) -> Result<Outcome> {
         self.native.continue_operation(&self.caller, request).await
     }

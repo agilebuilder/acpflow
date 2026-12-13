@@ -766,15 +766,17 @@ impl Integration {
     }
     #[cfg(target_os = "linux")]
     pub(super) fn linux_mcp_supported(&self, bundle: &Bundle) -> Result<bool> {
-        if bundle.profile != "interactive_v1"
-            || bundle.definition.integration_worker.is_some()
-            || !bundle
-                .questions
-                .as_ref()
-                .and_then(|q| q.get("nodes"))
-                .and_then(Value::as_object)
-                .is_some_and(|nodes| nodes.is_empty())
-        {
+        if bundle.profile != "interactive_v1" || bundle.definition.integration_worker.is_some() {
+            return Ok(false);
+        }
+        let Some(value) = &bundle.questions else {
+            return Ok(false);
+        };
+        let Ok(policy) = super::question::QuestionPolicy::parse(event::encode(value)?.as_bytes())
+        else {
+            return Ok(false);
+        };
+        if policy.validate_nodes(&bundle.loaded()?).is_err() {
             return Ok(false);
         }
         if super::native::matches_plain_shape(&bundle.definition).is_err() {

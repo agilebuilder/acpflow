@@ -269,9 +269,25 @@ impl LaunchProfile {
             Integration::setup(Store::open(database)?)?
         };
         if let Some(plain) = &plain {
-            plain.matches_store(&integration.store)?;
+            #[cfg(target_os = "linux")]
+            let question_opt_in = matches!(host, Some(HostPath::LinuxPlain(_)))
+                && questions.is_some_and(|policy| !policy.is_empty());
+            #[cfg(not(target_os = "linux"))]
+            let question_opt_in = false;
+            if question_opt_in {
+                #[cfg(target_os = "linux")]
+                plain.matches_question_setup_store(&integration.store)?;
+            } else {
+                plain.matches_store(&integration.store)?;
+            }
             for entry in registrations {
                 plain.validate_registration(entry.definition, entry.workspace)?;
+            }
+            if question_opt_in {
+                // Opt in only after the actual Store/deployment/definitions
+                // match. Empty-policy setup keeps its prior schema behavior.
+                integration.store.enable_integration_questions()?;
+                plain.matches_store(&integration.store)?;
             }
             integration = integration.with_plain_agent_selection(plain.selection()?)?;
         } else if let Some(mixed) = &mixed {

@@ -47,6 +47,11 @@ struct Policy {
 #[serde(transparent)]
 pub struct QuestionPolicy(Policy);
 impl QuestionPolicy {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.nodes.is_empty()
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let value = raw_value(bytes, MAX_POLICY_BYTES)?;
         let policy: Policy = serde_json::from_value(value).map_err(|_| QuestionError::Invalid)?;

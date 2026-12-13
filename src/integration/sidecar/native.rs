@@ -285,9 +285,10 @@ pub(super) async fn action(
         Command::Decide { .. } => control
             .decide(&client.caller, &request)
             .and_then(|value| serde_json::to_value(value).map_err(|_| Error::Corrupt)),
-        Command::AnswerQuestion { .. } | Command::Attach { .. } | Command::Detach { .. } => {
-            Err(Error::PermissionDenied)
-        }
+        Command::AnswerQuestion { .. } => control
+            .answer_question(&client.caller, &request)
+            .and_then(|value| serde_json::to_value(value).map_err(|_| Error::Corrupt)),
+        Command::Attach { .. } | Command::Detach { .. } => Err(Error::PermissionDenied),
         Command::Cancel { .. } => match control.cancel(&client.caller, &request) {
             Ok(_) => {
                 let (reply, _) = oneshot::channel();
