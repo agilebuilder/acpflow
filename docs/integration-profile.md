@@ -1,8 +1,9 @@
 # Protected local bootstrap and lifecycle controls
 
 This is an experimental Rust foundation for integration transports, available
-with `--features integration`. It exposes an optional experimental ACP Runtime; HTTP sidecar and MCP export
-remain later integration work.
+with `--features integration`. It provides explicit limited ACP Runtime,
+paired HTTP sidecar and MCP export entries. Deployment, protocol and native
+scope restrictions remain specific to each entry and the MCP guide.
 
 ## Operator profile
 
@@ -303,4 +304,64 @@ uncertain Start that returned no driver. It does not create a user cancellation
 or implicit Continue. If the shared thirty-second cleanup observation remains
 uncertain, the same process stays in cleanup-only custody instead of returning
 success or discarding its last keeper. Native load, detach/recovery, broader
-native profiles, HTTP/sidecar and macOS remain separately gated.
+native profiles and macOS remain separately gated. The paired Linux HTTP
+entry below retains its own original authenticated session custody.
+
+
+## Explicit Linux Plain-Agent paired HTTP carrier
+
+The operator must first provision the same protected Linux declaration and
+registered interactive catalog described above: schema11/guard2, one non-secret
+Plain Agent with optional Gate/Approval, empty question policy, and a delegated
+cgroup domain already containing the engine process. No privilege elevation or
+host configuration change is performed. Qualify the Runtime deployment before
+use. Startup fixes the matching registered native revisions; restart the service
+to admit a newly registered revision. Current paired scopes remain live checks.
+
+Choose a numeric loopback address/port, then use the existing protected pairing:
+
+```text
+acpflow-sidecar pair --db ABS_DATABASE --file ABS_CREDENTIAL --origin http://127.0.0.1:PORT --workflow WORKFLOW --revision REVISION
+acpflow-sidecar serve --db ABS_DATABASE --listen 127.0.0.1:PORT --plain-agent-host ABS_LINUX_DECLARATION
+```
+
+The trusted Rust equivalent is
+`sidecar::serve_with_plain_host(database, bound_loopback_listener, declaration)`.
+The declaration is operator-only, never a request/header/credential option.
+Native host selection cannot be combined with `--worker`. The original service
+entry does not acquire native execution privileges by opening the same database.
+
+The paired credential supplies the HTTP identity; a provisioning profile's
+credential is not substituted for it. Use the existing Rust/TypeScript client
+and protected credential-file format. The same authenticated caller and original
+execution remain retained across202, a lost response body and new TCP connections.
+Reuse the SAME Start key, workflow, revision and input after a lost response to
+observe the original operation. No replay starts another producer or silently
+attaches/reconstructs an owner.
+
+Observe `/v1/operations/OPERATION` and its `/events` page. A real approval is
+submitted to `/decisions` with its current request ID, generation and controller
+epoch. That records a decision only. Only a separate `/continue` command resumes
+the retained original controller; observation and decisions never drive work.
+Ordinary HTTP does not create an ACP Conversation or its Conversation-only
+continuation-history event.
+
+Business terminal status can precede native retirement. During that interval
+the server preserves real status/controller phase, keeps final output null and
+holds terminal event progress behind the original native-release barrier.
+Successful final output requires authentic closure, Detached and released
+custody, not status alone. Current authorization is checked again after waits;
+event-page and expired-cursor snapshots obey the same publication restrictions.
+The example waiting helper uses the existing phase/output fields and deadline,
+without a new automatic-wait/retry API.
+
+An individual observer/TCP EOF does not end an accepted execution. Principal
+revocation and service shutdown close admissions and fence all original incurred
+custody, including an uncertain Start with no returned driver. Cleanup fairly
+joins native and legacy duties under one shared observation window. Unknown
+cleanup leaves the SAME process in cleanup-only custody; it cannot fabricate
+success, request business cancellation or discard its last keeper.
+
+Native Attach/Detach, questions, secrets, Code/workers, fan-out/loop and broader
+native profiles remain outside this entry. Its finite ordinary Rust HTTP evidence
+does not qualify other platforms, Runtime providers or every SDK lifecycle.

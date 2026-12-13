@@ -80,9 +80,10 @@ Normal terminal shutdown is supported; active detach, reattach, crash recovery,
 complete secret profiles and new platform-native guarantees remain disabled pending
 phase3.2 evidence. Trusted Rust owners have a separate explicit
 [Windows secret-only configuration](integration-secret-native.md); it does not
-unlock the CLI, sidecar, MCP or ACP adapter. Missing closure stays busy/quarantined. An experimental ACP
-adapter now serves the limited profile described below; sidecar, SDK and MCP
-transports remain later checkpoints. Default-feature databases and legacy frozen
+unlock the CLI, sidecar, MCP or ACP adapter. Explicit narrow Linux Plain-Agent
+ACP, MCP and paired HTTP entries are documented in the profile/MCP guides;
+their opt-in deployment does not enable broader native profiles or recovery.
+Default-feature databases and legacy frozen
 history remain unchanged; schema10 setup is explicit.
 
 See [protected bootstrap and lifecycle controls](integration-profile.md) for
