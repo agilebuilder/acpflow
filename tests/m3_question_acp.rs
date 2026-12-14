@@ -153,6 +153,17 @@ async fn start(lab: &Lab, r: &mut Reader, w: &mut Writer, sid: &str) -> Value {
         }
     }
 }
+fn current_snapshot<'a>(note: &'a Value, sid: &str, operation: &Value) -> Option<&'a Value> {
+    let view = &note["params"]["_meta"]["acpflow/integration"];
+    let snapshot = &view["snapshot"];
+    (note["method"] == "_acpflow/view"
+        && note["params"]["sessionId"] == sid
+        && view["v"] == 1
+        && view["kind"] == "current"
+        && operation.is_string()
+        && &snapshot["operation"]["operationId"] == operation)
+        .then_some(snapshot)
+}
 fn prompts(lab: &Lab) -> usize {
     std::fs::read_to_string(lab.root.join("trace.jsonl"))
         .unwrap()
@@ -180,13 +191,10 @@ async fn actual_outer_native_outcomes_record_once_then_require_explicit_continue
         .await;
         let snapshot = loop {
             let note = line(&mut r).await;
-            if let Some(text) = note
-                .pointer("/params/update/content/text")
-                .and_then(Value::as_str)
-                && let Ok(snapshot) = serde_json::from_str::<Value>(text)
+            if let Some(snapshot) = current_snapshot(&note, &sid, &binding["operationId"])
                 && snapshot["questions"][0]["status"] == "answered"
             {
-                break snapshot;
+                break snapshot.clone();
             }
         };
         assert_eq!(snapshot["continuationRequired"], true);
@@ -205,11 +213,7 @@ async fn actual_outer_native_outcomes_record_once_then_require_explicit_continue
         assert!(done.get("result").is_some());
         let final_view = notes
             .iter()
-            .filter_map(|v| {
-                v.pointer("/params/update/content/text")
-                    .and_then(Value::as_str)
-            })
-            .filter_map(|t| serde_json::from_str::<Value>(t).ok())
+            .filter_map(|v| current_snapshot(v, &sid, &binding["operationId"]))
             .find(|v| v["operation"]["status"] == "succeeded")
             .unwrap();
         assert_eq!(final_view["output"]["structured"]["done"], true);
