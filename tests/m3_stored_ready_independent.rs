@@ -234,6 +234,18 @@ fn independent_stored_actual_record_legacy_bytes_and_wrong_purpose_refusal() {
     pending["origin"]["purpose"] = binding();
     let decoded: LaunchRecord = serde_json::from_value(pending.clone()).unwrap();
     assert!(decoded.legacy_ready().is_err());
-    pending["ready"] = json!({"plain_v1":plain(true)});
-    assert!(serde_json::from_value::<LaunchRecord>(pending).is_err());
+    // A matching tagged Ready represents Owned, before authorization.
+    let mut owned = pending;
+    owned["ready"] = json!({"plain_v1":plain(true)});
+    let decoded: LaunchRecord = serde_json::from_value(owned.clone()).unwrap();
+    assert!(!decoded.authorized && !decoded.revoked && !decoded.closed);
+    assert!(decoded.legacy_ready().is_err());
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), owned);
+
+    let mut wrong_epoch = owned.clone();
+    wrong_epoch["ready"]["plain_v1"]["purpose"]["controller_epoch"] = json!(10);
+    assert!(serde_json::from_value::<LaunchRecord>(wrong_epoch).is_err());
+    let mut wrong_credential = owned;
+    wrong_credential["ready"]["plain_v1"]["native"]["credential"]["index"] = json!(18);
+    assert!(serde_json::from_value::<LaunchRecord>(wrong_credential).is_err());
 }
