@@ -1897,6 +1897,8 @@ fn offer_question(
     let pending = api
         .questions(&session.caller, operation)
         .map_err(start_error)?;
+    // The views are owned. Publication rechecks access under this same mutex.
+    drop(api);
     let Some(view) = pending.into_iter().find(|q| q.status == "pending") else {
         return Ok(None);
     };
