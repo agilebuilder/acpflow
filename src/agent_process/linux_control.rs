@@ -6,7 +6,9 @@ use super::*;
 #[path = "plain_linux_control.rs"]
 mod plain;
 #[cfg(feature = "integration")]
-pub(super) use plain::{CheckedPlainReady, confirm_plain_exit, plain_parent_exited, plain_recorded_cell};
+pub(super) use plain::{
+    CheckedPlainReady, confirm_plain_exit, plain_parent_exited, plain_recorded_cell,
+};
 use std::{
     fs::File,
     os::{

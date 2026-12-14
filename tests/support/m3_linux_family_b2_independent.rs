@@ -324,9 +324,10 @@ impl Case {
                 let expected = crate::vault::bindings::BindingSet {
                     version: 1,
                     vault_uuid: reference.vault_uuid.clone(),
-                    nodes: BTreeMap::from([("S".into(), BTreeMap::from([
-                        ("B2_SECRET".into(), reference.revision.clone()),
-                    ]))]),
+                    nodes: BTreeMap::from([(
+                        "S".into(),
+                        BTreeMap::from([("B2_SECRET".into(), reference.revision.clone())]),
+                    )]),
                 };
                 if reference.name != "B2_SECRET"
                     || flow.definition.secret_bindings.as_ref() != Some(&expected)
@@ -337,13 +338,23 @@ impl Case {
                     "SELECT flow_instance_id,node_id,name,vault_uuid,revision FROM secret_bindings ORDER BY flow_instance_id,node_id,name,vault_uuid,revision",
                 ))?;
                 let rows = crate::store::sql(statement.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?, row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
                 }))?;
                 let rows = crate::store::sql(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-                if rows != vec![(self.flow.clone(), "S".into(), "B2_SECRET".into(),
-                    reference.vault_uuid.clone(), reference.revision.clone())]
+                if rows
+                    != vec![(
+                        self.flow.clone(),
+                        "S".into(),
+                        "B2_SECRET".into(),
+                        reference.vault_uuid.clone(),
+                        reference.revision.clone(),
+                    )]
                 {
                     return Err(Error::Corrupt);
                 }
@@ -351,7 +362,11 @@ impl Case {
                     "SELECT flow_instance_id,revision,released FROM secret_pins ORDER BY flow_instance_id,revision,released",
                 ))?;
                 let pins = crate::store::sql(statement.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
                 }))?;
                 let pins = crate::store::sql(pins.collect::<rusqlite::Result<Vec<_>>>())?;
                 if pins != vec![(self.flow.clone(), reference.revision.clone(), 0_i64)] {
@@ -619,7 +634,10 @@ impl BatchAttempt {
         BATCH_FAILED.store(true, Ordering::SeqCst);
     }
     fn disarm_after_success(&mut self) {
-        assert!(!BATCH_FAILED.load(Ordering::SeqCst), "B2 batch failure stays latched");
+        assert!(
+            !BATCH_FAILED.load(Ordering::SeqCst),
+            "B2 batch failure stays latched"
+        );
         self.armed = false;
     }
 }
