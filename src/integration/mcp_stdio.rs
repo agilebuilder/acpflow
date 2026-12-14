@@ -150,7 +150,7 @@ pub async fn run_with_plain_host(
         let (profile, session) =
             super::profile::LinuxPlainLaunchProfile::open(profile, host)?.into_mcp()?;
         let (api, caller) = session.mcp_context()?;
-        return serve(
+        serve(
             profile,
             api,
             caller,
@@ -160,7 +160,7 @@ pub async fn run_with_plain_host(
             input,
             output,
         )
-        .await;
+        .await
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -319,25 +319,29 @@ async fn serve(
                         }
                         "initialize" if !negotiated => error(id,-32602,"invalid_initialize_params"),
                         "ping" if negotiated => json!({"jsonrpc":"2.0","id":id,"result":{}}),
-                        "tools/list" if initialized && list_params(request.get("params")) => match {
-                            #[cfg(target_os = "linux")]
-                            { if let Some(session) = &connection.linux { session.mcp_tools(forms) } else { mcp::tools_for(&api,&caller,profile.catalog(),forms) } }
-                            #[cfg(not(target_os = "linux"))]
-                            { mcp::tools_for(&api,&caller,profile.catalog(),forms) }
-                        } {
-                            Ok(tools) => json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}}),
-                            Err(_) => error(id,-32000,"catalog_unavailable"),
+                        "tools/list" if initialized && list_params(request.get("params")) => {
+                            let listed = {
+                                #[cfg(target_os = "linux")]
+                                { if let Some(session) = &connection.linux { session.mcp_tools(forms) } else { mcp::tools_for(&api,&caller,profile.catalog(),forms) } }
+                                #[cfg(not(target_os = "linux"))]
+                                { mcp::tools_for(&api,&caller,profile.catalog(),forms) }
+                            };
+                            match listed {
+                                Ok(tools) => json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}}),
+                                Err(_) => error(id,-32000,"catalog_unavailable"),
+                            }
                         },
                         "tools/call" if initialized && active.is_none() && call_params(&request["params"]) => {
                             if retired.len()>=MAX_CUSTODY {
-                                let response=match {
+                                let replayed = {
                                     #[cfg(target_os = "linux")]
                                     { if let Some(session) = &connection.linux {
                                         mcp::replay_linux(session,&api,&caller,request["params"]["name"].as_str().unwrap_or(""),&request["params"]["arguments"],forms)
                                     } else { mcp::replay_for(&api,&caller,profile.catalog(),request["params"]["name"].as_str().unwrap_or(""),&request["params"]["arguments"],forms) } }
                                     #[cfg(not(target_os = "linux"))]
                                     { mcp::replay_for(&api,&caller,profile.catalog(),request["params"]["name"].as_str().unwrap_or(""),&request["params"]["arguments"],forms) }
-                                } {
+                                };
+                                let response=match replayed {
                                     Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                                     Err(_) => error(id,-32000,"busy"),
                                 };
@@ -345,7 +349,7 @@ async fn serve(
                                 continue;
                             }
                             let broker=forms.then(||super::mcp_form::Broker {caller:caller.clone(),prompts:prompts.clone()});
-                            match {
+                            let started = {
                                 #[cfg(target_os = "linux")]
                                 { if let Some(session) = &connection.linux {
                                     mcp::start_linux(session,&api,&caller,request["params"]["name"].as_str().unwrap_or(""),&request["params"]["arguments"],broker)
@@ -354,7 +358,8 @@ async fn serve(
                                 } }
                                 #[cfg(not(target_os = "linux"))]
                                 { mcp::start_for(&mut api,&caller,profile.catalog(),request["params"]["name"].as_str().unwrap_or(""),&request["params"]["arguments"],profile.worker(),broker).await }
-                            } {
+                            };
+                            match started {
                                 Ok(mcp::Call::Ready(result)) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                                 Ok(mcp::Call::Running(driver)) => {
                                     active_params = call_identity(&request["params"]);

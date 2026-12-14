@@ -239,16 +239,6 @@ impl Control {
             deadline,
         })
     }
-    #[cfg(test)]
-    pub(in crate::agent_process) fn write_invalid_plain_frame_for_test(
-        &mut self,
-        value: &serde_json::Value,
-    ) -> Result<()> {
-        if self.plain_ready.is_none() || self.sending || self.authorized {
-            return Err(Error::Transition);
-        }
-        write_frame(self.stream.as_mut().ok_or(Error::Transition)?, value)
-    }
     pub(in crate::agent_process) fn prepare_plain(
         &mut self,
         credential: &Guard,

@@ -233,10 +233,10 @@ impl NativeController {
         #[cfg(target_os = "linux")]
         impl Drop for LocalReply {
             fn drop(&mut self) {
-                if !self.replied {
-                    if let Some(owner) = &self.owner {
-                        owner.request_stop();
-                    }
+                if !self.replied
+                    && let Some(owner) = &self.owner
+                {
+                    owner.request_stop();
                 }
             }
         }

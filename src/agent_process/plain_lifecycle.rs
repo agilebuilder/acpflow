@@ -6,11 +6,11 @@ use crate::{
 };
 use std::sync::{Arc, atomic::Ordering};
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 std::thread_local! {
     static LOSE_CLOSE_OBSERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn lose_plain_close_observation() {
     LOSE_CLOSE_OBSERVATION.with(|flag| flag.set(true));
 }
@@ -198,11 +198,11 @@ impl Store {
             None,
             |_, _| Ok(false),
         )?;
-        #[cfg(test)]
+        #[cfg(all(test, windows))]
         if result.inserted && LOSE_CLOSE_OBSERVATION.with(|flag| flag.replace(false)) {
             return Err(Error::Storage);
         }
-        #[cfg(not(test))]
+        #[cfg(not(all(test, windows)))]
         let _ = result;
         Ok(())
     }

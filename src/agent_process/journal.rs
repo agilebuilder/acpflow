@@ -25,13 +25,13 @@ mod plain_session;
 #[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
 #[path = "plain_started.rs"]
 mod plain_started;
-#[cfg(all(feature = "integration", any(windows, target_os = "linux"), test))]
+#[cfg(all(feature = "integration", windows, test))]
 pub(crate) use plain_authorized::{
     lose_plain_authorize_observation, lose_plain_sending_observation,
 };
 #[cfg(all(feature = "integration", any(windows, target_os = "linux")))]
 pub(crate) use plain_lifecycle::PlainFact;
-#[cfg(all(feature = "integration", any(windows, target_os = "linux"), test))]
+#[cfg(all(feature = "integration", windows, test))]
 pub(crate) use plain_lifecycle::lose_plain_close_observation;
 #[cfg(all(feature = "integration", any(windows, target_os = "linux"), test))]
 pub(crate) use plain_started::lose_next_commit_observation;

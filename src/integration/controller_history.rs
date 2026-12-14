@@ -99,11 +99,11 @@ impl Replay<'_> {
         if event.seq <= self.last_seq || event.flow_instance_id != self.root {
             return Err(Error::Corrupt);
         }
-        if let Some(marker) = self.unadmitted_pending {
-            if event.kind != "IntegrationDriverDetached" || marker.checked_add(1) != Some(event.seq)
-            {
-                return Err(Error::Corrupt);
-            }
+        if let Some(marker) = self.unadmitted_pending
+            && (event.kind != "IntegrationDriverDetached"
+                || marker.checked_add(1) != Some(event.seq))
+        {
+            return Err(Error::Corrupt);
         }
         self.last_seq = event.seq;
         let control = matches!(

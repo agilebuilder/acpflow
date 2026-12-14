@@ -390,7 +390,7 @@ where
         if profile.worker().is_some() {
             return Err(crate::Error::PermissionDenied);
         }
-        return Ok(serve_inner(
+        Ok(serve_inner(
             profile,
             None,
             None,
@@ -400,7 +400,7 @@ where
             input,
             output,
         )
-        .await);
+        .await)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -493,7 +493,7 @@ where
                 && request.meta.as_ref().and_then(|m|m.get(META)).is_some_and(|m|m["interactions"]==true);
             initialize.question.store(questions,Ordering::Release);
             let mut response = InitializeResponse::new(ProtocolVersion::V1);
-            response.agent_capabilities.load_session=!initialize.native_configured();
+            response.agent_capabilities.load_session = !initialize.native_configured();
             response.meta = Some(serde_json::from_value(json!({META:{"v":1,"profile":"workflow_catalog_v1","catalog":initialize.profile.catalog(),"load":(!initialize.native_configured()),"conversationVersion":1,"interactions":questions,"activeRecovery":false,"workflowApproval":true,"explicitContinue":true,"toolPermissions":true,"eventReplay":true,"projectionVersion":1}})).map_err(unavailable)?);
             responder.respond(response)
         },agent_client_protocol::on_receive_request!())
@@ -894,7 +894,14 @@ async fn turn(
         } else {
             None
         };
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let replay: Option<super::facade::StartReceipt> = {
+            if session.native {
+                return Err(error(-32015));
+            }
+            None
+        };
+        #[cfg(target_os = "linux")]
         let replay: Option<super::facade::StartReceipt> =
             if session.native && !super::marked_owner::incurred(&session.caller).is_empty() {
                 Some(super::facade::StartReceipt {

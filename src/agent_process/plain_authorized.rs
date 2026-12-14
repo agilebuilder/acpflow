@@ -6,16 +6,16 @@ use crate::{
 };
 use std::sync::{Arc, atomic::Ordering};
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 std::thread_local! {
     static LOSE_AUTHORIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LOSE_SENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn lose_plain_authorize_observation() {
     LOSE_AUTHORIZE.with(|flag| flag.set(true));
 }
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn lose_plain_sending_observation() {
     LOSE_SENDING.with(|flag| flag.set(true));
 }
@@ -113,7 +113,7 @@ impl Store {
             None,
             |_, _| Ok(false),
         )?;
-        #[cfg(test)]
+        #[cfg(all(test, windows))]
         if result.inserted && LOSE_AUTHORIZE.with(|flag| flag.replace(false)) {
             return Err(Error::Storage);
         }
@@ -160,7 +160,7 @@ impl Store {
         // Memory-only, short Scope mark. No frame I/O while this tx is open.
         mark()?;
         store::sql(tx.commit())?;
-        #[cfg(test)]
+        #[cfg(all(test, windows))]
         if LOSE_SENDING.with(|flag| flag.replace(false)) {
             return Err(Error::Storage);
         }

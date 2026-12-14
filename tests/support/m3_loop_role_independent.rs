@@ -490,10 +490,9 @@ async fn independent_loop_two_round_role_reuse_first_revision_and_full_native_d(
         .events(Some(&a.root))
         .unwrap()
         .into_iter()
-        .filter(|e| {
+        .rfind(|e| {
             e.kind == "SessionReady" && e.node_instance_id.as_deref() == Some(p2.id.as_str())
         })
-        .last()
         .unwrap();
     assert!(ready.payload["agent_launch_nonce"] == plain.nonce);
     let rows = f.records();
@@ -569,10 +568,9 @@ async fn independent_loop_retained_question_approval_reset_sibling_and_revoked_c
     let events = store.events(Some(&a.root)).unwrap();
     let ready = events
         .iter()
-        .filter(|e| {
+        .rfind(|e| {
             e.kind == "SessionReady" && e.node_instance_id.as_deref() == Some(first.id.as_str())
         })
-        .last()
         .unwrap();
     let nonce = ready.payload["agent_launch_nonce"]
         .as_str()

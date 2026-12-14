@@ -16,7 +16,12 @@ pub(crate) mod credential;
 #[path = "agent_process/credential_linux.rs"]
 pub(crate) mod credential;
 /// Test access to the existing native vacancy primitive; no receipt is minted.
-#[cfg(all(test, target_os = "linux", feature = "integration"))]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "integration",
+    feature = "test-hooks"
+))]
 pub(crate) fn test_plain_credential_vacancy(
     path: &std::path::Path,
     expected: &Credential,

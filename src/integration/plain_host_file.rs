@@ -86,11 +86,11 @@ impl PlainHostFile {
     pub(crate) fn read_linux_recovery(path: &Path) -> Result<Self> {
         Self::read_local_with_assets(path, true, false)
     }
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
     pub(crate) fn read_linux_recovery_qualification(path: &Path) -> Result<Self> {
         Self::read_linux_recovery(path)
     }
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
     pub(crate) fn recovery_selection_linux_qualification(
         &self,
         store: &Store,
@@ -152,14 +152,14 @@ impl PlainHostFile {
     }
 
     fn platform_admitted(&self) -> bool {
-        if cfg!(windows) {
-            return true;
-        }
         #[cfg(target_os = "linux")]
-        if self.linux_qualification {
-            return true;
+        {
+            self.linux_qualification
         }
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            cfg!(windows)
+        }
     }
 
     #[cfg(target_os = "linux")]

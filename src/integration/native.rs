@@ -96,6 +96,7 @@ pub(crate) fn secret_only(frozen: &FrozenDefinition) -> bool {
 
 /// Closed cleanup shape for an authenticated marked family, not a Start grant.
 /// Secret-only derived children keep the original separate profile.
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn marked_cleanup_family(frozen: &FrozenDefinition, workspace: &Path) -> Result<bool> {
     let Some(descriptor) = &frozen.plain_agent_custody else {
         return Ok(false);
@@ -293,14 +294,14 @@ impl PlainAgentHost {
         Ok(host)
     }
     fn platform_admitted(&self) -> bool {
-        if cfg!(windows) {
-            return true;
-        }
         #[cfg(target_os = "linux")]
-        if self.linux_qualification {
-            return true;
+        {
+            self.linux_qualification
         }
-        false
+        #[cfg(not(target_os = "linux"))]
+        {
+            cfg!(windows)
+        }
     }
 
     /// Only a genuinely admitted private declaration can construct the test

@@ -4,7 +4,6 @@
 use crate::{
     Error,
     definition::LoadedDefinition,
-    event,
     integration::{
         facade::{Caller, ControllerPhase, Integration},
         plain_local::{LinuxPlainSession, LinuxPlainStart},

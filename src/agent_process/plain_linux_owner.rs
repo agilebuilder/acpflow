@@ -532,37 +532,6 @@ impl PlainOwner {
         resources.sent = true;
         Ok(())
     }
-    #[cfg(test)]
-    pub(crate) fn seal_scope_for_test(&self) -> Result<()> {
-        self.0.scope.seal()
-    }
-    #[cfg(test)]
-    pub(crate) fn disconnect_for_test(&self) -> Result<()> {
-        self.0
-            .resources
-            .lock()
-            .map_err(|_| Error::Storage)?
-            .control
-            .revoke()
-    }
-    #[cfg(test)]
-    pub(crate) fn write_invalid_frame_for_test(&self, value: &serde_json::Value) -> Result<()> {
-        let bytes = serde_json::to_vec(value).map_err(|_| Error::Corrupt)?;
-        // This negative-test seam cannot send a valid matching authorization.
-        if plain_protocol::PlainAuthorization::parse(&bytes).is_ok_and(|request| {
-            request.origin == self.0.request.origin
-                && request.nonce == self.0.request.nonce
-                && request.protocol == self.0.request.protocol
-        }) {
-            return Err(Error::PermissionDenied);
-        }
-        self.0
-            .resources
-            .lock()
-            .map_err(|_| Error::Storage)?
-            .control
-            .write_invalid_plain_frame_for_test(value)
-    }
     /// Stop admission and the exact owned transport/tree without a Store write.
     /// This is not a drain/Closed receipt. Retained proofs/resources remain owned.
     pub fn stop_origin(&self) -> Result<()> {

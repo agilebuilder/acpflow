@@ -587,6 +587,7 @@ pub struct StartReceipt {
     pub view: OperationView,
     pub controller: Option<Controller>,
 }
+type RetainStart<'a> = dyn FnMut(Controller, StartRetention, &mut Store) -> Result<()> + 'a;
 enum StartRetention {
     Known,
     Failed,
@@ -664,7 +665,7 @@ impl Integration {
         Ok(self)
     }
     /// Private qualification compatibility; real checks use the ordinary path.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
     pub(crate) fn with_linux_plain_recovery_host_qualification(
         self,
         selection: super::native::PlainAgentSelection,
@@ -1404,7 +1405,7 @@ impl Integration {
         caller: &Caller,
         request: &Request,
         conversation: Option<&super::conversation::Conversation>,
-        retainer: Option<&mut dyn FnMut(Controller, StartRetention, &mut Store) -> Result<()>>,
+        retainer: Option<&mut RetainStart<'_>>,
         _initial_caller: Option<Arc<Caller>>,
     ) -> Result<StartReceipt> {
         let Command::Start {

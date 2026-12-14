@@ -26,7 +26,7 @@ pub(crate) mod guard;
 pub(crate) mod guard2;
 pub(crate) mod inner_question;
 pub mod interaction;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
 mod linux_cold_qualification;
 pub mod live;
 #[cfg(any(windows, target_os = "linux"))]
