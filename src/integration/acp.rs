@@ -75,6 +75,73 @@ struct Slot {
     #[cfg(target_os = "linux")]
     linux_controllers: Vec<Arc<super::plain_local::LinuxPlainController>>,
 }
+#[derive(Default)]
+struct PublicationWake {
+    signal: Notify,
+    pending: AtomicBool,
+}
+impl PublicationWake {
+    fn notify_one(&self) {
+        self.pending.store(true, Ordering::Release);
+        self.signal.notify_one();
+    }
+
+    // Called only under the delivery lock. A background task can consume a
+    // permit and then queue behind the prompt. Do not re-render an oversized
+    // bundle for that stale permit while the prompt waits to authorize its
+    // error reply. Never clear a notification that arrived during the read.
+    fn project<T>(
+        &self,
+        current: bool,
+        read: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        let pending = self.pending.swap(false, Ordering::AcqRel);
+        if !current && !pending {
+            return Ok(None);
+        }
+        let result = read();
+        if current && pending && !matches!(&result, Err(e) if i32::from(e.code) == -32013) {
+            self.pending.store(true, Ordering::Release);
+        }
+        result.map(Some)
+    }
+}
+#[cfg(test)]
+mod publication_wake_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_wake_is_covered_only_by_an_oversized_projection() {
+        let wake = PublicationWake::default();
+        wake.notify_one();
+        wake.signal.notified().await;
+        assert!(wake.project::<()>(true, || Err(error(-32013))).is_err());
+        assert_eq!(wake.project(false, || Ok(1)).unwrap(), None);
+        assert_eq!(wake.project(true, || Ok(2)).unwrap(), Some(2));
+
+        for result in [Ok(()), Err(error(-32018)), Err(error(-32014))] {
+            wake.notify_one();
+            wake.signal.notified().await;
+            let _ = wake.project(true, || result);
+            assert_eq!(wake.project(false, || Ok(3)).unwrap(), Some(3));
+        }
+    }
+
+    #[test]
+    fn later_change_survives_an_oversized_projection() {
+        let wake = PublicationWake::default();
+        wake.notify_one();
+        let result = wake.project::<()>(true, || {
+            wake.notify_one();
+            Err(error(-32013))
+        });
+        assert!(result.is_err());
+        assert_eq!(wake.project(false, || Ok(1)).unwrap(), Some(1));
+        wake.notify_one();
+        assert_eq!(wake.project(false, || Ok(2)).unwrap(), Some(2));
+    }
+}
+
 struct Session {
     caller: Arc<Caller>,
     native: bool,
@@ -85,7 +152,7 @@ struct Session {
     slot: Mutex<Slot>,
     prompt: AtomicBool,
     delivery: tokio::sync::Mutex<i64>,
-    changed: Arc<Notify>,
+    changed: Arc<PublicationWake>,
     publisher: Mutex<Option<JoinHandle<()>>>,
 }
 impl Session {
@@ -105,7 +172,7 @@ impl Session {
             slot: Mutex::default(),
             prompt: AtomicBool::new(false),
             delivery: tokio::sync::Mutex::new(0),
-            changed: Arc::new(Notify::new()),
+            changed: Arc::new(PublicationWake::default()),
             publisher: Mutex::default(),
         })
     }
@@ -125,7 +192,7 @@ impl Session {
             slot: Mutex::default(),
             prompt: AtomicBool::new(false),
             delivery: tokio::sync::Mutex::new(0),
-            changed: Arc::new(Notify::new()),
+            changed: Arc::new(PublicationWake::default()),
             publisher: Mutex::default(),
         })
     }
@@ -619,15 +686,19 @@ fn start_publisher(session: &Arc<Session>, sink: EventSink) -> Result<(), Error>
     let changed = session.changed.clone();
     let task = tokio::spawn(async move {
         loop {
-            tokio::select! {_ = sink.closed()=>return, _ = changed.notified()=>{}}
+            tokio::select! {_ = sink.closed()=>return, _ = changed.signal.notified()=>{}}
             let Some(session) = weak.upgrade() else {
                 return;
             };
             if let Err(cause) = deliver(&session, &sink, false).await {
                 // Rendering limits are reported by the owning prompt; do not
                 // turn them into EOF before its fixed classification can flush.
-                if !matches!(i32::from(cause.code), -32013 | -32018) {
-                    sink.disconnect();
+                match i32::from(cause.code) {
+                    // Wait for an actual new notification. In particular, a
+                    // retained owner can finish while projection is in flight.
+                    -32013 => continue,
+                    -32018 => return,
+                    _ => sink.disconnect(),
                 }
                 return;
             }
@@ -660,7 +731,9 @@ async fn deliver(session: &Session, sink: &EventSink, current: bool) -> Result<(
     // A single bounded publisher per session; Engine observers only notify it.
     // The cursor advances after flush and is connection-local, never persisted.
     let mut after = session.delivery.lock().await;
-    let mut bundle = bundle(session)?;
+    let Some(mut bundle) = session.changed.project(current, || bundle(session))? else {
+        return Ok(());
+    };
     let floor = bundle
         .history
         .excluded_through
