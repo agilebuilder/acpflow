@@ -726,6 +726,13 @@ fn independent_controller_hard_kill_and_readonly_unknown_job_confirmation() {
     assert!(unrelated.child().try_wait().unwrap().is_none());
     assert_eq!(active(replacement.as_raw_handle()), 1);
     unrelated.kill_wait();
+    // The process handle can signal before job accounting observes the exit.
+    // Establish emptiness through the retained handle before querying by name.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while active(replacement.as_raw_handle()) != 0 {
+        assert!(Instant::now() < deadline, "replacement job stayed active");
+        std::thread::yield_now();
+    }
     assert!(agent_process::confirm_exit(&ready).unwrap());
     let mut bad = ready;
     bad.protocol = "other".into();
