@@ -31,6 +31,10 @@ fn read_frame() -> String {
     String::from_utf8(bytes).unwrap()
 }
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().skip(1).eq(["--check-peer-image"]) {
+        return;
+    }
     let path = std::env::current_exe().unwrap();
     let mode = Path::new(&path).file_stem().unwrap().to_str().unwrap();
     let ready = concat!(

@@ -120,6 +120,30 @@ impl PeerBundle {
             .path()
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         fs::copy(&self.binary, &path).unwrap();
+        // Measure first image launch separately from the timed protocol.
+        // The real peer still runs under the unmodified Engine supervisor.
+        #[cfg(windows)]
+        {
+            let start = Instant::now();
+            let mut probe = Command::new(&path)
+                .arg("--check-peer-image")
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap();
+            let status = loop {
+                if let Some(status) = probe.try_wait().unwrap() {
+                    break status;
+                }
+                if start.elapsed() >= Duration::from_secs(30) {
+                    let _ = probe.kill();
+                    probe.wait().unwrap();
+                    panic!("protocol peer image check timed out");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            eprintln!("peer image startup (ms) {}", start.elapsed().as_millis());
+            assert!(status.success(), "protocol peer image check failed");
+        }
         path
     }
 }
@@ -612,7 +636,11 @@ fn classified_engine_cases(peers: &PeerBundle) {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].attempt, 1);
         let ledger = store.code_ledger(&nodes[0].id).unwrap().unwrap();
-        if ledger.episode_count != 1 || format!("{:?}", outcome.status) != "Failed" {
+        let terminal = terminal_decision_audit::audit(&events, "worker", false);
+        if terminal.is_err()
+            || ledger.episode_count != 1
+            || format!("{:?}", outcome.status) != "Failed"
+        {
             // Retain bounded episode evidence without inferring frame receipt.
             // The audit checks durable classification order, including the
             // prohibition on controls after a permanent decision.
@@ -671,7 +699,7 @@ fn classified_engine_cases(peers: &PeerBundle) {
         // Audit durable classification order, not an unobserved frame boundary.
         // Complete-frame classification is mandatory in the typed cases.
         // Retry prefixes do not establish their own cause or frame chronology.
-        let summary = terminal_decision_audit::audit(&events, "worker", false).unwrap();
+        let summary = terminal.unwrap();
         assert_eq!(ledger.episode_count, summary.episodes, "{mode}");
         assert!(
             summary.owned >= 1,

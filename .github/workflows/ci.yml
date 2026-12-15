@@ -40,16 +40,30 @@ jobs:
       - name: Build paired worker and test fixtures
         run: cargo +stable build --locked --all-features --bins
       - name: Compile default test targets
-        run: cargo +stable test --locked --no-run
+        # Keep the real KDF parameters and all default assertions. Optimize
+        # only the expensive password hashing dependency for this suite.
+        run: cargo +stable test --config profile.test.package.argon2.opt-level=3 --locked --no-run
         timeout-minutes: 10
+      - name: Check the Windows worker image before timed lifecycle fixtures
+        if: matrix.os == 'windows-latest'
+        shell: python -I {0}
+        run: |
+          import os, subprocess, time
+          start = time.monotonic()
+          # No arguments and no payload must produce the worker refusal.
+          result = subprocess.run([os.environ["ACPFLOW_VERIFY_ACTIVE_WORKER"]],
+                                  stdin=subprocess.DEVNULL, timeout=30)
+          print("Worker image startup (ms)", round((time.monotonic() - start) * 1000))
+          if result.returncode != 70:
+              raise SystemExit("Expected worker to refuse missing limits")
       - name: Default tests on Windows and Linux
         if: matrix.os != 'macos-latest'
-        run: cargo +stable test --locked --no-fail-fast -- --test-threads=1
+        run: cargo +stable test --config profile.test.package.argon2.opt-level=3 --locked --no-fail-fast -- --test-threads=1
         timeout-minutes: 30
       - name: Portable default tests on macOS
         if: matrix.os == 'macos-latest'
         run: |
-          cargo +stable test --locked --no-fail-fast -- --test-threads=1 \
+          cargo +stable test --config profile.test.package.argon2.opt-level=3 --locked --no-fail-fast -- --test-threads=1 \
             --skip fixed_apple_intermediary_is_retained_and_reauthenticated \
             --skip mac_flat_roles_tests:: \
             --skip agent_process::macos_check_output:: \
@@ -101,6 +115,10 @@ jobs:
       - name: Required protected bootstrap and lifecycle controls
         run: cargo +stable test --locked --features integration,test-hooks --test m3_bootstrap --test m3_profile_independent --test m3_control_independent --test integration_operator -- --test-threads=1
       - name: Required bounded ACP carrier and actual Engine adapter
+        # As with native load, the large output must finish inside the live
+        # Code lease. Keep the 5 s ledger, 25 s RPC and debug assertions.
+        env:
+          CARGO_PROFILE_TEST_OPT_LEVEL: "3"
         run: cargo +stable test --locked --features integration,test-hooks --test integration_wire --test m3_wire_independent --test m3_error_contract_independent --test integration_acp --test m3_acp_independent -- --test-threads=1
       - name: Required opt-in native permission carrier
         run: cargo +stable test --locked --features integration,test-hooks --test m3_permission_wire --test m3_permission_wire_independent -- --test-threads=1
