@@ -70,6 +70,30 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               print("PYTHON=" + sys.executable, file=env)
               print("ACP_TEST_PYTHON=" + sys.executable, file=env)
+      - name: Compile Windows integration targets before running tests
+        if: matrix.os == 'windows-latest'
+        shell: python -I {0}
+        run: |
+          import re, subprocess, sys, time
+          # Retry only rustc cleanup of a locked object. Never retry a test.
+          command = ["cargo", "+stable", "test", "--locked", "--no-run",
+                     "--features", "integration", "--test", "m3_request",
+                     "--test", "m3_request_independent", "--test", "m3_schema",
+                     "--test", "m3_schema_independent"]
+          result = subprocess.run(command, stderr=subprocess.PIPE)
+          sys.stderr.buffer.write(result.stderr)
+          sys.stderr.flush()
+          if result.returncode:
+              errors = [line for line in result.stderr.splitlines() if line.startswith(b"error")]
+              locked = rb"error: failed to remove .+\.rcgu\.o: .+\(os error 32\)"
+              if not any(re.fullmatch(locked, line) for line in errors) or any(
+                  not re.fullmatch(locked, line) and not line.startswith(b"error: could not compile ")
+                  for line in errors
+              ):
+                  sys.exit(result.returncode)
+              print("Locked Windows object during cleanup, retrying compilation once", flush=True)
+              time.sleep(2)
+              sys.exit(subprocess.run(command).returncode)
       - name: Required integration boundary and storage tests
         run: cargo +stable test --locked --features integration --test m3_request --test m3_request_independent --test m3_schema --test m3_schema_independent -- --test-threads=1
       - name: Required guarded admission and paired Engine execution
