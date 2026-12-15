@@ -34,7 +34,7 @@ fn lab_nodes(count: usize) -> Lab {
     let dir = root.join("private");
     LaunchProfile::create_directory(&dir).unwrap();
     let file = root.join("flow.json");
-    let nodes:Vec<_>=(0..count).map(|n|json!({"id":format!("compute{n}"),"type":"code","input":{"source":"flow.input"},"code":"return {n: input.n};"})).collect();
+    let nodes:Vec<_>=(0..count).map(|n|json!({"id":format!("compute{n}"),"type":"code","input":{"source":"flow.input"},"code":"return {n: input.n};","limits":{"timeout_ms":5000}})).collect();
     let mut edges = vec![json!({"id":"start","from":"start","to":"compute0"})];
     for n in 1..count {
         edges.push(json!({"id":format!("edge{n}"),"from":format!("compute{}",n-1),"to":format!("compute{n}")}));
@@ -144,7 +144,7 @@ impl Client {
             }
         })
         .await
-        .unwrap()
+        .unwrap_or_else(|_| panic!("{method} deadline exceeded"))
     }
     async fn close(mut self) {
         self.input.shutdown().await.unwrap();
