@@ -32,7 +32,7 @@ fn lab() -> Lab {
     let dir = root.join("private");
     LaunchProfile::create_directory(&dir).unwrap();
     let file = root.join("flow.json");
-    std::fs::write(&file,json!({"acpflow_version":"1","flow":{"id":"expiration","contract_version":"1","outputs":[{"name":"n","from":"nodes.compute.output.structured.n"}]},"runtimes":{},"nodes":[{"id":"compute","type":"code","input":{"source":"flow.input"},"code":"return {n: input.n};"}],"edges":[{"id":"s","from":"start","to":"compute"},{"id":"e","from":"compute","to":"end"}]}).to_string()).unwrap();
+    std::fs::write(&file,json!({"acpflow_version":"1","flow":{"id":"expiration","contract_version":"1","outputs":[{"name":"n","from":"nodes.compute.output.structured.n"}]},"runtimes":{},"nodes":[{"id":"compute","type":"code","input":{"source":"flow.input"},"code":"return {n: input.n};","limits":{"timeout_ms":5000}}],"edges":[{"id":"s","from":"start","to":"compute"},{"id":"e","from":"compute","to":"end"}]}).to_string()).unwrap();
     let loaded = LoadedDefinition::load(&file).unwrap();
     let profile = dir.join("profile.json");
     let db = root.join("state.db");

@@ -21,7 +21,7 @@ struct Lab {
 fn lab() -> Lab {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("flow.json");
-    std::fs::write(&source,json!({"acpflow_version":"1","flow":{"id":"replay","contract_version":"1","outputs":[{"name":"value","from":"nodes.second.output.structured.value"}]},"runtimes":{},"nodes":[{"id":"first","type":"code","input":{"source":"flow.input"},"code":"return {value: input.value+1};"},{"id":"second","type":"code","input":{"source":"flow.input"},"code":"return {value: input.value+2};"}],"edges":[{"id":"s","from":"start","to":"first"},{"id":"m","from":"first","to":"second"},{"id":"e","from":"second","to":"end"}]}).to_string()).unwrap();
+    std::fs::write(&source,json!({"acpflow_version":"1","flow":{"id":"replay","contract_version":"1","outputs":[{"name":"value","from":"nodes.second.output.structured.value"}]},"runtimes":{},"nodes":[{"id":"first","type":"code","input":{"source":"flow.input"},"code":"return {value: input.value+1};","limits":{"timeout_ms":5000}},{"id":"second","type":"code","input":{"source":"flow.input"},"code":"return {value: input.value+2};","limits":{"timeout_ms":5000}}],"edges":[{"id":"s","from":"start","to":"first"},{"id":"m","from":"first","to":"second"},{"id":"e","from":"second","to":"end"}]}).to_string()).unwrap();
     let definition = LoadedDefinition::load(&source).unwrap();
     let mut api = Integration::setup(Store::open(&root.path().join("state.db")).unwrap()).unwrap();
     let revision = api
