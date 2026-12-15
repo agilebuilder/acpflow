@@ -251,6 +251,32 @@ impl Integration {
         context.policy = policy;
         Ok(context)
     }
+    /// Validate one outbound frame. Only the recovery scan is shared by
+    /// members and the optional target, within this synchronous snapshot.
+    /// Never retain a decision for a later enqueue.
+    pub(super) fn authorize_conversation_publication(
+        &self,
+        caller: &Caller,
+        context: &Conversation,
+        operation: Option<&str>,
+    ) -> Result<()> {
+        self.store.consistent_read(|store| {
+            let db = &store.connection;
+            caller.check(db, None)?;
+            context.check(caller)?;
+            crate::recovery::scan(store)?;
+            super::storage::preflight(db)?;
+            kernel::check_owner(db, caller, context)?;
+            let members = kernel::members(db, context)?;
+            for id in members.iter().map(String::as_str).chain(operation) {
+                caller.check(db, None)?;
+                let view = super::facade::read_view(db, caller, id)?;
+                caller.check(db, Some((&view.workflow, &view.revision)))?;
+            }
+            Ok(())
+        })
+    }
+
     /// Authorized complete membership, including new operations admitted from
     /// fresh callers after a read-only origin load. This acquires no controller.
     pub fn conversation_operations(

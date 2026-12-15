@@ -134,15 +134,7 @@ impl Session {
     /// authorization; it never supplies a native release/cleanup receipt.
     fn authorize_publication(&self, operation: Option<&str>) -> Result<(), Error> {
         let api = self.api.lock().map_err(unavailable)?;
-        api.store
-            .consistent_read(|store| {
-                self.caller.check(&store.connection, None)?;
-                let _ = api.conversation_operations(&self.caller, &self.conversation)?;
-                if let Some(operation) = operation {
-                    api.inspect(&self.caller, operation)?;
-                }
-                Ok(())
-            })
+        api.authorize_conversation_publication(&self.caller, &self.conversation, operation)
             .map_err(start_error)
     }
     fn authorize_view(&self, view: &Value) -> Result<(), Error> {
