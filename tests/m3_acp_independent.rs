@@ -142,7 +142,8 @@ impl WireClient {
             .unwrap();
     }
     async fn reply(&mut self, id: u64) -> (Value, Vec<Value>) {
-        tokio::time::timeout(Duration::from_secs(25), async {
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
             let mut updates = vec![];
             loop {
                 let mut line = String::new();
@@ -157,8 +158,18 @@ impl WireClient {
                 updates.push(value);
             }
         })
-        .await
-        .expect("bounded response wait expired")
+        .await;
+        let stage = match id {
+            10 => "initialize",
+            11 => "session/new",
+            70 => "session/prompt",
+            _ => "other",
+        };
+        eprintln!(
+            "rpc={stage} id={id} elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+        result.expect("bounded response wait expired")
     }
     async fn initialize(&mut self) -> Value {
         self.send(Some(10),"initialize",json!({"protocolVersion":999,"clientCapabilities":{},"clientInfo":{"name":"not-authority","version":"0"}})).await;

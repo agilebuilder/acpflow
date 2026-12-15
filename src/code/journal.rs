@@ -1085,6 +1085,10 @@ pub(crate) fn verify(store: &Store, flow_id: &str, events: &[Event]) -> Result<(
         }
         return Ok(());
     }
+    // A node may have many slice events and a large output envelope. Decode
+    // each row once per verification, never across reads or transactions.
+    let nodes = store.nodes(flow_id)?;
+    let by_id: BTreeMap<_, _> = nodes.iter().map(|node| (node.id.as_str(), node)).collect();
     let mut expected: BTreeMap<(String, u32), (Ledger, u64, i64)> = BTreeMap::new();
     for event in events.iter().filter(|e| {
         matches!(
@@ -1099,7 +1103,7 @@ pub(crate) fn verify(store: &Store, flow_id: &str, events: &[Event]) -> Result<(
         )
     }) {
         let id = event.node_instance_id.as_deref().ok_or(Error::Corrupt)?;
-        let node = store.node(id)?;
+        let node = by_id.get(id).ok_or(Error::Corrupt)?;
         let code = flow
             .definition
             .definition
@@ -1173,7 +1177,7 @@ pub(crate) fn verify(store: &Store, flow_id: &str, events: &[Event]) -> Result<(
             return Err(Error::Corrupt);
         }
     }
-    for node in store.nodes(flow_id)? {
+    for node in &nodes {
         if let Some(code) = flow
             .definition
             .definition
@@ -1199,12 +1203,15 @@ pub(crate) fn verify(store: &Store, flow_id: &str, events: &[Event]) -> Result<(
             } else {
                 frozen.validate(code)?;
             }
-            if node.status == NodeStatus::Succeeded && store.code_ledger(&node.id)?.is_none() {
+            let current = flow.definition.code_executor.as_deref() == Some(super::EXECUTOR_VERSION);
+            if !current && node.status != NodeStatus::Succeeded {
+                continue;
+            }
+            let ledger = row(&store.connection, &node.id, node.attempt)?;
+            if node.status == NodeStatus::Succeeded && ledger.is_none() {
                 return Err(Error::Corrupt);
             }
-            if flow.definition.code_executor.as_deref() == Some(super::EXECUTOR_VERSION)
-                && let Some(ledger) = store.code_ledger(&node.id)?
-            {
+            if current && let Some(Row { ledger, .. }) = ledger {
                 if node.status == NodeStatus::Succeeded && !ledger.sealed {
                     return Err(Error::Corrupt);
                 }
