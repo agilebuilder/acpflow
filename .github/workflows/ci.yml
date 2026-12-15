@@ -19,7 +19,9 @@ jobs:
     # Only the private qualification branch uses owner-managed runners.
     # Pull requests and every other branch retain the hosted platform matrix.
     runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/m2-self-hosted-ci' && fromJSON(matrix.private_runner) || matrix.os }}
-    timeout-minutes: 45
+    # Includes the serial integration suites and package verification.
+    # The default test step retains its own 30-minute limit.
+    timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -58,6 +60,16 @@ jobs:
             --skip agent_process::macos_native:: \
             --skip agent_process::macos_recovery::
         timeout-minutes: 30
+      - name: Select the runner Python for integration peers
+        shell: python -I {0}
+        run: |
+          import os, sys
+          from pathlib import Path
+          if sys.version_info.major != 3 or not Path(sys.executable).is_absolute() or any(c in sys.executable for c in "\r\n"):
+              raise SystemExit("Expected an absolute Python 3 interpreter path")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print("PYTHON=" + sys.executable, file=env)
+              print("ACP_TEST_PYTHON=" + sys.executable, file=env)
       - name: Required integration boundary and storage tests
         run: cargo +stable test --locked --features integration --test m3_request --test m3_request_independent --test m3_schema --test m3_schema_independent -- --test-threads=1
       - name: Required guarded admission and paired Engine execution
