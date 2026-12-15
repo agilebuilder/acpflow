@@ -83,6 +83,10 @@ jobs:
       - name: Required legitimate cursor expiration and native view delivery
         run: cargo +stable test --locked --features integration,test-hooks --test m3_cursor_expiration --test m3_cursor_expiration_independent -- --test-threads=1
       - name: Required complete native conversation load
+        # Full-history validation runs inside live 25 ms lease slices.
+        # Optimize this workload while retaining test assertions and overflow checks.
+        env:
+          CARGO_PROFILE_TEST_OPT_LEVEL: "3"
         run: cargo +stable test --locked --features integration,test-hooks --test m3_native_load --test m3_native_load_independent -- --test-threads=1
       - name: Required canonical conversation admission and history
         run: cargo +stable test --locked --features integration,test-hooks --test m3_conversation_history --test m3_conversation_history_independent -- --test-threads=1
