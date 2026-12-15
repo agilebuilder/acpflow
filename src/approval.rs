@@ -493,8 +493,7 @@ impl Store {
     }
 }
 
-pub(crate) fn verify(store: &Store, flow: &str) -> Result<()> {
-    let events = store.events(Some(flow))?;
+pub(crate) fn verify(store: &Store, flow: &str, events: &[crate::event::Event]) -> Result<()> {
     if store.schema_version < 3 {
         return if events.iter().any(|e| {
             matches!(

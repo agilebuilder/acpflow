@@ -265,7 +265,11 @@ impl Integration {
             caller.check(db, None)?;
             context.check(caller)?;
             crate::recovery::scan(store)?;
-            super::storage::preflight(db)?;
+            // verified_events already ran the integration preflight for
+            // schema 10+ in this same read. Never reuse it across frames.
+            if store.schema_version < 10 {
+                super::storage::preflight(db)?;
+            }
             kernel::check_owner(db, caller, context)?;
             let members = kernel::members(db, context)?;
             for id in members.iter().map(String::as_str).chain(operation) {

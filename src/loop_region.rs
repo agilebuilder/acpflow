@@ -164,6 +164,10 @@ pub(crate) fn initial_key(definition: &Definition, node: &str) -> String {
     }
 }
 
-pub(crate) fn verify_sessions(store: &crate::store::Store, flow: &str) -> Result<()> {
-    session::verify(store, flow)
+pub(crate) fn verify_sessions(
+    store: &crate::store::Store,
+    flow: &str,
+    events: &[crate::event::Event],
+) -> Result<()> {
+    session::verify(store, flow, events)
 }

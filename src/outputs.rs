@@ -451,11 +451,14 @@ impl Store {
     }
 }
 
-pub(crate) fn verify(store: &Store, flow: &FlowInstance) -> Result<()> {
+pub(crate) fn verify(
+    store: &Store,
+    flow: &FlowInstance,
+    events: &[crate::event::Event],
+) -> Result<()> {
     if store.schema_version < 8 {
         return Ok(());
     }
-    let events = store.events(Some(&flow.id))?;
     let terminal = events
         .iter()
         .filter(|e| {

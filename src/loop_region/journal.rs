@@ -420,13 +420,12 @@ pub(crate) fn plan_advance(
 
 /// Reconstruct all round snapshots from committed control events. The mutable
 /// round table is a projection, never an independent authorization source.
-pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
+pub(crate) fn verify(store: &Store, flow_id: &str, events: &[crate::event::Event]) -> Result<()> {
     if store.schema_version < 7 {
         return Ok(());
     }
     let flow = store.flow(flow_id)?;
     let instances = store.nodes(flow_id)?;
-    let events = store.events(Some(flow_id))?;
     let mut expected = BTreeMap::<u32, Round>::new();
     if let Some(region) = &flow.definition.definition.loop_region {
         let entry = flow

@@ -61,12 +61,19 @@ fn scan_snapshot(store: &Store) -> Result<Vec<(String, RecoveryAction)>> {
     Ok(actions)
 }
 pub(crate) fn validate_snapshot(store: &Store, flow: &FlowInstance) -> Result<()> {
+    store.consistent_read(|store| validate_flow_in_transaction(store, flow))
+}
+
+fn validate_flow_in_transaction(store: &Store, flow: &FlowInstance) -> Result<()> {
     store.verify_secret_bindings(flow)?;
-    crate::failure::verify(store, flow)?;
-    crate::outputs::verify(store, flow)?;
-    crate::approval::verify(store, &flow.id)?;
-    crate::fan_out::verify(store, &flow.id)?;
-    crate::loop_region::verify(store, &flow.id)?;
+    // All validators consume the same ordered SQL selection. Never retain
+    // decoded rows across transactions, writes or publication frames.
+    let events = store.events(Some(&flow.id))?;
+    crate::failure::verify(store, flow, &events)?;
+    crate::outputs::verify(store, flow, &events)?;
+    crate::approval::verify(store, &flow.id, &events)?;
+    crate::fan_out::verify(store, &flow.id, &events)?;
+    crate::loop_region::verify(store, &flow.id, &events)?;
     let loaded =
         LoadedDefinition::from_frozen_audit(flow.definition.clone()).map_err(
             |error| match error {
@@ -77,7 +84,6 @@ pub(crate) fn validate_snapshot(store: &Store, flow: &FlowInstance) -> Result<()
     if loaded.def_version != flow.def_version {
         return Err(Error::Corrupt);
     }
-    let events = store.events(Some(&flow.id))?;
     crate::code::journal::verify(store, &flow.id, &events)?;
     let start = events
         .iter()
@@ -107,7 +113,7 @@ pub(crate) fn validate_snapshot(store: &Store, flow: &FlowInstance) -> Result<()
         }
     }
     crate::projection::validate(&loaded, flow, &nodes, &events)?;
-    crate::loop_region::verify_sessions(store, &flow.id)?;
+    crate::loop_region::verify_sessions(store, &flow.id, &events)?;
     let ids: std::collections::BTreeSet<_> = nodes.iter().map(|n| n.id.as_str()).collect();
     for event in &events {
         if let Some(id) = event.node_instance_id.as_deref()

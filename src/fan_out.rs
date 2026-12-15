@@ -346,11 +346,10 @@ impl Store {
 }
 
 /// Independently replay linkage and failure latches instead of trusting mutable SQL.
-pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
+pub(crate) fn verify(store: &Store, flow_id: &str, events: &[crate::event::Event]) -> Result<()> {
     if store.schema_version < 6 {
         return Ok(());
     }
-    let events = store.events(Some(flow_id))?;
     for node in store.nodes(flow_id)? {
         let mut expected = std::collections::BTreeMap::new();
         let mut failures = std::collections::BTreeMap::new();

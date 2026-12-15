@@ -276,11 +276,14 @@ pub(crate) fn normal_edge<'a>(
         .ok_or_else(|| Error::Definition("invalid normal edge after failure".into()))
 }
 
-pub(crate) fn verify(store: &Store, flow: &FlowInstance) -> Result<()> {
+pub(crate) fn verify(
+    store: &Store,
+    flow: &FlowInstance,
+    events: &[crate::event::Event],
+) -> Result<()> {
     if store.schema_version < 9 {
         return Ok(());
     }
-    let events = store.events(Some(&flow.id))?;
     let mut expected = BTreeMap::new();
     for event in events.iter().filter(|e| {
         e.kind == "NodeFailed"

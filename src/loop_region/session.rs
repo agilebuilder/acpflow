@@ -449,11 +449,10 @@ impl Store {
     }
 }
 
-pub(crate) fn verify(store: &Store, flow_id: &str) -> Result<()> {
+pub(crate) fn verify(store: &Store, flow_id: &str, events: &[crate::event::Event]) -> Result<()> {
     if store.schema_version < 7 {
         return Ok(());
     }
-    let events = store.events(Some(flow_id))?;
     let nodes = store.nodes(flow_id)?;
     let mut expected = BTreeMap::<String, Owner>::new();
     let mut completed = BTreeMap::<String, u32>::new();
