@@ -316,7 +316,7 @@ CI-Q-MAC-02 retains the original compound protocol one-owned delivery test as an
 explicit macOS qualification ignore. Ownership precedes Ready/Begin/Commit and
 does not establish complete malformed-frame receipt. The original red remains
 unexplained; this is not a production fix or proof of an environmental cause.
-The mandatory replacement scope executes the original25 typed protocol cases,
+The mandatory replacement scope executes the original 25 typed protocol cases,
 including complete-frame controls, on macOS and the classified Engine cases
 on every platform. It forbids
 recomputation after a permanent decision, checks distinct closed episode nonces,
@@ -325,6 +325,14 @@ and the unchanged total limit. Original typed cases remain mandatory on other
 platforms through their original compound test. The strict body/assertions are
 retained unchanged; ignored qualification is not passed. A Retry prefix alone is
 not proof of its source or frame chronology.
+
+On macOS and Windows the test harness first launches each fresh copy of
+the protocol peer with `--check-peer-image` and requires a clean exit.
+This checks the executable before the timed case. The probe receives no
+workflow data or lease. The supervisor then launches a separate process
+under the original startup, identity, credit and terminal checks. These
+cases measure protocol behavior on a prepared image. Production startup
+remains fully charged.
 
 **CI-Q-WIN-06:** retain the original strict mode5 default-callback finite-work
 success body as a Windows qualification ignore. The original12511 failure
