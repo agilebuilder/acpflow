@@ -440,7 +440,8 @@ async fn frozen_provider_reference_survives_rotation_and_missing_version_fails()
         fn version(&self, _: &str) -> CodeResult<String> {
             panic!("resume must never reselect latest version")
         }
-        fn resolve(&self, _: &str, version: &str) -> CodeResult<String> {
+        fn resolve(&self, name: &str, version: &str) -> CodeResult<String> {
+            assert_eq!(name, "DECLARED");
             self.calls.lock().unwrap().push(version.into());
             if self.missing {
                 Err(CodeError::ProviderMissing)
@@ -489,7 +490,32 @@ async fn frozen_provider_reference_survives_rotation_and_missing_version_fails()
         let e = engine(&d.path().join("state.db")).with_secret_provider(rotated.clone());
         let o = e.drive("case").await.unwrap();
         e.shutdown().await;
-        assert_eq!(*rotated.calls.lock().unwrap(), vec!["revision-A"]);
+        // One lookup precedes each episode, including a trusted lease retry.
+        // A missing revision fails on the first lookup, before any episode.
+        let store = Store::open(&d.path().join("state.db")).unwrap();
+        recovery::scan(&store).unwrap();
+        let id = node_instance_id("case", "transform");
+        assert_eq!(store.node(&id).unwrap().attempt, 1);
+        let ledger = store.code_ledger(&id).unwrap().unwrap();
+        let episodes = ledger.episode_count as usize;
+        let events = store.events(Some("case")).unwrap();
+        let mut closes = events
+            .iter()
+            .filter(|event| event.kind == "CodeEpisodeClosed")
+            .map(|event| &event.payload["code_control"]["change"]["decision"]["decision"]);
+        let calls = rotated.calls.lock().unwrap();
+        if missing {
+            assert_eq!(episodes, 0);
+            assert_eq!(*calls, ["revision-A"]);
+        } else {
+            assert!(episodes > 0);
+            assert_eq!(*calls, vec!["revision-A"; episodes]);
+            for _ in 1..episodes {
+                assert_eq!(closes.next().unwrap(), "retry");
+            }
+            assert_eq!(closes.next().unwrap(), "success");
+        }
+        assert!(closes.next().is_none());
         assert_eq!(
             o.status,
             if missing {
