@@ -120,9 +120,10 @@ impl PeerBundle {
             .path()
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         fs::copy(&self.binary, &path).unwrap();
-        // Measure first image launch separately from the timed protocol.
-        // The real peer still runs under the unmodified Engine supervisor.
-        #[cfg(windows)]
+        // Each case uses a fresh executable copy. Check that exact image
+        // before starting the lease. The supervisor still launches a new
+        // process and charges its entire startup to the real episode.
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let start = Instant::now();
             let mut probe = Command::new(&path)

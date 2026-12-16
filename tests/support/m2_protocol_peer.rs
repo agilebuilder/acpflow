@@ -31,7 +31,7 @@ fn read_frame() -> String {
     String::from_utf8(bytes).unwrap()
 }
 fn main() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if std::env::args_os().skip(1).eq(["--check-peer-image"]) {
         return;
     }
