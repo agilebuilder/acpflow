@@ -1,20 +1,31 @@
 # acpflow
 
-The explicit Windows plain-Agent MCP host entry is awaiting independent runtime
-qualification. Its narrow profile, protected setup and custody semantics are
-documented in the [MCP guide](docs/integration-mcp.md#explicit-windows-plain-agent-host).
-
-A Rust workflow engine for session-level ACP agents. Deterministic control belongs in the graph; agent reasoning belongs in the nodes. Apache-2.0.
+Build workflows from ACP agents, JavaScript transformations and human decisions.
+The Rust engine persists execution in SQLite and exposes a CLI and optional
+integration interfaces. Licensed under Apache-2.0.
 
 [简体中文](README.zh-CN.md)
 
 ## Status
 
-M2 is closed for its independently accepted configuration matrix; this remains a developer preview. Native qualifications and limitations are described in [verification](docs/verification.md). The outer product's canvas, execution dashboard, management console, scheduler and enterprise audit are separate from this crate. Candidate qualification does not certify every Actions run or external runtime, and package publication remains disabled.
+Developer preview. M2 and M3 have passed their scoped acceptance checks.
+Start with the [CLI](#validate-and-run) or explore the
+[trusted Rust example](docs/integration.md#trusted-rust-embedding-example).
+The browser console, demo host, scheduler and enterprise audit service live
+outside this repository. Crate publication is disabled.
 
-M3 is in progress. The optional `integration` feature provides an experimental caller-scoped Rust facade and ACP Runtime, immutable catalogs, protected bootstrap and guarded storage. Declared questions require explicit schema11 opt-in; ordinary guarded profiles retain schema10. Approval, permission and question answers are data-only; execution requires explicit authenticated continuation. See the [integration guide](docs/integration.md), [profile guide](docs/integration-profile.md) and [Runtime question guide](docs/integration-runtime-questions.md).
+The optional `integration` feature adds a caller-scoped Rust API, ACP Runtime,
+immutable catalogs and protected storage. See the [integration guide](docs/integration.md),
+[deployment profiles](docs/integration-profile.md), [TypeScript SDK](sdk/typescript/README.md)
+and [MCP guide](docs/integration-mcp.md). Declared questions require explicit
+schema11 opt-in. Ordinary guarded profiles retain schema10. Answers record
+decisions. An authenticated Continue request resumes execution.
 
-Rust/TypeScript SDK, sidecar, MCP and browser-host components are implemented with separately bounded qualification. A [trusted Rust example](docs/integration.md#trusted-rust-embedding-example) demonstrates approval, continuation, Code output and idempotent receipts. The trusted Windows same-process family host also supports the qualified Plain fan-out -> Secret Agent -> Code shape and one eligible physical child question on its original retained Engine. Competing family questions are refused; this adds no transport flag or cold/new-epoch authority. Cross-platform native recovery, loop-host enabling and final M3 integration acceptance remain open. Transport defaults do not unlock Vault or enable these Agent hosts.
+Native integration is qualified for specific Windows and Linux profiles.
+macOS CI covers compilation and portable tests. Mac native integration and
+the remaining negative loop-role scenarios are still open. Consult the
+[verification matrix](docs/verification.md) before selecting a host.
+Transport defaults never unlock the vault or enable privileged hosts.
 
 Implemented: DAG execution, Agent/gate/approval/code nodes, frozen inputs, SQLite event history and recovery, permission policies, tracked outbox delivery, sandboxed JavaScript, bounded fan-out/loops, node-level failure handling, workflow outputs and the local vault core. Unknown YAML fields are rejected.
 

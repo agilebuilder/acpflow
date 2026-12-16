@@ -246,7 +246,7 @@ Each new Session uses the same frozen role/deployment configuration and its own
 authenticated caller. No declaration, credential, command, environment or worker
 can be supplied through ACP requests. Supplying a Code worker is refused.
 
-This checkpoint is awaiting independent dynamic qualification. Its scope is one
+This entry is limited to one
 non-secret Windows Plain Agent with optional gates/approval and declared human
 questions, on an already provisioned schema11/guard2 installation. Native load,
 cold recovery, Code, secret injection, fan-out and loops remain separate gates.

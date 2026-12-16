@@ -1,20 +1,16 @@
 # acpflow
 
-面向会话级 ACP Agent 的 Rust 流程引擎：图负责确定性控制，节点负责 Agent 推理。Apache-2.0。
+用 ACP Agent、JavaScript 数据转换和人工决策编排流程。Rust 引擎通过 SQLite 保存执行状态，提供命令行和可选集成接口，采用 Apache-2.0 许可。
 
-[English — primary documentation](README.md)
-
-Windows 本地 MCP 新增显式受保护宿主配置入口，仍待独立运行验收后用于部署。
-该入口仅支持单个非密钥 Agent 及可选审批／条件节点，不启用跨平台或冷恢复。
-用法与责任保留语义见 [MCP 指南](docs/integration-mcp.md#explicit-windows-plain-agent-host)。
+[English](README.md)
 
 ## 当前状态
 
-M2 已按独立验收确认的配置矩阵关闭，当前仍是开发者预览；原生资格与限制见[验证范围](docs/verification.md)。外层画布、执行面板、管理台、调度器和企业审计独立于本 crate。候选验收不代表所有 Actions 运行或外部 Runtime 均已获资格，包发布仍保持关闭。
+当前版本为开发者预览。M2 和 M3 已在各自范围内通过验收。可以从下方命令行示例开始，也可参考[受信任的 Rust 嵌入示例](docs/integration.md#trusted-rust-embedding-example)。浏览器管理台、演示宿主、调度器和企业审计服务位于本仓库之外。crate 发布保持关闭。
 
-M3 正在开发。可选的 `integration` feature 提供调用人隔离的 Rust 接口及 ACP Runtime、不可变目录、受保护启动和受控存储。声明式问题须显式启用 schema11，普通受控配置仍使用 schema10；审批、权限和问题回答本身不执行流程，执行须另行显式续接。准确边界见[集成指南](docs/integration.md)、[配置指南](docs/integration-profile.md)和[Runtime 问题指南](docs/integration-runtime-questions.md)。
+可选的 `integration` 功能提供按调用者隔离的 Rust 接口、ACP Runtime、不可变目录和受保护存储。详见[集成指南](docs/integration.md)、[部署配置](docs/integration-profile.md)、[TypeScript SDK](sdk/typescript/README.md) 和 [MCP 指南](docs/integration-mcp.md)。声明式问题需要显式启用 schema11，普通受控配置仍使用 schema10。答复只记录决定，恢复执行还需要经过身份验证的 Continue 请求。
 
-Rust/TypeScript SDK、sidecar、MCP 和浏览器宿主组件已有各自限定验收。受信任 Windows 同进程 family 宿主支持已验收的 Plain fan_out → Secret Agent → Code 形状，以及原保留 Engine 上唯一合格的物理子实例问题续接；多个竞争问题会拒绝处理，不新增传输配置或冷恢复授权。跨平台原生恢复、loop 宿主接入及最终 M3 集成验收仍未关闭。默认传输配置不会解锁 Vault 或自动启用这些 Agent 宿主。
+原生集成只在指定的 Windows 和 Linux 配置下通过验收。macOS CI 覆盖编译和可移植测试。Mac 原生集成及循环角色剩余的负向场景仍待验证。选择宿主之前请查阅[验证范围](docs/verification.md)。默认传输配置不会解锁密钥库，也不会自动启用特权宿主。
 
 已支持 DAG、Agent/gate/approval/code、冻结输入、SQLite 事件与恢复、权限、独立 outbox、JS 沙箱、有界 fan_out/loop_region、on_failure、outputs 与本地密钥库核心。未知 YAML 字段会拒绝。
 

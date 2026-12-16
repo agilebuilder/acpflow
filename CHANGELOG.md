@@ -90,16 +90,14 @@
 - Remove redundant hashing inside macOS deployment validation while retaining
   the required complete authentication boundaries. Optimize SHA-256 in local
   development/test builds and select Python 3 for Unix test peers.
-- This merge candidate is not a completed M2 release. Current Windows and
-  Linux-native default-suite results have independent scoped acceptance;
-  earlier failures retain their original records. A separately scoped macOS
-  secret-Agent combination passed after a test-profile correction; the original
-  native secret-Code qualification and final three-platform remote checks remain open.
-  See the current candidate scope in [verification](docs/verification.md).
+- Complete M2 and the Windows/Linux scope of M3. The optional integration
+  feature supports guarded Rust embedding, ACP, a local sidecar with
+  TypeScript client and allowlisted MCP tools. See [verification](docs/verification.md)
+  for the exact candidate, portable macOS scope and remaining limitations.
 
 - Security: require `url` >=2.5.9 for library consumers and lock it with its required `form_urlencoded` 1.2.3 for RUSTSEC-2026-0592. A nested-blob origin regression and ordinary-origin compatibility checks are included. Engine MSRV, schema format and frozen historical data are unchanged; the affected origin API is not called by the existing Engine schema loader.
 
-- Add node failure routing/default outputs, atomic flow outputs, and the local encrypted vault/CLI with frozen named revisions. Windows/Linux lifecycle and arm64 macOS fixed-VM qualification have separate, bounded verification records. macOS secret-Agent execution requires an explicit officially qualified VM profile. See `docs/secrets.md` and `docs/verification.md`. These engine-core additions remain Unreleased; the outer application has separate visual editor, management UI and scheduler implementations whose final M2 acceptance remains open, and these changes are not part of the historical v0.1.0 import.
+- Add node failure routing/default outputs, atomic flow outputs, and the local encrypted vault/CLI with frozen named revisions. Windows/Linux lifecycle and arm64 macOS fixed-VM qualification have separate, bounded verification records. macOS secret-Agent execution requires an explicit officially qualified VM profile. See `docs/secrets.md` and `docs/verification.md`. These additions are separate from the historical v0.1.0 import. The visual editor, management UI and scheduler belong to the outer application.
 
 - Linux late-fan-out and loop-restart binding tests require an explicitly delegated test cgroup root. Ordinary test discovery labels these two capability-required cases ignored; neither that label nor a passing refusal test certifies their positive assertions. These are separate from Windows timing qualifications and private actors.
 

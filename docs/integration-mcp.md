@@ -47,11 +47,10 @@ the response cap, the carrier closes and runs its owner-stop path. It does not
 truncate the ID or emit an oversized error frame.
 
 The profile-only entry remains a limited Code/approval transport. The explicit
-host entries below are separate and narrowly scoped. Other interactive profiles, Agent native recovery, complete detach/attach and
-their qualification matrix remain mandatory M3 work. No task execution, sampling, URL elicitation,
-remote MCP or broader profile capability is advertised. The timer and interruption
-paths exist; this document does not claim that their full M3 acceptance evidence
-has been completed.
+host entries below are separate and narrowly scoped. The accepted cases do
+not extend to arbitrary interaction profiles or unrestricted detach and
+recovery. This interface does not advertise task execution, sampling, URL
+elicitation or remote MCP. See [verification](verification.md).
 
 Protocol references: [MCP tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools),
 [MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports),

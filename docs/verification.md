@@ -2,14 +2,30 @@
 
 ## Current integration qualification
 
-The optional M3 integration feature has scoped Windows local qualification for
-protected operator setup, guarded admission, bounded ACPv1 IO and actual
-noninteractive Engine execution. Required feature-test steps are explicit in CI;
-zero-case default targets do not count as that evidence. The owned host vertical
-slice uses a real browser/ACP/Engine path. This is not complete replay, interaction,
-native detach/recovery, minimum-toolchain or final three-platform CI acceptance.
-Unexecuted qualification cases remain unexecuted. No new push/main promotion,
-Public visibility, tag or registry publication is implied.
+Engine `a615fe2` passed the [five required jobs](https://github.com/agilebuilder/acpflow/actions/runs/49679675409/attempts/2)
+on 16 December 2026. A failed-jobs rerun completed Windows and Linux on
+fresh hosts after an infrastructure interruption. The portable macOS and
+boundary results carried forward. The aggregate passed. This record covers
+the candidate run only. Ignored tests do not count as passes.
+
+| Profile | Rust passes / failures / ignored | What the result covers |
+|---|---|---|
+| Windows MSVC | 875 / 0 / 28 | Default and explicit integration suites with prepared worker images. Cold starts still consume their budget. |
+| Linux | 826 / 0 / 12 | Default and integration suites. Native managed recovery needs the specified delegated environment. |
+| macOS | 822 / 0 / 11 | Compilation and portable tests. Actual native integration sessions, Ready and lifecycle are pending. |
+
+Counts include repeated executions. The separately accepted real-model
+workload ran on `2fc97ee`. Its 100 expected outcomes included 85 successes,
+five permission failures and ten cancellations. It was not rerun on later
+commits. The last ten Linux outcomes have receipts and in-run checks only.
+
+The trusted Windows same-process family supports a plain fan-out followed
+by a secret Agent and Code, with one eligible child question continued on
+the retained Engine. Competing family questions are refused. This does
+not grant cold recovery. Negative loop-role cases remain open. Consult
+[profiles](integration-profile.md) and [MCP](integration-mcp.md) for the
+narrower capabilities of each entry point. Earlier standalone macOS VM
+evidence below is separate from native integration qualification.
 
 ## Historical M2 merge-candidate evidence (retained)
 
@@ -173,8 +189,8 @@ production send core and synthetic native metadata. They do not replace the
 separately qualified live-VM, cancellation and cold-recovery scenarios. None of
 these local records certifies every crash window, external profile, runtime or
 current Actions build. Ignored qualifications, actors and historical fixtures
-are not passes. The complete M2 visual product and remote-CI milestone remain
-open.
+are not passes. At that checkpoint, the M2 visual product and remote CI
+milestone were still open.
 
 ## Windows qualification and frozen-revision follow-up
 
